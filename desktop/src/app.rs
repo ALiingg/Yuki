@@ -226,7 +226,7 @@ impl YukiDesktopApp {
             show_new_bot_form: false,
             new_bot_name_input,
             new_bot_role_input,
-            new_bot_avatar: "🛠️".into(),
+            new_bot_avatar: "ice".into(),
             ws_files: Vec::new(),
             ws_active_path: None,
             ws_new_path_input,

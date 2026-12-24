@@ -307,19 +307,44 @@ fun ChatScreen(
                                     .padding(horizontal = 14.dp, vertical = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                val toneColor = when (conv.avatar.lowercase()) {
+                                    "ice" -> Color(0xFF38BDF8)
+                                    "mint" -> Color(0xFF10B981)
+                                    "violet" -> Color(0xFF8B5CF6)
+                                    "amber" -> Color(0xFFF59E0B)
+                                    "rose" -> Color(0xFFF43F5E)
+                                    "cyan" -> Color(0xFF06B6D4)
+                                    else -> {
+                                        val palette = listOf(
+                                            Color(0xFF38BDF8),
+                                            Color(0xFF10B981),
+                                            Color(0xFF8B5CF6),
+                                            Color(0xFFF59E0B),
+                                            Color(0xFFF43F5E),
+                                            Color(0xFF06B6D4)
+                                        )
+                                        palette[(conv.title.hashCode() and 0x7FFFFFFF) % palette.size]
+                                    }
+                                }
+                                val monogram = conv.title.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "Y"
                                 Box(
                                     modifier = Modifier
                                         .size(34.dp)
                                         .clip(CircleShape)
-                                        .background(if (isMaster) GrokAccent.copy(alpha = 0.2f) else GrokSurfaceElevated)
+                                        .background(if (isMaster) GrokAccent.copy(alpha = 0.2f) else toneColor.copy(alpha = 0.16f))
                                         .border(
                                             1.dp,
-                                            if (isMaster || isRunning) GrokAccent else GrokBorder,
+                                            if (isMaster || isRunning) GrokAccent else toneColor.copy(alpha = 0.45f),
                                             CircleShape
                                         ),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text(conv.avatar.ifBlank { if (isMaster) "❄" else "🤖" }, fontSize = 15.sp)
+                                    Text(
+                                        text = if (isMaster) "❄" else monogram,
+                                        color = if (isMaster) GrokAccent else toneColor,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = if (isMaster) 16.sp else 14.sp
+                                    )
                                 }
                                 Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
@@ -649,25 +674,38 @@ fun ChatScreen(
     if (showCreateBotDialog) {
         var bName by remember { mutableStateOf("") }
         var bRole by remember { mutableStateOf("") }
-        var bAvatar by remember { mutableStateOf("🛠️") }
-        val avatarChoices = listOf("🛠️", "🖥️", "🔎", "💻", "🎨", "🤖")
+        var bAvatar by remember { mutableStateOf("ice") }
+        val colorChoices = listOf(
+            "ice" to Color(0xFF38BDF8),
+            "mint" to Color(0xFF10B981),
+            "violet" to Color(0xFF8B5CF6),
+            "amber" to Color(0xFFF59E0B),
+            "rose" to Color(0xFFF43F5E),
+            "cyan" to Color(0xFF06B6D4)
+        )
         AlertDialog(
             onDismissRequest = { showCreateBotDialog = false },
             containerColor = GrokSurface,
             title = { Text("创建新机器人", color = GrokTextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        avatarChoices.forEach { em ->
-                            val sel = bAvatar == em
-                            Surface(
-                                color = if (sel) GrokAccent.copy(alpha = 0.2f) else GrokSurfaceElevated,
-                                shape = RoundedCornerShape(10.dp),
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        colorChoices.forEach { (tag, col) ->
+                            val sel = bAvatar == tag
+                            Box(
                                 modifier = Modifier
-                                    .border(1.dp, if (sel) GrokAccent else GrokBorder, RoundedCornerShape(10.dp))
-                                    .clickable { bAvatar = em }
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .border(if (sel) 2.dp else 1.dp, if (sel) col else GrokBorder, CircleShape)
+                                    .clickable { bAvatar = tag },
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text(em, fontSize = 16.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clip(CircleShape)
+                                        .background(col)
+                                )
                             }
                         }
                     }

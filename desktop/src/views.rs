@@ -678,7 +678,36 @@ impl YukiDesktopApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let avatars = ["🛠️", "🖥️", "🔎", "💻", "🎨", "🤖"];
+        let color_tones: [(&str, u32); 6] = [
+            ("ice", 0x38bdf8),
+            ("mint", 0x10b981),
+            ("violet", 0x8b5cf6),
+            ("amber", 0xf59e0b),
+            ("rose", 0xf43f5e),
+            ("cyan", 0x06b6d4),
+        ];
+        let bot_accent_rgb = |avatar_tag: &str, seed: &str| -> u32 {
+            for &(k, c) in &color_tones {
+                if avatar_tag.eq_ignore_ascii_case(k) {
+                    return c;
+                }
+            }
+            let h: usize = seed.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+            color_tones[h % color_tones.len()].1
+        };
+        let bot_monogram = |name: &str| -> String {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return "Y".to_string();
+            }
+            let mut chars = trimmed.chars();
+            let first = chars.next().unwrap_or('Y');
+            if first.is_ascii_alphabetic() {
+                first.to_ascii_uppercase().to_string()
+            } else {
+                first.to_string()
+            }
+        };
         let active_bot = self
             .current_conv_id
             .as_deref()
@@ -735,29 +764,35 @@ impl YukiDesktopApp {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1()
-                                .children(avatars.iter().enumerate().map(|(i, &em)| {
-                                    let sel = self.new_bot_avatar == em;
-                                    let em_s = em.to_string();
+                                .gap_1p5()
+                                .children(color_tones.iter().enumerate().map(|(i, &(tag, hex_col))| {
+                                    let sel = self.new_bot_avatar.eq_ignore_ascii_case(tag);
+                                    let tag_s = tag.to_string();
+                                    let dot_col = rgb(hex_col);
                                     div()
                                         .id(("bot-av", i))
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(6.))
+                                        .size(px(22.))
+                                        .rounded(px(99.))
                                         .cursor_pointer()
-                                        .bg(if sel { p.accent_soft } else { p.layer })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .border_1()
                                         .border_color(if sel {
-                                            Hsla::from(p.accent)
+                                            Hsla::from(dot_col)
                                         } else {
                                             p.border
                                         })
-                                        .text_size(px(13.))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.new_bot_avatar = em_s.clone();
+                                            this.new_bot_avatar = tag_s.clone();
                                             cx.notify();
                                         }))
-                                        .child(em)
+                                        .child(
+                                            div()
+                                                .size(px(12.))
+                                                .rounded(px(99.))
+                                                .bg(dot_col),
+                                        )
                                 })),
                         )
                         .child(Input::new(&self.new_bot_name_input))
@@ -845,16 +880,26 @@ impl YukiDesktopApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_conversation(cid.clone(), cx);
                                     }))
-                                    .child(
+                                    .child({
+                                        let tone_hex = bot_accent_rgb(&conv.avatar, &conv.title);
+                                        let tone_rgb = rgb(tone_hex);
+                                        let tone_hsla = Hsla::from(tone_rgb);
+                                        let tone_bg = tone_hsla.opacity(if p.is_dark { 0.18 } else { 0.14 });
+                                        let tone_border = tone_hsla.opacity(if p.is_dark { 0.45 } else { 0.35 });
+                                        let mono = bot_monogram(&conv.title);
                                         div()
                                             .size(px(30.))
                                             .rounded(px(99.))
-                                            .bg(if is_master { p.accent_soft } else { p.layer })
+                                            .bg(if is_master || is_running {
+                                                p.accent_soft
+                                            } else {
+                                                tone_bg
+                                            })
                                             .border_1()
                                             .border_color(if is_master || is_running {
                                                 Hsla::from(p.accent)
                                             } else {
-                                                p.border
+                                                tone_border
                                             })
                                             .flex_shrink_0()
                                             .flex()
@@ -872,11 +917,13 @@ impl YukiDesktopApp {
                                                 .into_any_element()
                                             } else {
                                                 div()
-                                                    .text_size(px(14.))
-                                                    .child(conv.avatar.clone())
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(tone_rgb)
+                                                    .child(mono)
                                                     .into_any_element()
-                                            }),
-                                    )
+                                            })
+                                    })
                                     .child(
                                         div()
                                             .flex_1()
@@ -1318,12 +1365,29 @@ impl YukiDesktopApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(
+                    .child({
+                        let tone_rgb = rgb(bot_accent_rgb(&b.avatar, &b.title));
+                        let tone_hsla = Hsla::from(tone_rgb);
+                        let mono = bot_monogram(&b.title);
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(div().text_size(px(16.)).child(b.avatar.clone()))
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .size(px(28.))
+                                    .rounded(px(99.))
+                                    .bg(tone_hsla.opacity(if p.is_dark { 0.18 } else { 0.14 }))
+                                    .border_1()
+                                    .border_color(tone_hsla.opacity(0.42))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tone_rgb)
+                                    .child(mono),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -1341,8 +1405,8 @@ impl YukiDesktopApp {
                                             .text_color(p.ink_3)
                                             .child(role_txt),
                                     ),
-                            ),
-                    )
+                            )
+                    })
                     .when_some(master_id, |el, mid| {
                         el.child(
                             Button::new("back-to-yuki-master")
