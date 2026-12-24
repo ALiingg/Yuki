@@ -1168,7 +1168,7 @@ impl YukiDesktopApp {
     fn render_chat_page(
         &self,
         p: &ArgusPalette,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active_bot = self
@@ -1176,6 +1176,31 @@ impl YukiDesktopApp {
             .as_deref()
             .and_then(|cid| self.conversations.iter().find(|c| c.id == cid))
             .cloned();
+
+        let sel_conv_idx = self
+            .current_conv_id
+            .as_deref()
+            .and_then(|cid| self.conversations.iter().position(|c| c.id == cid));
+        let conv_stride = 58.0_f32; // 52px row + 6px gap
+        let conv_card_y = animate_f32(
+            "yuki-conv-card-y",
+            sel_conv_idx.unwrap_or(0) as f32 * conv_stride,
+            240,
+            ease_move,
+            false,
+            window,
+            cx,
+        );
+        let conv_pill_y = animate_f32(
+            "yuki-conv-pill-y",
+            sel_conv_idx.unwrap_or(0) as f32 * conv_stride + 15.0,
+            240,
+            ease_move,
+            false,
+            window,
+            cx,
+        );
+        let has_sel_conv = sel_conv_idx.is_some();
 
         let conv_rail = div()
             .w(px(248.))
@@ -1312,11 +1337,37 @@ impl YukiDesktopApp {
                     .p_2()
                     .child(
                         div()
+                            .relative()
                             .w_full()
                             .flex()
                             .flex_col()
-                            .gap_1p5()
+                            .gap(px(6.))
                             .flex_shrink_0()
+                            // Argus signature sliding selection card & vertical Fluent accent pill
+                            .when(has_sel_conv, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .top(px(conv_card_y))
+                                        .h(px(52.))
+                                        .rounded(px(8.))
+                                        .bg(p.layer_strong)
+                                        .border_1()
+                                        .border_color(p.border_strong),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(0.))
+                                        .top(px(conv_pill_y))
+                                        .w(px(3.))
+                                        .h(px(22.))
+                                        .rounded_full()
+                                        .bg(p.accent),
+                                )
+                            })
                             .children(self.conversations.iter().enumerate().map(|(i, conv)| {
                                 let selected = self.current_conv_id.as_deref() == Some(conv.id.as_str());
                                 let is_master = conv.kind == "master";
@@ -1326,7 +1377,7 @@ impl YukiDesktopApp {
                                 let cid = conv.id.clone();
                                 let cid_del = conv.id.clone();
                                 let hbg = p.hover;
-                                let sbg = p.layer_strong;
+                                let cseq = self.conv_seq;
                                 let role_line = if !conv.role_desc.is_empty() {
                                     conv.role_desc.clone()
                                 } else if is_master {
@@ -1344,24 +1395,93 @@ impl YukiDesktopApp {
                                 } else {
                                     "专属执行助手".to_string()
                                 };
+                                let avatar_el: AnyElement = if is_master {
+                                    div()
+                                        .size(px(30.))
+                                        .rounded(px(99.))
+                                        .bg(p.accent_soft)
+                                        .border_1()
+                                        .border_color(Hsla::from(p.accent))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(snowflake_emblem(
+                                            ("bot-snow", i),
+                                            18.0,
+                                            p.ink,
+                                            p.accent,
+                                            p.card_bg,
+                                            is_running,
+                                        ))
+                                        .into_any_element()
+                                } else if is_group {
+                                    div()
+                                        .size(px(30.))
+                                        .rounded(px(9.))
+                                        .bg(p.accent_soft)
+                                        .border_1()
+                                        .border_color(Hsla::from(p.accent).opacity(0.75))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.accent)
+                                        .child("群")
+                                        .into_any_element()
+                                } else {
+                                    let key = resolve_icon_key(&conv.avatar, &conv.role_desc, &conv.title);
+                                    bot_vector_badge_animated(
+                                        ("bot-orbit-run", i),
+                                        key,
+                                        30.0,
+                                        p.is_dark,
+                                        is_running,
+                                    )
+                                };
+                                let avatar_slot: AnyElement = if selected {
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(avatar_el)
+                                        .with_animation(
+                                            ElementId::NamedInteger("conv-av-pop".into(), cseq),
+                                            Animation::new(Duration::from_millis(220))
+                                                .with_easing(ease_out),
+                                            |el, d| {
+                                                // Crisp subtle lift on selection switch
+                                                let lift = (std::f32::consts::PI * d).sin() * 2.5;
+                                                el.mt(px(-lift))
+                                            },
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    avatar_el
+                                };
                                 div()
                                     .id(("conv-row", i))
                                     .w_full()
+                                    .h(px(52.))
                                     .flex_shrink_0()
-                                    .px_2p5()
-                                    .py_2()
+                                    .pl_3()
+                                    .pr_2p5()
                                     .rounded(px(8.))
                                     .cursor_pointer()
-                                    .bg(if selected { sbg } else { Hsla::transparent_black() })
+                                    .bg(Hsla::transparent_black())
                                     .border_1()
                                     .border_color(if is_running {
                                         Hsla::from(p.accent)
-                                    } else if selected {
-                                        p.border_strong
                                     } else {
                                         Hsla::transparent_black()
                                     })
-                                    .hover(move |s| s.bg(if selected { sbg } else { hbg }))
+                                    .hover(move |s| {
+                                        if selected {
+                                            s
+                                        } else {
+                                            s.bg(hbg)
+                                        }
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -1369,52 +1489,7 @@ impl YukiDesktopApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_conversation(cid.clone(), cx);
                                     }))
-                                    .child(if is_master {
-                                        div()
-                                            .size(px(30.))
-                                            .rounded(px(99.))
-                                            .bg(p.accent_soft)
-                                            .border_1()
-                                            .border_color(Hsla::from(p.accent))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(snowflake_emblem(
-                                                ("bot-snow", i),
-                                                18.0,
-                                                p.ink,
-                                                p.accent,
-                                                p.card_bg,
-                                                is_running,
-                                            ))
-                                            .into_any_element()
-                                    } else if is_group {
-                                        div()
-                                            .size(px(30.))
-                                            .rounded(px(9.))
-                                            .bg(p.accent_soft)
-                                            .border_1()
-                                            .border_color(Hsla::from(p.accent).opacity(0.75))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(p.accent)
-                                            .child("群")
-                                            .into_any_element()
-                                    } else {
-                                        let key = resolve_icon_key(&conv.avatar, &conv.role_desc, &conv.title);
-                                        bot_vector_badge_animated(
-                                            ("bot-orbit-run", i),
-                                            key,
-                                            30.0,
-                                            p.is_dark,
-                                            is_running,
-                                        )
-                                    })
+                                    .child(avatar_slot)
                                     .child(
                                         div()
                                             .flex_1()
@@ -2208,7 +2283,20 @@ impl YukiDesktopApp {
                             .min_h_0()
                             .w_full()
                             .relative()
-                            .child(main_stream)
+                            .child(
+                                div()
+                                    .size_full()
+                                    .child(main_stream)
+                                    .with_animation(
+                                        ElementId::NamedInteger(
+                                            "conv-stream-in".into(),
+                                            self.conv_seq,
+                                        ),
+                                        Animation::new(Duration::from_millis(160))
+                                            .with_easing(ease_enter),
+                                        |el, d| el.pt(px(8.0 * (1.0 - d))).opacity(0.25 + 0.75 * d),
+                                    ),
+                            )
                             .when(show_scroll_bottom_btn, |el| {
                                 el.child(
                                     div()

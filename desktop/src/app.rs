@@ -58,6 +58,7 @@ pub struct YukiDesktopApp {
     pub active_page: NavPage,
     pub nav_expanded: bool,
     pub page_seq: u64,
+    pub conv_seq: u64,
     pub icon_motions: IconMotions,
     pub root_focus: FocusHandle,
 
@@ -267,6 +268,7 @@ impl YukiDesktopApp {
             active_page: NavPage::Chat,
             nav_expanded: true,
             page_seq: 1,
+            conv_seq: 1,
             icon_motions: IconMotions::default(),
             root_focus: cx.focus_handle(),
             online: false,
@@ -1520,6 +1522,7 @@ impl YukiDesktopApp {
         }
         self.pending_bg_messages.clear();
         self.visible_msg_limit = 14;
+        self.conv_seq = self.conv_seq.wrapping_add(1);
         self.current_conv_id = Some(conv_id.clone());
         let cached = self.per_conv_messages.get(&conv_id).cloned().unwrap_or_default();
         self.messages = self.merge_active_stream_into_messages(&conv_id, cached);
