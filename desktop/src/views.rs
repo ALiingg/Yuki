@@ -1051,7 +1051,7 @@ impl YukiDesktopApp {
                 )
                 .into_any_element()
         } else {
-            let cur_streaming = self.is_current_streaming();
+            let cur_streaming = self.is_current_busy();
             let active_id = self.current_streaming_msg_id();
             let live_status = self.current_live_status();
             let active_worker_icon: Option<&'static str> = active_bot.as_ref().and_then(|b| {
@@ -1187,7 +1187,7 @@ impl YukiDesktopApp {
                     .flex()
                     .flex_col()
                     .when(
-                        self.is_current_streaming()
+                        self.is_current_busy()
                             || active_bot
                                 .as_ref()
                                 .map(|b| b.kind == "worker" && b.bot_status == "running")

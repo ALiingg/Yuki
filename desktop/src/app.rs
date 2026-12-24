@@ -38,6 +38,11 @@ pub struct ActiveStream {
     pub handle: tokio::task::JoinHandle<()>,
 }
 
+pub struct ActiveTakeover {
+    pub assistant_msg: MessageItem,
+    pub live_status: Option<String>,
+}
+
 pub struct YukiDesktopApp {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub client: YukiClient,
@@ -63,6 +68,7 @@ pub struct YukiDesktopApp {
     pub current_conv_id: Option<String>,
     pub messages: Vec<MessageItem>,
     pub active_streams: HashMap<String, ActiveStream>,
+    pub active_takeovers: HashMap<String, ActiveTakeover>,
     pub stream_gen_seq: u64,
     pub pending_bg_messages: Vec<MessageItem>,
     pub chat_input: Entity<TextareaState>,
@@ -220,6 +226,7 @@ impl YukiDesktopApp {
             current_conv_id: None,
             messages: Vec::new(),
             active_streams: HashMap::new(),
+            active_takeovers: HashMap::new(),
             stream_gen_seq: 0,
             pending_bg_messages: Vec::new(),
             chat_input,
@@ -523,92 +530,179 @@ impl YukiDesktopApp {
             }
         });
         cx.spawn(async move |this, cx| {
-            while let Ok(ev) = rx.recv().await {
+            let mut batch: Vec<BgEvent> = Vec::with_capacity(32);
+            while let Ok(first_ev) = rx.recv().await {
+                batch.clear();
+                batch.push(first_ev);
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                }
+                let only_takeover_deltas = batch
+                    .iter()
+                    .all(|e| matches!(e, BgEvent::TakeoverDelta { .. }));
                 let keep = this
                     .update(cx, |app, cx| {
-                        match ev {
-                            BgEvent::TaskCreated(t) | BgEvent::TaskUpdate(t) => {
-                                let t_sid = t.session_id.clone();
-                                app.upsert_task(t);
-                                if !t_sid.is_empty() {
-                                    let viewing_this_bot = app
-                                        .current_conv_id
-                                        .as_deref()
-                                        .and_then(|cid| app.conversations.iter().find(|c| c.id == cid))
-                                        .map(|b| b.session_id == t_sid)
-                                        .unwrap_or(false);
-                                    if viewing_this_bot {
-                                        app.scroll_chat_to_bottom(false);
+                        let mut need_scroll = false;
+                        for ev in batch.drain(..) {
+                            match ev {
+                                BgEvent::TaskCreated(t) | BgEvent::TaskUpdate(t) => {
+                                    let t_sid = t.session_id.clone();
+                                    app.upsert_task(t);
+                                    if !t_sid.is_empty() {
+                                        let viewing_this_bot = app
+                                            .current_conv_id
+                                            .as_deref()
+                                            .and_then(|cid| {
+                                                app.conversations.iter().find(|c| c.id == cid)
+                                            })
+                                            .map(|b| b.session_id == t_sid)
+                                            .unwrap_or(false);
+                                        if viewing_this_bot {
+                                            need_scroll = true;
+                                        }
                                     }
                                 }
-                            }
-                            BgEvent::TaskDone { task, message } => {
-                                let title = task.title.clone();
-                                let cid = task.conversation_id.clone();
-                                let summary_preview: String = task.result.chars().take(90).collect();
-                                app.upsert_task(task);
-                                app.task_toast = Some(format!("后台子智能体已完成：{title}（已归档工作区）"));
-                                show_tray_notification(
-                                    &format!("Yuki 子智能体已完成 · {title}"),
-                                    &summary_preview,
-                                );
-                                if let Some(msg) = message {
+                                BgEvent::TakeoverStart {
+                                    conversation_id,
+                                    message_id,
+                                    status,
+                                } => {
+                                    let msg = MessageItem {
+                                        id: message_id.clone(),
+                                        conversation_id: conversation_id.clone(),
+                                        role: "assistant".into(),
+                                        content: String::new(),
+                                        image_url: None,
+                                        tool_events: vec![status.clone()],
+                                    };
+                                    app.active_takeovers.insert(
+                                        conversation_id.clone(),
+                                        ActiveTakeover {
+                                            assistant_msg: msg.clone(),
+                                            live_status: Some(status),
+                                        },
+                                    );
                                     let same = app.current_conv_id.is_none()
-                                        || app.current_conv_id.as_deref() == Some(cid.as_str());
-                                    if same {
-                                        app.push_or_defer_bg_message(msg, cx);
+                                        || app.current_conv_id.as_deref()
+                                            == Some(conversation_id.as_str());
+                                    if same && !app.is_current_streaming() {
+                                        if !app.messages.iter().any(|m| m.id == message_id) {
+                                            app.messages.push(msg);
+                                        }
+                                        need_scroll = true;
                                     }
                                 }
-                                app.refresh_conversations(cx);
-                            }
-                            BgEvent::TaskFailed(t) => {
-                                app.task_toast = Some(format!("子智能体失败：{}", t.title));
-                                app.upsert_task(t);
-                            }
-                            BgEvent::ProactiveMessage {
-                                title,
-                                body,
-                                conversation_id,
-                                message,
-                            } => {
-                                let preview: String = body.chars().take(42).collect();
-                                app.task_toast = Some(format!("❄ {title}：{preview}"));
-                                show_tray_notification(&format!("Yuki · {title}"), &body);
-                                if let Some(msg) = message {
+                                BgEvent::TakeoverDelta {
+                                    conversation_id,
+                                    message_id,
+                                    delta,
+                                } => {
+                                    if let Some(tk) = app.active_takeovers.get_mut(&conversation_id) {
+                                        tk.live_status = None;
+                                        tk.assistant_msg.content.push_str(&delta);
+                                    }
                                     let same = app.current_conv_id.is_none()
                                         || app.current_conv_id.as_deref()
                                             == Some(conversation_id.as_str());
                                     if same {
-                                        if app.current_conv_id.is_none()
-                                            && !conversation_id.is_empty()
+                                        if let Some(m) =
+                                            app.messages.iter_mut().find(|m| m.id == message_id)
                                         {
-                                            app.current_conv_id = Some(conversation_id);
+                                            m.content.push_str(&delta);
+                                        } else if !app.is_current_streaming() {
+                                            if let Some(tk) =
+                                                app.active_takeovers.get(&conversation_id)
+                                            {
+                                                app.messages.push(tk.assistant_msg.clone());
+                                            }
                                         }
-                                        app.push_or_defer_bg_message(msg, cx);
+                                        need_scroll = true;
                                     }
                                 }
-                                app.refresh_conversations(cx);
-                            }
-                            BgEvent::BotUpdated(bot) => {
-                                let bid = bot.id.clone();
-                                app.conversations.retain(|c| c.id != bid);
-                                if bot.kind == "master" {
-                                    app.conversations.insert(0, bot);
-                                } else {
-                                    let insert_at = app
-                                        .conversations
-                                        .iter()
-                                        .position(|c| c.kind != "master")
-                                        .unwrap_or(app.conversations.len());
-                                    app.conversations.insert(insert_at, bot);
+                                BgEvent::TaskDone { task, message } => {
+                                    let title = task.title.clone();
+                                    let cid = task.conversation_id.clone();
+                                    let summary_preview: String =
+                                        task.result.chars().take(90).collect();
+                                    app.active_takeovers.remove(&cid);
+                                    app.upsert_task(task);
+                                    app.task_toast = Some(format!(
+                                        "后台子智能体已完成：{title}（已归档工作区）"
+                                    ));
+                                    show_tray_notification(
+                                        &format!("Yuki 子智能体已完成 · {title}"),
+                                        &summary_preview,
+                                    );
+                                    if let Some(msg) = message {
+                                        let same = app.current_conv_id.is_none()
+                                            || app.current_conv_id.as_deref() == Some(cid.as_str());
+                                        if same {
+                                            if let Some(existing) =
+                                                app.messages.iter_mut().find(|m| m.id == msg.id)
+                                            {
+                                                *existing = msg;
+                                                app.ensure_message_images_loaded(cx);
+                                                need_scroll = true;
+                                            } else {
+                                                app.push_or_defer_bg_message(msg, cx);
+                                            }
+                                        }
+                                    }
+                                    app.refresh_conversations(cx);
                                 }
-                                // Refresh current worker bot messages live both when a new order starts AND when it finishes
-                                if !app.is_conv_streaming(&bid)
-                                    && app.current_conv_id.as_deref() == Some(bid.as_str())
-                                {
-                                    app.reload_current_messages(cx);
+                                BgEvent::TaskFailed(t) => {
+                                    app.active_takeovers.remove(&t.conversation_id);
+                                    app.task_toast = Some(format!("子智能体失败：{}", t.title));
+                                    app.upsert_task(t);
+                                }
+                                BgEvent::ProactiveMessage {
+                                    title,
+                                    body,
+                                    conversation_id,
+                                    message,
+                                } => {
+                                    let preview: String = body.chars().take(42).collect();
+                                    app.task_toast = Some(format!("❄ {title}：{preview}"));
+                                    show_tray_notification(&format!("Yuki · {title}"), &body);
+                                    if let Some(msg) = message {
+                                        let same = app.current_conv_id.is_none()
+                                            || app.current_conv_id.as_deref()
+                                                == Some(conversation_id.as_str());
+                                        if same {
+                                            if app.current_conv_id.is_none()
+                                                && !conversation_id.is_empty()
+                                            {
+                                                app.current_conv_id = Some(conversation_id);
+                                            }
+                                            app.push_or_defer_bg_message(msg, cx);
+                                        }
+                                    }
+                                    app.refresh_conversations(cx);
+                                }
+                                BgEvent::BotUpdated(bot) => {
+                                    let bid = bot.id.clone();
+                                    app.conversations.retain(|c| c.id != bid);
+                                    if bot.kind == "master" {
+                                        app.conversations.insert(0, bot);
+                                    } else {
+                                        let insert_at = app
+                                            .conversations
+                                            .iter()
+                                            .position(|c| c.kind != "master")
+                                            .unwrap_or(app.conversations.len());
+                                        app.conversations.insert(insert_at, bot);
+                                    }
+                                    // Refresh current worker bot messages live both when a new order starts AND when it finishes
+                                    if !app.is_conv_streaming(&bid)
+                                        && app.current_conv_id.as_deref() == Some(bid.as_str())
+                                    {
+                                        app.reload_current_messages(cx);
+                                    }
                                 }
                             }
+                        }
+                        if need_scroll {
+                            app.scroll_chat_to_bottom(false);
                         }
                         cx.notify();
                         true
@@ -616,6 +710,11 @@ impl YukiDesktopApp {
                     .unwrap_or(false);
                 if !keep {
                     break;
+                }
+                if only_takeover_deltas {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
                 }
             }
         })
@@ -646,27 +745,44 @@ impl YukiDesktopApp {
     }
 
     pub fn is_conv_streaming(&self, conv_id: &str) -> bool {
-        self.active_streams.contains_key(conv_id)
+        self.active_streams.contains_key(conv_id) || self.active_takeovers.contains_key(conv_id)
     }
 
     pub fn is_current_streaming(&self) -> bool {
         self.active_streams.contains_key(&self.current_conv_key())
     }
 
+    pub fn is_current_busy(&self) -> bool {
+        let key = self.current_conv_key();
+        self.active_streams.contains_key(&key) || self.active_takeovers.contains_key(&key)
+    }
+
     pub fn has_any_stream(&self) -> bool {
-        !self.active_streams.is_empty()
+        !self.active_streams.is_empty() || !self.active_takeovers.is_empty()
     }
 
     pub fn current_live_status(&self) -> Option<String> {
+        let key = self.current_conv_key();
         self.active_streams
-            .get(&self.current_conv_key())
+            .get(&key)
             .and_then(|s| s.live_status.clone())
+            .or_else(|| {
+                self.active_takeovers
+                    .get(&key)
+                    .and_then(|t| t.live_status.clone())
+            })
     }
 
     pub fn current_streaming_msg_id(&self) -> Option<String> {
+        let key = self.current_conv_key();
         self.active_streams
-            .get(&self.current_conv_key())
+            .get(&key)
             .map(|s| s.assistant_msg.id.clone())
+            .or_else(|| {
+                self.active_takeovers
+                    .get(&key)
+                    .map(|t| t.assistant_msg.id.clone())
+            })
     }
 
     fn find_stream_key_by_gen(&self, seq: u64) -> Option<String> {
@@ -690,6 +806,11 @@ impl YukiDesktopApp {
             }
             if !msgs.iter().any(|m| m.id == st.assistant_msg.id) {
                 msgs.push(st.assistant_msg.clone());
+            }
+        }
+        if let Some(tk) = self.active_takeovers.get(conv_id) {
+            if !msgs.iter().any(|m| m.id == tk.assistant_msg.id) {
+                msgs.push(tk.assistant_msg.clone());
             }
         }
         msgs

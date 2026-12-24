@@ -632,8 +632,9 @@ class Database:
         content: str,
         image_url: str | None = None,
         tool_events: list[str] | None = None,
+        message_id: str | None = None,
     ) -> dict[str, Any]:
-        mid = uuid.uuid4().hex
+        mid = message_id or uuid.uuid4().hex
         now = _utc_now()
         tool_json = json.dumps(tool_events, ensure_ascii=False) if tool_events else None
         with self.connect() as conn:

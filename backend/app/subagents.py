@@ -528,8 +528,16 @@ async def _run_subagent_worker(
             except Exception as exc:
                 logger.warning("Failed to archive subagent report to workspace: %s", exc)
 
-            # Main Brain Yuki Takeover: synthesize subagent findings in Yuki's own persona & context
+            # Main Brain Yuki Takeover: live-stream Yuki's thinking & synthesis into Yuki's chat
+            bot_label = bot_done["title"] if bot_done else session_id
+            takeover_msg_id = uuid.uuid4().hex
+            header_prefix = f"【{bot_label} 已完成 · {title}】\n\n"
             takeover_text = ""
+            can_stream_takeover = bool(
+                conversation_id
+                and conversation_id != bot_conv_id
+                and database.get_conversation(conversation_id)
+            )
             try:
                 updated_progress = database.update_subagent_task(
                     task_id, progress_text=f"[{session_id}] Yuki 主脑正在接管整理结论…"
@@ -550,7 +558,26 @@ async def _run_subagent_worker(
                 brain_effort, _ = choose_reasoning_effort(
                     f"{title}\n{goal}\n{final_answer[:600]}",
                     configured=cfg.get("reasoning_effort", "auto"),
+                    bot_name="Yuki",
                 )
+                takeover_status = (
+                    f"Yuki 正在接收 {bot_label} 的结果并整理结论（{brain_effort}）…"
+                    if brain_effort and brain_effort not in ("none", "off", "disabled")
+                    else f"Yuki 正在接收 {bot_label} 的结果并整理结论…"
+                )
+                if can_stream_takeover:
+                    event_bus.publish(
+                        "takeover_start",
+                        {
+                            "conversation_id": conversation_id,
+                            "message_id": takeover_msg_id,
+                            "status": takeover_status,
+                            "task_id": task_id,
+                            "bot_name": bot_label,
+                            "title": title,
+                        },
+                    )
+
                 takeover_prompt = (
                     f"{persona.system_prompt}\n\n"
                     f"当前时间：{now_local}\n"
@@ -564,7 +591,7 @@ async def _run_subagent_worker(
                 takeover_user = (
                     f"【最近对话上下文】\n{history_ctx or '（无）'}\n\n"
                     f"【后台子智能体已完成任务】\n"
-                    f"- 小雪人会话：{session_id}（项目：{project_id}）\n"
+                    f"- 团队成员：{bot_label}（session_id={session_id}，项目：{project_id}）\n"
                     f"- 任务标题：{title}\n"
                     f"- 任务目标：{goal}\n"
                     f"- 已归档路径：{report_path}\n\n"
@@ -576,44 +603,65 @@ async def _run_subagent_worker(
                         {"role": "system", "content": takeover_prompt},
                         {"role": "user", "content": takeover_user},
                     ],
-                    "stream": False,
+                    "stream": True,
                 }
                 if brain_effort and brain_effort not in ("none", "off", "disabled"):
                     try:
-                        brain_resp = await oai.chat.completions.create(
+                        brain_stream = await oai.chat.completions.create(
                             **brain_kwargs, reasoning_effort=brain_effort
                         )
                     except BadRequestError:
-                        brain_resp = await oai.chat.completions.create(**brain_kwargs)
+                        brain_stream = await oai.chat.completions.create(**brain_kwargs)
                 else:
-                    brain_resp = await oai.chat.completions.create(**brain_kwargs)
-                takeover_text = (brain_resp.choices[0].message.content or "").strip()
+                    brain_stream = await oai.chat.completions.create(**brain_kwargs)
+
+                takeover_parts: list[str] = []
+                sent_header = False
+                async for ch in brain_stream:
+                    if not ch.choices:
+                        continue
+                    delta = getattr(ch.choices[0].delta, "content", None) or ""
+                    if not delta:
+                        continue
+                    takeover_parts.append(delta)
+                    if can_stream_takeover:
+                        chunk_out = (header_prefix + delta) if not sent_header else delta
+                        sent_header = True
+                        event_bus.publish(
+                            "takeover_delta",
+                            {
+                                "conversation_id": conversation_id,
+                                "message_id": takeover_msg_id,
+                                "delta": chunk_out,
+                            },
+                        )
+                takeover_text = "".join(takeover_parts).strip()
             except Exception as exc:
                 logger.warning("Main brain takeover failed for task %s: %s", task_id, exc)
 
             completed_task = database.update_subagent_task(
                 task_id,
                 status="done",
-                progress_text=f"已完成 · {bot_done['title'] if bot_done else session_id} · Yuki 已接管",
+                progress_text=f"已完成 · {bot_label} · Yuki 已接管",
                 result=final_answer,
                 image_url=generated_image_url,
             )
 
-            bot_label = bot_done["title"] if bot_done else session_id
             report_content = (
-                f"【{bot_label} 已完成 · {title}】\n\n{takeover_text}"
+                f"{header_prefix}{takeover_text}"
                 if takeover_text
-                else f"【{bot_label} 已完成 · {title}】\n\n{final_answer}"
+                else f"{header_prefix}{final_answer}"
             )
             spoken_body = takeover_text or final_answer
             saved_msg = None
-            if conversation_id and conversation_id != bot_conv_id and database.get_conversation(conversation_id):
+            if can_stream_takeover:
                 saved_msg = database.add_message(
                     conversation_id=conversation_id,
                     role="assistant",
                     content=report_content,
                     image_url=generated_image_url,
                     tool_events=[f"Yuki 主脑已接管（{bot_label}）：{title}"] + tool_log[-2:],
+                    message_id=takeover_msg_id,
                 )
 
             event_bus.publish(

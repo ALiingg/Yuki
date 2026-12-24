@@ -125,4 +125,14 @@ sealed interface BackgroundEvent {
         val spokenSummary: String
     ) : BackgroundEvent
     data class BotUpdated(val bot: ConversationItem) : BackgroundEvent
+    data class TakeoverStart(
+        val conversationId: String,
+        val messageId: String,
+        val status: String
+    ) : BackgroundEvent
+    data class TakeoverDelta(
+        val conversationId: String,
+        val messageId: String,
+        val delta: String
+    ) : BackgroundEvent
 }

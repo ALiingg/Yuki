@@ -211,6 +211,16 @@ pub enum BgEvent {
         message: Option<MessageItem>,
     },
     BotUpdated(ConversationItem),
+    TakeoverStart {
+        conversation_id: String,
+        message_id: String,
+        status: String,
+    },
+    TakeoverDelta {
+        conversation_id: String,
+        message_id: String,
+        delta: String,
+    },
 }
 
 #[derive(Clone)]
@@ -745,6 +755,58 @@ impl YukiClient {
                                     serde_json::from_value::<ConversationItem>(b.clone()).ok()
                                 }) {
                                     let _ = tx.send(BgEvent::BotUpdated(bot)).await;
+                                }
+                            }
+                            "takeover_start" => {
+                                let cid = v
+                                    .get("conversation_id")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let mid = v
+                                    .get("message_id")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let status = v
+                                    .get("status")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("Yuki 正在整理汇报…")
+                                    .to_string();
+                                if !cid.is_empty() && !mid.is_empty() {
+                                    let _ = tx
+                                        .send(BgEvent::TakeoverStart {
+                                            conversation_id: cid,
+                                            message_id: mid,
+                                            status,
+                                        })
+                                        .await;
+                                }
+                            }
+                            "takeover_delta" => {
+                                let cid = v
+                                    .get("conversation_id")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let mid = v
+                                    .get("message_id")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let delta = v
+                                    .get("delta")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !cid.is_empty() && !mid.is_empty() && !delta.is_empty() {
+                                    let _ = tx
+                                        .send(BgEvent::TakeoverDelta {
+                                            conversation_id: cid,
+                                            message_id: mid,
+                                            delta,
+                                        })
+                                        .await;
                                 }
                             }
                             _ => {}

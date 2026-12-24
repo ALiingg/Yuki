@@ -344,6 +344,22 @@ class MyGrokApi {
                                     }
                                     if (bot != null) emit(BackgroundEvent.BotUpdated(bot))
                                 }
+                                "takeover_start" -> {
+                                    val cid = obj["conversation_id"]?.jsonPrimitive?.content.orEmpty()
+                                    val mid = obj["message_id"]?.jsonPrimitive?.content.orEmpty()
+                                    val st = obj["status"]?.jsonPrimitive?.content ?: "Yuki 正在整理汇报…"
+                                    if (cid.isNotBlank() && mid.isNotBlank()) {
+                                        emit(BackgroundEvent.TakeoverStart(cid, mid, st))
+                                    }
+                                }
+                                "takeover_delta" -> {
+                                    val cid = obj["conversation_id"]?.jsonPrimitive?.content.orEmpty()
+                                    val mid = obj["message_id"]?.jsonPrimitive?.content.orEmpty()
+                                    val delta = obj["delta"]?.jsonPrimitive?.content.orEmpty()
+                                    if (cid.isNotBlank() && mid.isNotBlank() && delta.isNotEmpty()) {
+                                        emit(BackgroundEvent.TakeoverDelta(cid, mid, delta))
+                                    }
+                                }
                             }
                         }
                     }

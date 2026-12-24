@@ -83,7 +83,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         var job: Job? = null
     )
 
+    private data class ActiveTakeover(
+        var assistantMsg: MessageItem,
+        var liveStatus: String?,
+        val contentBuilder: StringBuilder,
+        var lastFlushMs: Long = 0L
+    )
+
     private val activeStreams = mutableMapOf<String, ActiveStream>()
+    private val activeTakeovers = mutableMapOf<String, ActiveTakeover>()
     private var streamGenSeq = 0L
     private var eventStreamJob: Job? = null
     private val pendingBgMessages = mutableListOf<MessageItem>()
@@ -91,20 +99,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun currentConvKey(): String = _uiState.value.currentConversationId ?: "__pending__"
 
+    private fun allBusyConvIds(): Set<String> = activeStreams.keys + activeTakeovers.keys
+
     private fun findStreamKeyByGen(gen: Long): String? =
         activeStreams.entries.firstOrNull { it.value.gen == gen }?.key
 
     private fun mergeActiveStream(convId: String, msgs: List<MessageItem>): List<MessageItem> {
-        val st = activeStreams[convId] ?: return msgs
         val out = msgs.toMutableList()
-        val hasUser = out.takeLast(3).any {
-            it.id == st.userMsg.id || (it.role == "user" && it.content == st.userMsg.content)
+        val st = activeStreams[convId]
+        if (st != null) {
+            val hasUser = out.takeLast(3).any {
+                it.id == st.userMsg.id || (it.role == "user" && it.content == st.userMsg.content)
+            }
+            if (!hasUser) {
+                out.add(st.userMsg)
+            }
+            if (out.none { it.id == st.assistantMsg.id }) {
+                out.add(st.assistantMsg.copy(content = st.contentBuilder.toString()))
+            }
         }
-        if (!hasUser) {
-            out.add(st.userMsg)
-        }
-        if (out.none { it.id == st.assistantMsg.id }) {
-            out.add(st.assistantMsg.copy(content = st.contentBuilder.toString()))
+        val tk = activeTakeovers[convId]
+        if (tk != null && out.none { it.id == tk.assistantMsg.id }) {
+            out.add(tk.assistantMsg.copy(content = tk.contentBuilder.toString()))
         }
         return out
     }
@@ -185,15 +201,74 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         when (ev) {
                             is BackgroundEvent.TaskCreated -> upsertTask(ev.task)
                             is BackgroundEvent.TaskUpdate -> upsertTask(ev.task)
+                            is BackgroundEvent.TakeoverStart -> {
+                                val msg = MessageItem(
+                                    id = ev.messageId,
+                                    conversationId = ev.conversationId,
+                                    role = "assistant",
+                                    content = "",
+                                    toolEvents = listOf(ev.status)
+                                )
+                                activeTakeovers[ev.conversationId] = ActiveTakeover(
+                                    assistantMsg = msg,
+                                    liveStatus = ev.status,
+                                    contentBuilder = StringBuilder()
+                                )
+                                val viewing = _uiState.value.currentConversationId == null ||
+                                    _uiState.value.currentConversationId == ev.conversationId
+                                if (viewing && !activeStreams.containsKey(ev.conversationId)) {
+                                    _streamingText.value = ""
+                                    _uiState.update { s ->
+                                        val nextMsgs = if (s.messages.none { it.id == msg.id }) s.messages + msg else s.messages
+                                        s.copy(
+                                            messages = nextMsgs,
+                                            isStreaming = true,
+                                            streamingMessageId = msg.id,
+                                            liveStatus = ev.status,
+                                            streamingConvIds = allBusyConvIds()
+                                        )
+                                    }
+                                } else {
+                                    _uiState.update { it.copy(streamingConvIds = allBusyConvIds()) }
+                                }
+                            }
+                            is BackgroundEvent.TakeoverDelta -> {
+                                val tk = activeTakeovers[ev.conversationId]
+                                if (tk != null) {
+                                    tk.contentBuilder.append(ev.delta)
+                                    val clearedStatus = tk.liveStatus != null
+                                    tk.liveStatus = null
+                                    val viewing = _uiState.value.currentConversationId == null ||
+                                        _uiState.value.currentConversationId == ev.conversationId
+                                    if (viewing && _uiState.value.streamingMessageId == ev.messageId) {
+                                        if (clearedStatus) {
+                                            _uiState.update { it.copy(liveStatus = null) }
+                                        }
+                                        val now = android.os.SystemClock.uptimeMillis()
+                                        if (now - tk.lastFlushMs >= 36L) {
+                                            tk.lastFlushMs = now
+                                            _streamingText.value = tk.contentBuilder.toString()
+                                        }
+                                    }
+                                }
+                            }
                             is BackgroundEvent.TaskDone -> {
                                 upsertTask(ev.task)
+                                val hadTakeover = activeTakeovers.remove(ev.task.conversationId) != null
+                                val reportMsg = ev.message
+                                val viewingTakeover = hadTakeover &&
+                                    reportMsg != null &&
+                                    _uiState.value.streamingMessageId == reportMsg.id
+                                if (viewingTakeover && reportMsg != null) {
+                                    _streamingText.value = reportMsg.content
+                                }
                                 _uiState.update { s ->
-                                    val reportMsg = ev.message
-                                    val shouldAppend = reportMsg != null &&
-                                        (s.currentConversationId == null || s.currentConversationId == ev.task.conversationId) &&
-                                        s.messages.none { it.id == reportMsg.id }
-                                    val nextMsgs = if (shouldAppend && reportMsg != null) {
-                                        if (s.isStreaming) {
+                                    val sameConv = s.currentConversationId == null ||
+                                        s.currentConversationId == ev.task.conversationId
+                                    val nextMsgs = if (reportMsg != null && sameConv) {
+                                        if (s.messages.any { it.id == reportMsg.id }) {
+                                            s.messages.map { m -> if (m.id == reportMsg.id) reportMsg else m }
+                                        } else if (s.isStreaming && !viewingTakeover) {
                                             if (pendingBgMessages.none { it.id == reportMsg.id }) {
                                                 pendingBgMessages.add(reportMsg)
                                             }
@@ -211,16 +286,27 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     }
                                     s.copy(
                                         messages = nextMsgs,
+                                        isStreaming = if (viewingTakeover) false else s.isStreaming,
+                                        streamingMessageId = if (viewingTakeover) null else s.streamingMessageId,
+                                        liveStatus = if (viewingTakeover) null else s.liveStatus,
+                                        streamingConvIds = allBusyConvIds(),
                                         subagentToast = "已完成：${ev.task.title}（点此查看）",
                                         pendingSpokenText = speak
                                     )
                                 }
+                                if (viewingTakeover) {
+                                    _streamingText.value = ""
+                                }
                                 refreshConversationsOnly()
                             }
                             is BackgroundEvent.TaskFailed -> {
+                                activeTakeovers.remove(ev.task.conversationId)
                                 upsertTask(ev.task)
                                 _uiState.update {
-                                    it.copy(subagentToast = "子智能体失败：${ev.task.title}")
+                                    it.copy(
+                                        streamingConvIds = allBusyConvIds(),
+                                        subagentToast = "子智能体失败：${ev.task.title}"
+                                    )
                                 }
                             }
                             is BackgroundEvent.ProactiveMessage -> {
@@ -424,13 +510,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun selectConversation(conv: ConversationItem) {
         // Never cancel active streams in other conversations when switching bots!
         val active = activeStreams[conv.id]
-        _streamingText.value = active?.contentBuilder?.toString().orEmpty()
+        val takeover = if (active == null) activeTakeovers[conv.id] else null
+        _streamingText.value = active?.contentBuilder?.toString()
+            ?: takeover?.contentBuilder?.toString().orEmpty()
         _uiState.update {
             it.copy(
                 currentConversationId = conv.id,
-                isStreaming = active != null,
-                streamingMessageId = active?.assistantMsg?.id,
-                liveStatus = active?.liveStatus,
+                isStreaming = active != null || takeover != null,
+                streamingMessageId = active?.assistantMsg?.id ?: takeover?.assistantMsg?.id,
+                liveStatus = active?.liveStatus ?: takeover?.liveStatus,
                 errorBanner = null
             )
         }
@@ -439,14 +527,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 .onSuccess { msgs ->
                     if (_uiState.value.currentConversationId == conv.id) {
                         val liveNow = activeStreams[conv.id]
+                        val tkNow = if (liveNow == null) activeTakeovers[conv.id] else null
                         val merged = mergeActiveStream(conv.id, msgs)
-                        _streamingText.value = liveNow?.contentBuilder?.toString().orEmpty()
+                        _streamingText.value = liveNow?.contentBuilder?.toString()
+                            ?: tkNow?.contentBuilder?.toString().orEmpty()
                         _uiState.update {
                             it.copy(
                                 messages = merged,
-                                isStreaming = liveNow != null,
-                                streamingMessageId = liveNow?.assistantMsg?.id,
-                                liveStatus = liveNow?.liveStatus
+                                isStreaming = liveNow != null || tkNow != null,
+                                streamingMessageId = liveNow?.assistantMsg?.id ?: tkNow?.assistantMsg?.id,
+                                liveStatus = liveNow?.liveStatus ?: tkNow?.liveStatus
                             )
                         }
                     }
