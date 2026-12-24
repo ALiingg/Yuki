@@ -342,9 +342,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createBot(name: String, roleDesc: String, avatar: String) {
         val cleanName = name.trim()
-        if (cleanName.isEmpty()) return
         val cleanRole = roleDesc.trim().ifEmpty { "专属执行助手" }
-        val cleanAvatar = avatar.trim().ifEmpty { "🤖" }
+        val cleanAvatar = avatar.trim().ifEmpty { "orbit" }
         viewModelScope.launch {
             runCatching { api.createBot(_uiState.value.settings, cleanName, cleanRole, cleanAvatar) }
                 .onSuccess { bot ->

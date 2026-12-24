@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import random
 import re
 from collections.abc import AsyncGenerator
 from datetime import datetime
@@ -194,30 +195,43 @@ def resolve_session_target(
 _HUMAN_BOT_NAMES = [
     "Ren", "Sora", "Kai", "Mika", "Nora", "Leo",
     "Aria", "Riku", "Hana", "Kira", "Luna", "Theo",
+    "Aoi", "Kenji", "Yuna", "Haru", "Milo", "Sena",
+    "Emi", "Taro", "Iris", "Nova", "Ciel", "Faye",
+    "Kaito", "Rei", "Zoe", "Eren", "Rina", "Koa",
+    "Mina", "Saki", "Yume", "Sion", "Aki", "Lina",
+    "Jin", "Rhea", "Kuro", "Shiro", "Vera", "Nori",
 ]
 
-
-def _pick_human_bot_name(database: Database) -> str:
-    used = {c.get("title", "").strip().lower() for c in database.list_conversations(limit=80)}
-    for candidate in _HUMAN_BOT_NAMES:
-        if candidate.lower() not in used:
-            return candidate
-    return f"Sora-{len(used) + 1}"
+VALID_BOT_ICONS = ("ops", "node", "radar", "code", "spark", "vault", "orbit")
 
 
-def _pick_bot_avatar(role_desc: str, project_id: str) -> str:
+def pick_random_bot_name(database: Database) -> str:
+    used = {c.get("title", "").strip().lower() for c in database.list_conversations(limit=120)}
+    available = [n for n in _HUMAN_BOT_NAMES if n.lower() not in used]
+    if available:
+        return random.choice(available)
+    base = random.choice(_HUMAN_BOT_NAMES)
+    return f"{base}-{len(used) + 1}"
+
+
+def pick_bot_icon(role_desc: str, project_id: str, requested: str = "") -> str:
+    req = (requested or "").strip().lower()
+    if req in VALID_BOT_ICONS:
+        return req
     low = f"{role_desc} {project_id}".lower()
     if any(k in low for k in ("senmaas", "运维", "ops", "生产", "归档", "k8s", "mysql", "堡垒")):
-        return "🛠️"
-    if any(k in low for k in ("10400", "docker", "服务器", "管家", "节点")):
-        return "🖥️"
-    if any(k in low for k in ("调研", "情报", "搜", "news", "research", "天气")):
-        return "🔎"
-    if any(k in low for k in ("画", "图", "设计", "视觉", "art", "image")):
-        return "🎨"
-    if any(k in low for k in ("代码", "开发", "dev", "yuki", "源码", "架构")):
-        return "💻"
-    return "🤖"
+        return "ops"
+    if any(k in low for k in ("10400", "node", "docker", "服务器", "管家", "节点")):
+        return "node"
+    if any(k in low for k in ("调研", "情报", "搜", "news", "research", "radar", "天气")):
+        return "radar"
+    if any(k in low for k in ("代码", "开发", "dev", "yuki", "源码", "架构", "code")):
+        return "code"
+    if any(k in low for k in ("画", "图", "设计", "视觉", "创意", "spark", "image")):
+        return "spark"
+    if any(k in low for k in ("安全", "审计", "凭证", "密钥", "vault", "security")):
+        return "vault"
+    return "orbit"
 
 
 def ensure_worker_bot(
@@ -233,20 +247,27 @@ def ensure_worker_bot(
     existing = database.get_bot_by_session(session_id)
     if existing:
         updates: dict[str, Any] = {}
-        if bot_name and bot_name.strip() and existing["title"] != bot_name.strip():
-            updates["title"] = bot_name.strip()
+        clean_name = (bot_name or "").strip()
+        if clean_name and clean_name.lower() != "random" and existing["title"] != clean_name:
+            updates["title"] = clean_name
         if bot_role and bot_role.strip() and existing["role_desc"] != bot_role.strip():
             updates["role_desc"] = bot_role.strip()
-        if bot_avatar and bot_avatar.strip() and existing["avatar"] != bot_avatar.strip():
-            updates["avatar"] = bot_avatar.strip()
+        req_icon = (bot_avatar or "").strip().lower()
+        if req_icon in VALID_BOT_ICONS and existing["avatar"] != req_icon:
+            updates["avatar"] = req_icon
         if updates:
             existing = database.update_conversation(existing["id"], **updates) or existing
             event_bus.publish("bot_updated", {"bot": existing})
         return existing
 
-    name = (bot_name or "").strip() or _pick_human_bot_name(database)
+    clean_name = (bot_name or "").strip()
+    name = (
+        clean_name
+        if (clean_name and clean_name.lower() != "random")
+        else pick_random_bot_name(database)
+    )
     role = (bot_role or "").strip() or (fallback_title.strip() if fallback_title else f"{project_id} 专员")
-    avatar = (bot_avatar or "").strip() or _pick_bot_avatar(role, project_id)
+    avatar = pick_bot_icon(role, project_id, bot_avatar)
     bot = database.create_conversation(
         title=name,
         persona="geek",

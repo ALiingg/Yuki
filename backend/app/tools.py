@@ -38,17 +38,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "create_bot",
-            "description": "在左侧机器人小队中创建一个新的专属小机器人（带独立持久化对话与上下文）。请务必给它起一个类似 Yuki 风格、简短好听像真人的英文/罗马音名字（例如：Ren、Sora、Kai、Mika、Nora、Aria、Leo、Riku、Hana、Kira、Luna、Theo），并写明清晰简短的中文职位（如：SenMaaS 生产运维、10400 系统管家、AI 情报调研员）。创建后立刻显示在左侧机器人列表中，用户也可以直接点进去和它聊天。",
+            "description": "在左侧机器人小队中创建一个新的专属小机器人（带独立持久化对话与上下文）。名字留空时系统会自动从 42 个类似 Yuki 的人名库中随机抽取不重复名字；请根据任务类型选择最贴切的专属矢量图标代号（avatar）并写明简短清晰的中文职位（role_desc）。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "类似 Yuki 风格的简短英文/罗马音人名（如：Ren、Sora、Kai、Mika、Nora、Aria）"},
-                    "role_desc": {"type": "string", "description": "简短清晰的职位说明（6-16字，如：SenMaaS 生产运维工程师）"},
-                    "avatar": {"type": "string", "description": "单个代表图标 Emoji（如 🛠️ / 🖥️ / 🔎 / 💻 / 🎨）", "default": "🤖"},
+                    "role_desc": {"type": "string", "description": "简短清晰的中文职位说明（如：SenMaaS 生产运维、10400 系统管家、AI 情报调研员）"},
+                    "avatar": {
+                        "type": "string",
+                        "enum": ["ops", "node", "radar", "code", "spark", "vault", "orbit"],
+                        "description": "按任务类型选矢量图标：ops=生产运维/终端, node=10400服务器节点, radar=情报搜索调研, code=开发架构, spark=创意视觉画图, vault=安全凭证审计, orbit=通用助手",
+                        "default": "orbit",
+                    },
+                    "name": {"type": "string", "description": "可选：留空则随机分配类似 Yuki 风格的英文人名（如 Ren / Sora / Kai / Mika / Nora / Aria）", "default": ""},
                     "project_id": {"type": "string", "description": "项目标识（如 senmaas / 10400 / research / yuki）", "default": "general"},
                     "session_id": {"type": "string", "description": "可选会话 ID（如 senmaas-ops），留空自动生成", "default": ""},
                 },
-                "required": ["name", "role_desc"],
+                "required": ["role_desc", "avatar"],
             },
         },
     },
@@ -56,15 +61,19 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delegate_task",
-            "description": "【默认首选的执行派发工具】将任何动手执行类或耗时任务异步派发给麾下的专属小机器人（gpt-6.2-sol low）执行。同一项目线的连续任务请复用已有机器人的 session_id/project_id；若需要新角色，可直接附带像真人的 bot_name 与职位 bot_role，系统会自动在左侧机器人列表创建该成员并实时记录它的执行过程！",
+            "description": "【默认首选的执行派发工具】将任何动手执行类或耗时任务异步派发给麾下的专属小机器人（gpt-6.2-sol low）执行。同一项目线的连续任务请复用已有机器人的 session_id/project_id；若需要新岗位，只需填 bot_role 并按任务类型选 bot_avatar（bot_name 留空即自动随机分配类似 Yuki 的英文人名），系统会自动在左侧小队创建该成员并实时记录执行过程！",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "简短的任务标题（4-12字）"},
                     "goal": {"type": "string", "description": "给小机器人的完整、清晰的任务目标与要求"},
-                    "bot_name": {"type": "string", "description": "可选：若新建小机器人，给它起一个类似 Yuki 风格的简短英文/罗马音人名（如：Ren、Sora、Kai、Mika、Nora、Aria）"},
-                    "bot_role": {"type": "string", "description": "可选：小机器人的简短职位（如：SenMaaS 生产运维、AI 情报调研员）"},
-                    "bot_avatar": {"type": "string", "description": "可选：单个 Emoji 头像（如 🛠️ / 🔎 / 💻）"},
+                    "bot_role": {"type": "string", "description": "可选：新成员的简短中文职位（如：SenMaaS 生产运维、AI 情报调研员）"},
+                    "bot_avatar": {
+                        "type": "string",
+                        "enum": ["ops", "node", "radar", "code", "spark", "vault", "orbit"],
+                        "description": "可选：按任务类型选矢量图标（ops=运维, node=服务器节点, radar=调研情报, code=开发, spark=创意画图, vault=安全审计, orbit=通用）",
+                    },
+                    "bot_name": {"type": "string", "description": "可选：留空自动随机分配 Yuki 同款英文人名，仅用户指定名字时填写"},
                     "session_id": {
                         "type": "string",
                         "description": "可选：已有机器人的 session_id（同一连续任务传相同 session_id 即可复用同一个机器人与上下文！）",

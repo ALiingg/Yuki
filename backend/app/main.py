@@ -32,6 +32,8 @@ from app.subagents import (
     event_bus,
     get_subagent_status_snapshot,
     launch_subagent_task,
+    pick_bot_icon,
+    pick_random_bot_name,
     sse_event_stream,
 )
 from app.workspace import workspace
@@ -73,10 +75,10 @@ def verify_auth(authorization: str | None = Header(default=None)) -> None:
 
 
 class CreateConversationReq(BaseModel):
-    title: str = "新机器人"
+    title: str = ""
     persona: str = "grok"
     kind: str = "worker"
-    avatar: str = "🤖"
+    avatar: str = ""
     role_desc: str = ""
     session_id: str = ""
     project_id: str = "general"
@@ -347,11 +349,22 @@ async def list_conversations() -> list[dict[str, Any]]:
 
 @app.post("/api/conversations", dependencies=[Depends(verify_auth)])
 async def create_conversation(req: CreateConversationReq) -> dict[str, Any]:
+    raw_title = (req.title or "").strip()
+    title = (
+        raw_title
+        if (raw_title and raw_title not in ("新机器人", "random"))
+        else pick_random_bot_name(db)
+    )
+    avatar = (
+        "snowflake"
+        if req.kind == "master"
+        else pick_bot_icon(req.role_desc, req.project_id, req.avatar)
+    )
     bot = db.create_conversation(
-        title=req.title,
+        title=title,
         persona=req.persona,
         kind=req.kind,
-        avatar=req.avatar,
+        avatar=avatar,
         role_desc=req.role_desc,
         session_id=req.session_id,
         project_id=req.project_id,

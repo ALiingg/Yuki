@@ -124,7 +124,7 @@ impl YukiDesktopApp {
         });
 
         let new_bot_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("名字，如：Ren / Sora / Kai"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("名字（留空随机，如 Ren / Sora）"));
         let new_bot_role_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("职位，如：SenMaaS 生产运维"));
 
@@ -226,7 +226,7 @@ impl YukiDesktopApp {
             show_new_bot_form: false,
             new_bot_name_input,
             new_bot_role_input,
-            new_bot_avatar: "ice".into(),
+            new_bot_avatar: "ops".into(),
             ws_files: Vec::new(),
             ws_active_path: None,
             ws_new_path_input,
@@ -690,10 +690,6 @@ impl YukiDesktopApp {
 
     pub fn create_new_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.new_bot_name_input.read(cx).value().trim().to_string();
-        if name.is_empty() {
-            self.set_banner("请先给新机器人起个名字（如：林澈）", true, cx);
-            return;
-        }
         let role_desc = self.new_bot_role_input.read(cx).value().trim().to_string();
         let role_desc = if role_desc.is_empty() {
             "专属执行助手".to_string()

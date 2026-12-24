@@ -2,6 +2,7 @@
 
 mod api;
 mod app;
+mod icons;
 mod markdown;
 mod motion;
 mod platform;

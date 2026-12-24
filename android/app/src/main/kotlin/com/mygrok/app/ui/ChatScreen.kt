@@ -115,11 +115,14 @@ import com.mygrok.app.data.MemoryItem
 import com.mygrok.app.data.MessageItem
 import com.mygrok.app.data.ReminderItem
 import com.mygrok.app.data.SubagentTaskItem
+import com.mygrok.app.ui.components.BOT_ICON_KEYS
+import com.mygrok.app.ui.components.BotVectorBadge
 import com.mygrok.app.ui.components.GrokVoiceLivePanel
 import com.mygrok.app.ui.components.MarkdownText
 import com.mygrok.app.ui.components.ShimmerStatusPill
 import com.mygrok.app.ui.components.SubagentLiveIsland
 import com.mygrok.app.ui.components.YukiBreathingOrb
+import com.mygrok.app.ui.components.resolveBotIconKey
 import com.mygrok.app.ui.theme.GrokAccent
 import com.mygrok.app.ui.theme.GrokBlack
 import com.mygrok.app.ui.theme.GrokBorder
@@ -307,45 +310,12 @@ fun ChatScreen(
                                     .padding(horizontal = 14.dp, vertical = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                val toneColor = when (conv.avatar.lowercase()) {
-                                    "ice" -> Color(0xFF38BDF8)
-                                    "mint" -> Color(0xFF10B981)
-                                    "violet" -> Color(0xFF8B5CF6)
-                                    "amber" -> Color(0xFFF59E0B)
-                                    "rose" -> Color(0xFFF43F5E)
-                                    "cyan" -> Color(0xFF06B6D4)
-                                    else -> {
-                                        val palette = listOf(
-                                            Color(0xFF38BDF8),
-                                            Color(0xFF10B981),
-                                            Color(0xFF8B5CF6),
-                                            Color(0xFFF59E0B),
-                                            Color(0xFFF43F5E),
-                                            Color(0xFF06B6D4)
-                                        )
-                                        palette[(conv.title.hashCode() and 0x7FFFFFFF) % palette.size]
-                                    }
-                                }
-                                val monogram = conv.title.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "Y"
-                                Box(
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isMaster) GrokAccent.copy(alpha = 0.2f) else toneColor.copy(alpha = 0.16f))
-                                        .border(
-                                            1.dp,
-                                            if (isMaster || isRunning) GrokAccent else toneColor.copy(alpha = 0.45f),
-                                            CircleShape
-                                        ),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = if (isMaster) "❄" else monogram,
-                                        color = if (isMaster) GrokAccent else toneColor,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = if (isMaster) 16.sp else 14.sp
-                                    )
-                                }
+                                val iconKey = if (isMaster) "snowflake" else resolveBotIconKey(conv.avatar, conv.roleDesc, conv.title)
+                                BotVectorBadge(
+                                    iconKey = iconKey,
+                                    badgeSize = 34.dp,
+                                    highlighted = isMaster || isRunning
+                                )
                                 Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -674,37 +644,20 @@ fun ChatScreen(
     if (showCreateBotDialog) {
         var bName by remember { mutableStateOf("") }
         var bRole by remember { mutableStateOf("") }
-        var bAvatar by remember { mutableStateOf("ice") }
-        val colorChoices = listOf(
-            "ice" to Color(0xFF38BDF8),
-            "mint" to Color(0xFF10B981),
-            "violet" to Color(0xFF8B5CF6),
-            "amber" to Color(0xFFF59E0B),
-            "rose" to Color(0xFFF43F5E),
-            "cyan" to Color(0xFF06B6D4)
-        )
+        var bAvatar by remember { mutableStateOf("ops") }
         AlertDialog(
             onDismissRequest = { showCreateBotDialog = false },
             containerColor = GrokSurface,
             title = { Text("创建新机器人", color = GrokTextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        colorChoices.forEach { (tag, col) ->
-                            val sel = bAvatar == tag
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(CircleShape)
-                                    .border(if (sel) 2.dp else 1.dp, if (sel) col else GrokBorder, CircleShape)
-                                    .clickable { bAvatar = tag },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(16.dp)
-                                        .clip(CircleShape)
-                                        .background(col)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        BOT_ICON_KEYS.forEach { key ->
+                            Box(modifier = Modifier.clickable { bAvatar = key }) {
+                                BotVectorBadge(
+                                    iconKey = key,
+                                    badgeSize = 32.dp,
+                                    highlighted = bAvatar == key
                                 )
                             }
                         }
@@ -712,7 +665,7 @@ fun ChatScreen(
                     OutlinedTextField(
                         value = bName,
                         onValueChange = { bName = it },
-                        label = { Text("名字（如：Ren / Sora / Kai）") },
+                        label = { Text("名字（留空随机，如 Ren / Sora）") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -728,11 +681,9 @@ fun ChatScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        if (bName.isNotBlank()) {
-                            viewModel.createBot(bName, bRole, bAvatar)
-                            showCreateBotDialog = false
-                            scope.launch { drawerState.close() }
-                        }
+                        viewModel.createBot(bName, bRole, bAvatar)
+                        showCreateBotDialog = false
+                        scope.launch { drawerState.close() }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = GrokAccent, contentColor = GrokBlack)
                 ) { Text("创建") }
