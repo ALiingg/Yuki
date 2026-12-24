@@ -183,6 +183,10 @@ class Database:
         ov = self.get_runtime_settings()
         return {
             "default_model": ov.get("default_model") or settings.default_model,
+            "subagent_model": ov.get("subagent_model") or settings.subagent_model,
+            "subagent_reasoning_effort": ov.get(
+                "subagent_reasoning_effort", settings.subagent_reasoning_effort
+            ),
             "vision_model": ov.get("vision_model") or settings.vision_model or ov.get("default_model") or settings.default_model,
             "image_model": ov.get("image_model") or settings.image_model,
             "reasoning_effort": ov.get("reasoning_effort", settings.reasoning_effort),

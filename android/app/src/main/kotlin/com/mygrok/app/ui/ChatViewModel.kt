@@ -406,15 +406,22 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val activeId = _uiState.value.streamingMessageId
         streamJob?.cancel()
         _uiState.update { s ->
+            val updatedMessages = if (activeId != null) {
+                if (partial.isNotEmpty()) {
+                    s.messages.map { m -> if (m.id == activeId) m.copy(content = partial) else m }
+                } else {
+                    s.messages.filterNot { m ->
+                        m.id == activeId && m.content.isBlank() && m.imageUrl == null && m.toolEvents.isEmpty()
+                    }
+                }
+            } else {
+                s.messages
+            }
             s.copy(
                 isStreaming = false,
                 streamingMessageId = null,
                 liveStatus = null,
-                messages = if (activeId != null && partial.isNotEmpty()) {
-                    s.messages.map { m -> if (m.id == activeId) m.copy(content = partial) else m }
-                } else {
-                    s.messages
-                }
+                messages = updatedMessages
             )
         }
         _streamingText.value = ""

@@ -118,6 +118,8 @@ class WorkspaceWriteReq(BaseModel):
 
 class RuntimeSettingsReq(BaseModel):
     default_model: str | None = None
+    subagent_model: str | None = None
+    subagent_reasoning_effort: str | None = None
     vision_model: str | None = None
     image_model: str | None = None
     reasoning_effort: str | None = None

@@ -654,17 +654,30 @@
       <div class="card">
         <div class="form-grid" style="margin-bottom:16px;">
           <div class="field">
-            <label>默认对话模型 (DEFAULT_MODEL)</label>
+            <label>默认主脑对话模型 (DEFAULT_MODEL)</label>
             <input id="cfg-default-model" list="upstream-models-list" />
             <datalist id="upstream-models-list"></datalist>
           </div>
           <div class="field">
-            <label>思考等级 (reasoning_effort)</label>
+            <label>主脑思考等级 (reasoning_effort)</label>
             <select id="cfg-reasoning-effort">
               <option value="low">low（低思考 · 快速直给，推荐）</option>
               <option value="medium">medium（中等思考）</option>
               <option value="high">high（深度思考）</option>
               <option value="none">none（不传思考等级）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>后台执行子智能体模型 (SUBAGENT_MODEL)</label>
+            <input id="cfg-subagent-model" list="upstream-models-list" placeholder="gpt-6.2-sol" />
+          </div>
+          <div class="field">
+            <label>子智能体思考等级 (SUBAGENT_REASONING_EFFORT)</label>
+            <select id="cfg-subagent-effort">
+              <option value="low">low（快速执行，推荐）</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="none">none</option>
             </select>
           </div>
           <div class="field">
@@ -1069,6 +1082,8 @@
     async function loadSettings() {
       const cfg = await api("/api/admin/settings");
       document.getElementById("cfg-default-model").value = cfg.default_model || "";
+      document.getElementById("cfg-subagent-model").value = cfg.subagent_model || "gpt-6.2-sol";
+      document.getElementById("cfg-subagent-effort").value = cfg.subagent_reasoning_effort || "low";
       document.getElementById("cfg-vision-model").value = cfg.vision_model || "";
       document.getElementById("cfg-image-model").value = cfg.image_model || "";
       document.getElementById("cfg-reasoning-effort").value = cfg.reasoning_effort || "low";
@@ -1094,6 +1109,8 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           default_model: document.getElementById("cfg-default-model").value.trim(),
+          subagent_model: document.getElementById("cfg-subagent-model").value.trim(),
+          subagent_reasoning_effort: document.getElementById("cfg-subagent-effort").value,
           vision_model: document.getElementById("cfg-vision-model").value.trim(),
           image_model: document.getElementById("cfg-image-model").value.trim(),
           reasoning_effort: document.getElementById("cfg-reasoning-effort").value,

@@ -94,8 +94,12 @@ async def _run_subagent_worker(
         api_key=settings.openai_api_key or "not-set",
         base_url=settings.openai_base_url,
     )
-    model = model_override or cfg["default_model"]
-    effort = (cfg.get("reasoning_effort") or "").strip().lower()
+    model = model_override or cfg.get("subagent_model") or cfg["default_model"]
+    effort = (
+        cfg.get("subagent_reasoning_effort")
+        or cfg.get("reasoning_effort")
+        or "low"
+    ).strip().lower()
     tools = get_tool_definitions(
         enable_search=True, include_delegate=False, database=database
     )
@@ -115,9 +119,9 @@ async def _run_subagent_worker(
         mem_hint = "\n已知核心记忆：\n" + "\n".join(f"- {m['content']}" for m in pinned[:6])
 
     system_prompt = (
-        "你是 Yuki 派出的后台执行子智能体，负责独立、彻底地完成用户委托的后台任务。"
-        "你拥有联网搜索、网页抓取、生图、记忆保存、提醒创建以及 Yuki 专属工作区读写工具（workspace_*）。"
-        "请直接执行所需工具，最后用清晰、精炼的中文 Markdown 输出结构化结果（结论先行），供 Yuki 主动汇报给用户。"
+        "你是 Yuki 派出的后台执行子智能体（默认运行在快速执行模型 gpt-6.2-sol low 上），负责独立、彻底、利落地完成所有动手执行类任务。"
+        "你拥有联网搜索、网页抓取、生图、10400 基础设施与 Docker 巡检/日志、SenMaaS 凭证查询与安全续期、外部 MCP 工具、记忆保存、提醒创建以及 Yuki 专属工作区读写工具（workspace_*）。"
+        "请直接动手调用所需工具拿到真实结果，不要空谈步骤；最后用清晰、精炼的中文 Markdown 输出结构化结果（结论先行），供主脑 Yuki 汇报给用户。"
         f"\n当前时间：{now_local}"
         f"{mem_hint}"
     )

@@ -1,8 +1,8 @@
-[package]
+﻿[package]
 name = "yuki-desktop"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
-description = "Yuki Desktop — Argus-styled Rust + GPUI Personal AI Assistant"
+description = "Yuki Desktop 鈥?Argus-styled Rust + GPUI Personal AI Assistant"
 
 [[bin]]
 name = "yuki-desktop"
@@ -49,3 +49,4 @@ lto = "thin"
 opt-level = 3
 panic = "abort"
 strip = true
+

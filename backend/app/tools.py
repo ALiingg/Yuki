@@ -25,7 +25,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delegate_task",
-            "description": "将耗时任务（深度联网调研、多网页汇总、画图生成、长报告或复杂多步操作）异步派发给后台子智能体执行。调用后会立即返回，绝不阻塞与用户的当前对话，子智能体完成后会自动把结果推送并汇报给用户，同时把报告保存到工作区。",
+            "description": "【默认首选的执行派发工具】将任何动手执行类或耗时任务（包括但不限于：SenMaaS 堡垒机/数据库凭证检查与续期、10400 节点与 Docker 容器巡检/查日志、服务探测、外部 MCP 调用、联网搜索、网页抓取、画图生成、整理写工作区报告）异步派发给后台执行子智能体（gpt-6.2-sol low）去干。调用后会立即返回，绝不阻塞与用户的当前对话，子智能体完成后会自动把结果推送汇报给用户并归档到工作区。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -235,7 +235,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "senmaas_cred_renew",
-            "description": "在 10400 上安全检查并自动续期 SenMaaS 堡垒机 SSH 或数据库访问串（串行加锁防并发冲突，绝不泄露明文密码）。注意：默认 force=false（若堡垒机上现有串仍有效>1小时则直接采用），除非用户明确要求强制更换否则不要传 force=true。",
+            "description": "在 10400 上安全检查并自动续期 SenMaaS 堡垒机 SSH 或数据库访问串（串行加锁防并发冲突，绝不泄露明文密码）。提示：在主对话中优先通过 delegate_task 派给后台子智能体执行此操作，以免阻塞聊天。默认 force=false（若现有串仍有效>1小时则直接采用），除非用户明确要求强制更换否则不要传 force=true。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -313,20 +313,43 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
+_SUBAGENT_EXECUTION_TOOLS = {
+    "web_search",
+    "fetch_webpage",
+    "generate_image",
+    "infra_host_health",
+    "infra_docker_status",
+    "infra_docker_logs",
+    "infra_http_probe",
+    "senmaas_cred_status",
+    "senmaas_cred_renew",
+    "workspace_write",
+}
+
+
 def get_tool_definitions(
     enable_search: bool = True,
     include_delegate: bool = True,
     database: Database | None = None,
 ) -> list[dict[str, Any]]:
     tools = list(TOOL_DEFINITIONS)
+    if include_delegate:
+        # Main brain Yuki stays ultra-fast & non-blocking: delegates all I/O & ops execution to subagents (gpt-6.2-sol low)
+        tools = [
+            t
+            for t in tools
+            if t["function"]["name"] not in _SUBAGENT_EXECUTION_TOOLS
+        ]
+        return tools
+
+    # Subagent execution worker gets all execution tools + dynamic MCP tools
+    tools = [t for t in tools if t["function"]["name"] != "delegate_task"]
     if not enable_search:
         tools = [
             t
             for t in tools
             if t["function"]["name"] not in ("web_search", "fetch_webpage")
         ]
-    if not include_delegate:
-        tools = [t for t in tools if t["function"]["name"] != "delegate_task"]
     if database is not None:
         tools.extend(build_dynamic_mcp_tool_definitions(database))
     return tools

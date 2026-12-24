@@ -916,16 +916,18 @@ private fun FloatingPillComposer(
                         )
                     }
 
+                    val hasDraft = inputText.isNotBlank() || attachedImageUri != null
+                    val showStopOnly = isStreaming && !hasDraft
                     IconButton(
-                        onClick = if (isStreaming) onStop else onSend,
+                        onClick = if (showStopOnly) onStop else onSend,
                         modifier = Modifier
                             .size(42.dp)
                             .clip(CircleShape)
-                            .background(if (isStreaming) GrokDanger else Color.White)
+                            .background(if (showStopOnly) GrokDanger else Color.White)
                     ) {
                         Icon(
-                            imageVector = if (isStreaming) Icons.Default.Stop else Icons.AutoMirrored.Filled.Send,
-                            contentDescription = if (isStreaming) "停止" else "发送",
+                            imageVector = if (showStopOnly) Icons.Default.Stop else Icons.AutoMirrored.Filled.Send,
+                            contentDescription = if (showStopOnly) "停止" else "发送",
                             tint = GrokBlack,
                             modifier = Modifier.size(19.dp)
                         )

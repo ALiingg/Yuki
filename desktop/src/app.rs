@@ -48,12 +48,15 @@ pub struct YukiDesktopApp {
     pub banner: Option<(String, bool)>,
 
     // Chat state
+    pub main_window: AnyWindowHandle,
     pub personas: Vec<PersonaItem>,
     pub conversations: Vec<ConversationItem>,
     pub current_conv_id: Option<String>,
     pub messages: Vec<MessageItem>,
     pub is_streaming: bool,
     pub streaming_msg_id: Option<String>,
+    pub stream_gen: u64,
+    pub active_stream_handle: Option<tokio::task::JoinHandle<()>>,
     pub live_status: Option<String>,
     pub chat_input: Entity<InputState>,
     pub _chat_input_sub: Subscription,
@@ -103,11 +106,11 @@ impl YukiDesktopApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let chat_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("问 Yuki 任何事…（按 Enter 发送，耗时活自动派给后台子智能体）")
+            InputState::new(window, cx).placeholder("问 Yuki 任何事…（Enter 发送，输出时也可随时继续发或打断）")
         });
-        let chat_input_sub = cx.subscribe(&chat_input, |this, _, ev: &InputEvent, cx| {
+        let chat_input_sub = cx.subscribe_in(&chat_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.send_chat_from_input(cx);
+                this.send_chat_from_input_with_window(window, cx);
             }
         });
 
@@ -172,6 +175,7 @@ impl YukiDesktopApp {
                 searxng_url: String::new(),
             },
             banner: None,
+            main_window: window.window_handle(),
             personas: vec![
                 PersonaItem {
                     id: "grok".into(),
@@ -194,6 +198,8 @@ impl YukiDesktopApp {
             messages: Vec::new(),
             is_streaming: false,
             streaming_msg_id: None,
+            stream_gen: 0,
+            active_stream_handle: None,
             live_status: None,
             chat_input,
             _chat_input_sub: chat_input_sub,
@@ -644,11 +650,33 @@ impl YukiDesktopApp {
         .detach();
     }
 
+    pub fn interrupt_stream(&mut self, cx: &mut Context<Self>) {
+        self.stream_gen = self.stream_gen.wrapping_add(1);
+        if let Some(handle) = self.active_stream_handle.take() {
+            handle.abort();
+        }
+        if let Some(active_id) = self.streaming_msg_id.take() {
+            if let Some(pos) = self.messages.iter().position(|m| m.id == active_id) {
+                let m = &self.messages[pos];
+                if m.content.trim().is_empty() && m.image_url.is_none() && m.tool_events.is_empty() {
+                    self.messages.remove(pos);
+                }
+            }
+        }
+        self.is_streaming = false;
+        self.live_status = None;
+        cx.notify();
+    }
+
     pub fn send_chat_from_input(&mut self, cx: &mut Context<Self>) {
         let text = self.chat_input.read(cx).value().trim().to_string();
         if text.is_empty() && self.attached_image.is_none() {
             return;
         }
+        let input = self.chat_input.clone();
+        let _ = self.main_window.update(cx, |_, win, cx| {
+            input.update(cx, |s, cx| s.set_value("", win, cx));
+        });
         let effective = if text.is_empty() {
             "请帮我看看这张图".to_string()
         } else {
@@ -678,8 +706,11 @@ impl YukiDesktopApp {
 
     pub fn send_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
         if self.is_streaming {
-            return;
+            self.interrupt_stream(cx);
         }
+        self.stream_gen = self.stream_gen.wrapping_add(1);
+        let my_gen = self.stream_gen;
+
         let user_id = format!("u-{}", uuid::Uuid::new_v4());
         let ai_id = format!("a-{}", uuid::Uuid::new_v4());
         let conv_id = self.current_conv_id.clone();
@@ -716,16 +747,20 @@ impl YukiDesktopApp {
         let cfg = self.config.clone();
         let rt = self.rt.clone();
         let (tx, rx) = async_channel::unbounded::<ChatStreamEvent>();
-        rt.spawn(async move {
+        let join = rt.spawn(async move {
             client
                 .stream_chat(&cfg, conv_id, prompt, img_data_url, tx)
                 .await;
         });
+        self.active_stream_handle = Some(join);
 
         cx.spawn(async move |this, cx| {
             while let Ok(ev) = rx.recv().await {
                 let keep = this
                     .update(cx, |app, cx| {
+                        if app.stream_gen != my_gen {
+                            return false;
+                        }
                         match ev {
                             ChatStreamEvent::Meta { conversation_id } => {
                                 app.current_conv_id = Some(conversation_id);
@@ -754,6 +789,7 @@ impl YukiDesktopApp {
                             ChatStreamEvent::Done(saved) => {
                                 app.is_streaming = false;
                                 app.streaming_msg_id = None;
+                                app.active_stream_handle = None;
                                 app.live_status = None;
                                 if let Some(sv) = saved {
                                     if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id)
@@ -777,6 +813,7 @@ impl YukiDesktopApp {
                             ChatStreamEvent::Error(err) => {
                                 app.is_streaming = false;
                                 app.streaming_msg_id = None;
+                                app.active_stream_handle = None;
                                 app.live_status = None;
                                 app.set_banner(format!("对话出错：{err}"), true, cx);
                                 return false;
@@ -791,9 +828,10 @@ impl YukiDesktopApp {
                 }
             }
             let _ = this.update(cx, |app, cx| {
-                if app.is_streaming {
+                if app.stream_gen == my_gen && app.is_streaming {
                     app.is_streaming = false;
                     app.streaming_msg_id = None;
+                    app.active_stream_handle = None;
                     app.live_status = None;
                     cx.notify();
                 }

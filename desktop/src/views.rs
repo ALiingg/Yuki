@@ -959,11 +959,22 @@ impl YukiDesktopApp {
                             .items_center()
                             .gap_2()
                             .child(div().flex_1().child(Input::new(&self.chat_input)))
+                            .when(self.is_streaming, |el| {
+                                el.child(
+                                    Button::new("chat-stop-btn")
+                                        .ghost()
+                                        .small()
+                                        .label("停止")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.interrupt_stream(cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("chat-send-btn")
                                     .primary()
                                     .small()
-                                    .label(if self.is_streaming { "输出中…" } else { "发送" })
+                                    .label("发送")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.send_chat_from_input_with_window(window, cx);
                                     })),

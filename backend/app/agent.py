@@ -264,7 +264,7 @@ async def stream_chat_turn(
                         conversation_id=conversation_id,
                         title=d_args.get("title") or "后台任务",
                         goal=d_args.get("goal") or user_message,
-                        model_override=model_override,
+                        model_override=None,
                     )
                     yield _sse("task_started", {"task": task})
                     result_str = json.dumps(
