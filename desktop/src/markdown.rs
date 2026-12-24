@@ -1,4 +1,8 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::Sizable;
@@ -19,11 +23,34 @@ enum MdBlock {
     Paragraph(String),
 }
 
+thread_local! {
+    static MD_BLOCK_CACHE: RefCell<HashMap<(usize, u64), Rc<Vec<MdBlock>>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn parse_blocks_cached(raw: &str) -> Rc<Vec<MdBlock>> {
+    let mut h = DefaultHasher::new();
+    raw.hash(&mut h);
+    let key = (raw.len(), h.finish());
+    MD_BLOCK_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(hit) = map.get(&key) {
+            return hit.clone();
+        }
+        if map.len() > 256 {
+            map.clear();
+        }
+        let parsed = Rc::new(parse_blocks(raw));
+        map.insert(key, parsed.clone());
+        parsed
+    })
+}
+
 pub fn render_markdown(p: &ArgusPalette, msg_idx: usize, raw: &str) -> impl IntoElement {
-    let blocks = parse_blocks(raw);
+    let blocks = parse_blocks_cached(raw);
     let mut els: Vec<AnyElement> = Vec::with_capacity(blocks.len());
 
-    for (bi, block) in blocks.into_iter().enumerate() {
+    for (bi, block) in blocks.iter().enumerate() {
         let uid = msg_idx * 1000 + bi;
         match block {
             MdBlock::SubagentHeader(title) => {
@@ -59,7 +86,7 @@ pub fn render_markdown(p: &ArgusPalette, msg_idx: usize, raw: &str) -> impl Into
                         .text_size(px(sz))
                         .font_weight(FontWeight::BOLD)
                         .text_color(p.ink)
-                        .child(render_inline(p, uid, &text))
+                        .child(render_inline(p, uid, text))
                         .into_any_element(),
                 );
             }
@@ -85,7 +112,7 @@ pub fn render_markdown(p: &ArgusPalette, msg_idx: usize, raw: &str) -> impl Into
                                 .text_size(px(13.5))
                                 .line_height(px(22.))
                                 .text_color(p.ink)
-                                .child(render_inline(p, uid, &text)),
+                                .child(render_inline(p, uid, text)),
                         )
                         .into_any_element(),
                 );
@@ -112,7 +139,7 @@ pub fn render_markdown(p: &ArgusPalette, msg_idx: usize, raw: &str) -> impl Into
                                 .text_size(px(13.5))
                                 .line_height(px(22.))
                                 .text_color(p.ink)
-                                .child(render_inline(p, uid, &text)),
+                                .child(render_inline(p, uid, text)),
                         )
                         .into_any_element(),
                 );
@@ -130,7 +157,7 @@ pub fn render_markdown(p: &ArgusPalette, msg_idx: usize, raw: &str) -> impl Into
                         .text_size(px(13.))
                         .line_height(px(20.))
                         .text_color(p.ink_2)
-                        .child(render_inline(p, uid, &text))
+                        .child(render_inline(p, uid, text))
                         .into_any_element(),
                 );
             }
@@ -149,7 +176,7 @@ pub fn render_markdown(p: &ArgusPalette, msg_idx: usize, raw: &str) -> impl Into
                 let lang_lbl = if lang.is_empty() {
                     "code".to_string()
                 } else {
-                    lang
+                    lang.clone()
                 };
                 els.push(
                     div()
@@ -197,13 +224,13 @@ pub fn render_markdown(p: &ArgusPalette, msg_idx: usize, raw: &str) -> impl Into
                                 .text_size(px(12.5))
                                 .line_height(px(19.))
                                 .text_color(rgb(0xe5e7ef))
-                                .child(code),
+                                .child(code.clone()),
                         )
                         .into_any_element(),
                 );
             }
             MdBlock::Table { headers, rows } => {
-                els.push(render_table(p, uid, &headers, &rows).into_any_element());
+                els.push(render_table(p, uid, headers, rows).into_any_element());
             }
             MdBlock::Paragraph(text) => {
                 els.push(
@@ -212,7 +239,7 @@ pub fn render_markdown(p: &ArgusPalette, msg_idx: usize, raw: &str) -> impl Into
                         .text_size(px(13.5))
                         .line_height(px(22.))
                         .text_color(p.ink)
-                        .child(render_inline(p, uid, &text))
+                        .child(render_inline(p, uid, text))
                         .into_any_element(),
                 );
             }

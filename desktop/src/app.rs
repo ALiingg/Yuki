@@ -1026,107 +1026,187 @@ impl YukiDesktopApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            while let Ok(ev) = rx.recv().await {
+            let mut batch: Vec<ChatStreamEvent> = Vec::with_capacity(32);
+            while let Ok(first_ev) = rx.recv().await {
+                batch.clear();
+                batch.push(first_ev);
+                // Drain all queued SSE events already buffered in the channel into one frame update
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                }
+
+                let mut only_deltas = true;
+                let mut stream_ended = false;
+
                 let keep = this
                     .update(cx, |app, cx| {
-                        let Some(stream_key) = app.find_stream_key_by_gen(my_gen) else {
+                        let Some(mut stream_key) = app.find_stream_key_by_gen(my_gen) else {
                             return false;
                         };
-                        let is_viewing = app.current_conv_key() == stream_key;
+                        let mut is_viewing = app.current_conv_key() == stream_key;
+                        let mut delta_buf = String::new();
+                        let mut need_scroll = false;
 
-                        match ev {
-                            ChatStreamEvent::Meta { conversation_id } => {
-                                if stream_key != conversation_id {
-                                    if let Some(mut st) = app.active_streams.remove(&stream_key) {
-                                        st.user_msg.conversation_id = conversation_id.clone();
-                                        st.assistant_msg.conversation_id = conversation_id.clone();
-                                        app.active_streams.insert(conversation_id.clone(), st);
-                                    }
-                                    if is_viewing {
-                                        app.current_conv_id = Some(conversation_id);
-                                    }
+                        let flush_deltas =
+                            |app: &mut YukiDesktopApp,
+                             stream_key: &str,
+                             is_viewing: bool,
+                             ai_id: &str,
+                             delta_buf: &mut String,
+                             need_scroll: &mut bool| {
+                                if delta_buf.is_empty() {
+                                    return;
                                 }
-                            }
-                            ChatStreamEvent::Status(s) => {
-                                if let Some(st) = app.active_streams.get_mut(&stream_key) {
-                                    st.live_status = Some(s.clone());
-                                    st.assistant_msg.tool_events.push(s.clone());
-                                }
-                                if is_viewing {
-                                    if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
-                                        m.tool_events.push(s);
-                                    }
-                                    app.scroll_chat_to_bottom(false);
-                                }
-                            }
-                            ChatStreamEvent::Delta(chunk) => {
-                                if let Some(st) = app.active_streams.get_mut(&stream_key) {
+                                if let Some(st) = app.active_streams.get_mut(stream_key) {
                                     st.live_status = None;
-                                    st.assistant_msg.content.push_str(&chunk);
+                                    st.assistant_msg.content.push_str(delta_buf);
                                 }
                                 if is_viewing {
-                                    if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
-                                        m.content.push_str(&chunk);
+                                    if let Some(m) =
+                                        app.messages.iter_mut().find(|m| m.id == ai_id)
+                                    {
+                                        m.content.push_str(delta_buf);
                                     }
-                                    app.scroll_chat_to_bottom(false);
+                                    *need_scroll = true;
                                 }
-                            }
-                            ChatStreamEvent::Image { url } => {
-                                if let Some(st) = app.active_streams.get_mut(&stream_key) {
-                                    st.assistant_msg.image_url = Some(url.clone());
+                                delta_buf.clear();
+                            };
+
+                        for ev in batch.drain(..) {
+                            match ev {
+                                ChatStreamEvent::Delta(chunk) => {
+                                    delta_buf.push_str(&chunk);
                                 }
-                                if is_viewing {
-                                    if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
-                                        m.image_url = Some(url);
-                                    }
-                                    app.ensure_message_images_loaded(cx);
-                                    app.scroll_chat_to_bottom(false);
-                                }
-                            }
-                            ChatStreamEvent::TaskStarted(t) => {
-                                app.upsert_task(t);
-                            }
-                            ChatStreamEvent::Done(saved) => {
-                                app.active_streams.remove(&stream_key);
-                                if is_viewing {
-                                    if let Some(sv) = saved {
-                                        if let Some(m) =
-                                            app.messages.iter_mut().find(|m| m.id == ai_id)
-                                        {
-                                            if !sv.content.is_empty() {
-                                                m.content = sv.content;
-                                            }
-                                            if sv.image_url.is_some() {
-                                                m.image_url = sv.image_url;
-                                            }
-                                            if !sv.tool_events.is_empty() {
-                                                m.tool_events = sv.tool_events;
+                                other => {
+                                    only_deltas = false;
+                                    flush_deltas(
+                                        app,
+                                        &stream_key,
+                                        is_viewing,
+                                        &ai_id,
+                                        &mut delta_buf,
+                                        &mut need_scroll,
+                                    );
+                                    match other {
+                                        ChatStreamEvent::Meta { conversation_id } => {
+                                            if stream_key != conversation_id {
+                                                if let Some(mut st) =
+                                                    app.active_streams.remove(&stream_key)
+                                                {
+                                                    st.user_msg.conversation_id =
+                                                        conversation_id.clone();
+                                                    st.assistant_msg.conversation_id =
+                                                        conversation_id.clone();
+                                                    app.active_streams
+                                                        .insert(conversation_id.clone(), st);
+                                                }
+                                                stream_key = conversation_id.clone();
+                                                if is_viewing {
+                                                    app.current_conv_id = Some(conversation_id);
+                                                }
+                                                is_viewing = app.current_conv_key() == stream_key;
                                             }
                                         }
-                                        app.ensure_message_images_loaded(cx);
+                                        ChatStreamEvent::Status(s) => {
+                                            if let Some(st) = app.active_streams.get_mut(&stream_key)
+                                            {
+                                                st.live_status = Some(s.clone());
+                                                st.assistant_msg.tool_events.push(s.clone());
+                                            }
+                                            if is_viewing {
+                                                if let Some(m) =
+                                                    app.messages.iter_mut().find(|m| m.id == ai_id)
+                                                {
+                                                    m.tool_events.push(s);
+                                                }
+                                                need_scroll = true;
+                                            }
+                                        }
+                                        ChatStreamEvent::Image { url } => {
+                                            if let Some(st) = app.active_streams.get_mut(&stream_key)
+                                            {
+                                                st.assistant_msg.image_url = Some(url.clone());
+                                            }
+                                            if is_viewing {
+                                                if let Some(m) =
+                                                    app.messages.iter_mut().find(|m| m.id == ai_id)
+                                                {
+                                                    m.image_url = Some(url);
+                                                }
+                                                app.ensure_message_images_loaded(cx);
+                                                need_scroll = true;
+                                            }
+                                        }
+                                        ChatStreamEvent::TaskStarted(t) => {
+                                            app.upsert_task(t);
+                                        }
+                                        ChatStreamEvent::Done(saved) => {
+                                            stream_ended = true;
+                                            app.active_streams.remove(&stream_key);
+                                            if is_viewing {
+                                                if let Some(sv) = saved {
+                                                    if let Some(m) = app
+                                                        .messages
+                                                        .iter_mut()
+                                                        .find(|m| m.id == ai_id)
+                                                    {
+                                                        if !sv.content.is_empty() {
+                                                            m.content = sv.content;
+                                                        }
+                                                        if sv.image_url.is_some() {
+                                                            m.image_url = sv.image_url;
+                                                        }
+                                                        if !sv.tool_events.is_empty() {
+                                                            m.tool_events = sv.tool_events;
+                                                        }
+                                                    }
+                                                    app.ensure_message_images_loaded(cx);
+                                                }
+                                                app.flush_pending_bg_messages(cx);
+                                                app.scroll_chat_to_bottom(false);
+                                            }
+                                            app.refresh_conversations(cx);
+                                            cx.notify();
+                                            return false;
+                                        }
+                                        ChatStreamEvent::Error(err) => {
+                                            stream_ended = true;
+                                            app.active_streams.remove(&stream_key);
+                                            if is_viewing {
+                                                app.flush_pending_bg_messages(cx);
+                                            }
+                                            app.set_banner(format!("对话出错：{err}"), true, cx);
+                                            return false;
+                                        }
+                                        ChatStreamEvent::Delta(_) => unreachable!(),
                                     }
-                                    app.flush_pending_bg_messages(cx);
-                                    app.scroll_chat_to_bottom(false);
                                 }
-                                app.refresh_conversations(cx);
-                                cx.notify();
-                                return false;
                             }
-                            ChatStreamEvent::Error(err) => {
-                                app.active_streams.remove(&stream_key);
-                                if is_viewing {
-                                    app.flush_pending_bg_messages(cx);
-                                }
-                                app.set_banner(format!("对话出错：{err}"), true, cx);
-                                return false;
-                            }
+                        }
+
+                        flush_deltas(
+                            app,
+                            &stream_key,
+                            is_viewing,
+                            &ai_id,
+                            &mut delta_buf,
+                            &mut need_scroll,
+                        );
+                        if need_scroll {
+                            app.scroll_chat_to_bottom(false);
                         }
                         cx.notify();
                         true
                     })
                     .unwrap_or(false);
-                if !keep {
+                if !keep || stream_ended {
                     break;
+                }
+                // Pace pure-delta UI repaints to ~50fps so fast upstream token bursts coalesce cleanly
+                if only_deltas {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
                 }
             }
             let _ = this.update(cx, |app, cx| {
