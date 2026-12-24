@@ -92,6 +92,88 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "description": "可选子智能体思考等级：常规执行填 low（默认），复杂多源调研可升至 medium",
                         "default": "low",
                     },
+                    "acceptance_criteria": {
+                        "type": "string",
+                        "description": "推荐填写：明确的验收标准（如：必须返回真实 SMTP 250 回执与 Message-ID、或给出实际命令输出与文件路径）。主脑接管时会按此自动验收，不达标将自动打回重做！",
+                        "default": "",
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选 DAG 依赖：前置 task_id 列表。若填写，本任务会先进入 queued 等待，待前置任务全部验收通过后自动带着上游结果唤醒执行！",
+                    },
+                },
+                "required": ["title", "goal"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "blackboard_read",
+            "description": "读取指定项目的共享黑板（Task Ledger：全队共享的已知事实、硬性约束、产物路径与当前进度）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string", "description": "项目标识（如 senmaas / 10400 / general）", "default": "general"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "blackboard_update",
+            "description": "更新项目共享黑板（Task Ledger），把关键发现、约束条件、文件路径或状态同步给主脑 Yuki 和所有同项目机器人。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string", "description": "项目标识（如 senmaas / 10400 / general）", "default": "general"},
+                    "content": {"type": "string", "description": "要写入黑板的精炼 Markdown 内容（事实/约束/产物路径/待办）"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["append", "replace"],
+                        "description": "append=追加条目（默认），replace=重写整张黑板",
+                        "default": "append",
+                    },
+                },
+                "required": ["content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "message_peer",
+            "description": "向团队里的另一位机器人（按名字如 Kira / Haru 或 session_id）直接发消息协作或共享情报：若对方正在干活则实时注入其下一步，若对方空闲则自动唤醒响应。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_bot": {"type": "string", "description": "目标机器人名字（如 Kira / Haru）或 session_id"},
+                    "message": {"type": "string", "description": "要传达的协作信息、问题或交付产物说明"},
+                },
+                "required": ["target_bot", "message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "handoff_task",
+            "description": "跨领域任务转交或拉起副手协作：将当前子问题转交给另一位专员机器人（或按 bot_role 自动拉起一位新专员）异步执行，完成后汇报给主脑。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "转交的子任务标题"},
+                    "goal": {"type": "string", "description": "完整目标、背景上下文与交付要求"},
+                    "target_bot": {"type": "string", "description": "可选：指定已有机器人名字或 session_id；留空则按 bot_role 招募/复用专员", "default": ""},
+                    "bot_role": {"type": "string", "description": "可选：需要的新专员职位（如：情报调研员、数据分析师）", "default": ""},
+                    "bot_avatar": {
+                        "type": "string",
+                        "enum": ["ops", "node", "radar", "code", "spark", "vault", "orbit"],
+                        "default": "orbit",
+                    },
+                    "acceptance_criteria": {"type": "string", "description": "可选验收标准", "default": ""},
                 },
                 "required": ["title", "goal"],
             },
@@ -595,8 +677,8 @@ def get_tool_definitions(
         ]
         return tools
 
-    # Subagent execution worker gets all execution tools + dynamic MCP tools (no recursive delegation)
-    _main_only = {"create_bot", "delegate_task", "subagent_status", "send_subagent_message", "cancel_subagent_task"}
+    # Subagent execution worker gets all execution tools + swarm peer tools + dynamic MCP tools
+    _main_only = {"create_bot", "delegate_task", "send_subagent_message", "cancel_subagent_task"}
     tools = [t for t in tools if t["function"]["name"] not in _main_only]
     if not enable_search:
         tools = [
@@ -946,6 +1028,21 @@ async def execute_tool(
             pass
         return json.dumps({"created": True, "schedule": sched}, ensure_ascii=False), None
 
+    if name == "blackboard_read":
+        pid = (args.get("project_id") or "general").strip()
+        bb = database.get_blackboard(pid)
+        return json.dumps({"ok": True, **bb}, ensure_ascii=False), None
+
+    if name == "blackboard_update":
+        pid = (args.get("project_id") or "general").strip()
+        bb = database.update_blackboard(
+            project_id=pid,
+            content=str(args.get("content") or ""),
+            updated_by=source,
+            mode=(args.get("mode") or "append").strip().lower(),
+        )
+        return json.dumps({"ok": True, **bb}, ensure_ascii=False), None
+
     if name == "create_reminder":
         rem = database.add_reminder(
             title=args.get("title", "提醒"),
@@ -955,3 +1052,106 @@ async def execute_tool(
         return json.dumps({"created": True, "reminder": rem}, ensure_ascii=False), None
 
     return json.dumps({"error": f"Unknown tool: {name}"}, ensure_ascii=False), None
+
+
+def _one_line(text: Any, limit: int = 96) -> str:
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(s) > limit:
+        return s[: limit - 1] + "…"
+    return s
+
+
+def format_tool_trace_line(tool_name: str, args_json: str) -> str:
+    """Format a concrete, Antigravity-style single-line execution step."""
+    try:
+        args = json.loads(args_json) if args_json else {}
+    except Exception:
+        args = {}
+    if tool_name == "host_shell_exec":
+        cmd = _one_line(args.get("command", ""), 104)
+        return f"Ran  {cmd}" if cmd else "Ran shell command on 10400"
+    if tool_name == "senmaas_ssh_exec":
+        cmd = _one_line(args.get("command", ""), 100)
+        return f"SSH  {cmd}" if cmd else "SSH prod command"
+    if tool_name == "web_search":
+        return f"Searched  {_one_line(args.get('query', ''), 96)}"
+    if tool_name == "fetch_webpage":
+        return f"Fetched  {_one_line(args.get('url', ''), 96)}"
+    if tool_name == "workspace_read":
+        return f"Read  {_one_line(args.get('path', ''), 96)}"
+    if tool_name == "workspace_write":
+        return f"Wrote  {_one_line(args.get('path', ''), 96)}"
+    if tool_name == "workspace_list":
+        return "Listed workspace files"
+    if tool_name == "save_memory":
+        snippet = _one_line(args.get("title") or args.get("content") or "", 72)
+        return f"Saved memory  {snippet}" if snippet else "Saved memory"
+    if tool_name == "search_memory":
+        return f"Searched memory  {_one_line(args.get('query', ''), 72)}"
+    if tool_name == "blackboard_read":
+        return f"Read blackboard  {args.get('project_id', 'general')}"
+    if tool_name == "blackboard_update":
+        return f"Updated blackboard  {args.get('project_id', 'general')}"
+    if tool_name == "message_peer":
+        who = _one_line(args.get("target_bot", "teammate"), 24)
+        msg = _one_line(args.get("message", ""), 68)
+        return f"Messaged @{who}  {msg}"
+    if tool_name == "handoff_task":
+        who = _one_line(args.get("target_bot") or args.get("bot_role") or "specialist", 24)
+        title = _one_line(args.get("title", ""), 64)
+        return f"Handed off to @{who}  {title}"
+    if tool_name == "create_bot":
+        who = _one_line(args.get("name") or "new bot", 24)
+        role = _one_line(args.get("role_desc", ""), 48)
+        return f"Recruited {who} ({role})"
+    if tool_name == "delegate_task":
+        who = _one_line(args.get("bot_name") or args.get("session_id") or args.get("project_id") or "worker", 28)
+        title = _one_line(args.get("title", "task"), 64)
+        deps = args.get("depends_on") or []
+        dep_note = f" [after {len(deps)} tasks]" if deps else ""
+        return f"Delegated to {who}  {title}{dep_note}"
+    if tool_name == "send_subagent_message":
+        who = _one_line(args.get("session_id", ""), 28)
+        msg = _one_line(args.get("message", ""), 64)
+        return f"Steered @{who}  {msg}"
+    if tool_name == "subagent_status":
+        target = _one_line(args.get("session_id") or args.get("project_id") or "team", 32)
+        return f"Checked status  {target}"
+    if tool_name == "cancel_subagent_task":
+        return f"Cancelled task  {_one_line(args.get('task_id') or args.get('session_id') or '', 32)}"
+    if tool_name == "generate_image":
+        return f"Generated image  {_one_line(args.get('prompt', ''), 72)}"
+    if tool_name == "infra_host_health":
+        return "Checked 10400 host health"
+    if tool_name == "infra_docker_status":
+        return "Checked 10400 Docker containers"
+    if tool_name == "infra_docker_logs":
+        return f"Read Docker logs  {_one_line(args.get('container_name', ''), 48)}"
+    if tool_name == "infra_http_probe":
+        return f"Probed HTTP  {_one_line(args.get('url', ''), 80)}"
+    if tool_name == "senmaas_cred_status":
+        return "Checked SenMaaS credential validity"
+    if tool_name == "senmaas_cred_renew":
+        return f"Renewed SenMaaS credential  {args.get('target', 'ssh')}"
+    if tool_name == "senmaas_prod_status":
+        return "Checked SenMaaS prod pods & disk"
+    if tool_name == "senmaas_archive_status":
+        return "Checked MySQL OSS archive progress"
+    if tool_name == "senmaas_archive_config":
+        return "Read SenMaaS archive rate-limit config"
+    if tool_name == "senmaas_prod_logs":
+        comp = args.get("component", "gateway")
+        kw = _one_line(args.get("keyword", ""), 32)
+        return f"Read prod logs  {comp}" + (f" ({kw})" if kw else "")
+    if tool_name == "senmaas_archive_set_limit":
+        return f"Set OSS archive limit  mode={args.get('mode', 'plan')}"
+    if tool_name == "mcp_manage_server":
+        return f"Managed MCP server  {args.get('action', 'list')}"
+    if tool_name.startswith("mcp__"):
+        short_args = _one_line(args_json, 60)
+        return f"MCP {tool_name}  {short_args}"
+    if tool_name == "create_schedule":
+        return f"Scheduled  {_one_line(args.get('name', ''), 64)}"
+    if tool_name == "create_reminder":
+        return f"Set reminder  {_one_line(args.get('title', ''), 64)}"
+    return f"Called {tool_name}  {_one_line(args_json, 64)}"

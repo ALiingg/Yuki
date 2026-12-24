@@ -103,7 +103,18 @@ class Database:
                     progress_text TEXT NOT NULL DEFAULT '已启动子智能体…',
                     result TEXT NOT NULL DEFAULT '',
                     image_url TEXT,
+                    steps_json TEXT NOT NULL DEFAULT '[]',
+                    acceptance_criteria TEXT NOT NULL DEFAULT '',
+                    depends_on_json TEXT NOT NULL DEFAULT '[]',
+                    rework_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS project_blackboards (
+                    project_id TEXT PRIMARY KEY,
+                    content TEXT NOT NULL DEFAULT '',
+                    updated_by TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
 
@@ -188,6 +199,14 @@ class Database:
                 conn.execute("ALTER TABLE subagent_tasks ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
             if "project_id" not in task_cols:
                 conn.execute("ALTER TABLE subagent_tasks ADD COLUMN project_id TEXT NOT NULL DEFAULT 'general'")
+            if "steps_json" not in task_cols:
+                conn.execute("ALTER TABLE subagent_tasks ADD COLUMN steps_json TEXT NOT NULL DEFAULT '[]'")
+            if "acceptance_criteria" not in task_cols:
+                conn.execute("ALTER TABLE subagent_tasks ADD COLUMN acceptance_criteria TEXT NOT NULL DEFAULT ''")
+            if "depends_on_json" not in task_cols:
+                conn.execute("ALTER TABLE subagent_tasks ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]'")
+            if "rework_count" not in task_cols:
+                conn.execute("ALTER TABLE subagent_tasks ADD COLUMN rework_count INTEGER NOT NULL DEFAULT 0")
 
             conv_cols = {
                 row["name"]
@@ -1002,6 +1021,20 @@ class Database:
                 ).fetchall()
             return [self._deserialize_session(r) for r in rows]
 
+    def _deserialize_task(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["steps"] = json.loads(d.pop("steps_json", "[]") or "[]")
+        except Exception:
+            d["steps"] = []
+        try:
+            d["depends_on"] = json.loads(d.pop("depends_on_json", "[]") or "[]")
+        except Exception:
+            d["depends_on"] = []
+        d["acceptance_criteria"] = d.get("acceptance_criteria") or ""
+        d["rework_count"] = int(d.get("rework_count") or 0)
+        return d
+
     def create_subagent_task(
         self,
         conversation_id: str,
@@ -1009,16 +1042,36 @@ class Database:
         goal: str,
         session_id: str = "",
         project_id: str = "general",
+        acceptance_criteria: str = "",
+        depends_on: list[str] | None = None,
+        status: str = "running",
+        progress_text: str = "已派发给后台子智能体…",
     ) -> dict[str, Any]:
         tid = uuid.uuid4().hex
         now = _utc_now()
+        deps = [str(x).strip() for x in (depends_on or []) if str(x).strip()]
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO subagent_tasks (id, conversation_id, session_id, project_id, title, goal, status, progress_text, result, image_url, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'running', '已派发给后台子智能体…', '', NULL, ?, ?)
+                INSERT INTO subagent_tasks
+                (id, conversation_id, session_id, project_id, title, goal, status, progress_text, result, image_url,
+                 steps_json, acceptance_criteria, depends_on_json, rework_count, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '[]', ?, ?, 0, ?, ?)
                 """,
-                (tid, conversation_id, session_id.strip(), (project_id or "general").strip(), title.strip(), goal.strip(), now, now),
+                (
+                    tid,
+                    conversation_id,
+                    session_id.strip(),
+                    (project_id or "general").strip(),
+                    title.strip(),
+                    goal.strip(),
+                    status,
+                    progress_text,
+                    (acceptance_criteria or "").strip(),
+                    json.dumps(deps, ensure_ascii=False),
+                    now,
+                    now,
+                ),
             )
         return self.get_subagent_task(tid)  # type: ignore[return-value]
 
@@ -1027,7 +1080,7 @@ class Database:
             row = conn.execute(
                 "SELECT * FROM subagent_tasks WHERE id = ?", (task_id,)
             ).fetchone()
-            return dict(row) if row else None
+            return self._deserialize_task(row) if row else None
 
     def update_subagent_task(
         self,
@@ -1036,6 +1089,9 @@ class Database:
         progress_text: str | None = None,
         result: str | None = None,
         image_url: str | None = None,
+        steps: list[str] | None = None,
+        rework_count: int | None = None,
+        goal: str | None = None,
     ) -> dict[str, Any] | None:
         existing = self.get_subagent_task(task_id)
         if not existing:
@@ -1045,14 +1101,28 @@ class Database:
         new_progress = progress_text if progress_text is not None else existing["progress_text"]
         new_result = result if result is not None else existing["result"]
         new_img = image_url if image_url is not None else existing["image_url"]
+        new_steps = steps if steps is not None else existing.get("steps", [])
+        new_rework = rework_count if rework_count is not None else int(existing.get("rework_count", 0))
+        new_goal = goal if goal is not None else existing["goal"]
         with self.connect() as conn:
             conn.execute(
                 """
                 UPDATE subagent_tasks
-                SET status = ?, progress_text = ?, result = ?, image_url = ?, updated_at = ?
+                SET status = ?, progress_text = ?, result = ?, image_url = ?,
+                    steps_json = ?, rework_count = ?, goal = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (new_status, new_progress, new_result, new_img, now, task_id),
+                (
+                    new_status,
+                    new_progress,
+                    new_result,
+                    new_img,
+                    json.dumps(new_steps, ensure_ascii=False),
+                    new_rework,
+                    new_goal,
+                    now,
+                    task_id,
+                ),
             )
         return self.get_subagent_task(task_id)
 
@@ -1061,6 +1131,61 @@ class Database:
             rows = conn.execute(
                 "SELECT * FROM subagent_tasks ORDER BY created_at DESC LIMIT ?",
                 (limit,),
+            ).fetchall()
+            return [self._deserialize_task(r) for r in rows]
+
+    def list_queued_tasks(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM subagent_tasks WHERE status = 'queued' ORDER BY created_at ASC"
+            ).fetchall()
+            return [self._deserialize_task(r) for r in rows]
+
+    # --- Project Shared Blackboards (Task Ledgers) ---
+
+    def get_blackboard(self, project_id: str) -> dict[str, Any]:
+        pid = (project_id or "general").strip().lower() or "general"
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM project_blackboards WHERE project_id = ?", (pid,)
+            ).fetchone()
+            if row:
+                return dict(row)
+        return {"project_id": pid, "content": "", "updated_by": "", "updated_at": ""}
+
+    def update_blackboard(
+        self,
+        project_id: str,
+        content: str,
+        updated_by: str = "yuki",
+        mode: str = "append",
+    ) -> dict[str, Any]:
+        pid = (project_id or "general").strip().lower() or "general"
+        now = _utc_now()
+        clean = (content or "").strip()
+        existing = self.get_blackboard(pid)
+        if mode == "replace" or not existing.get("content"):
+            final_text = clean[:12000]
+        else:
+            final_text = f"{existing['content'].rstrip()}\n\n{clean}"[-12000:]
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO project_blackboards (project_id, content, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    content = excluded.content,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (pid, final_text, updated_by[:40], now),
+            )
+        return self.get_blackboard(pid)
+
+    def list_blackboards(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM project_blackboards ORDER BY updated_at DESC LIMIT 30"
             ).fetchall()
             return [dict(r) for r in rows]
 

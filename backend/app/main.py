@@ -468,6 +468,16 @@ async def get_active_turns() -> list[dict[str, Any]]:
     return list_active_turns()
 
 
+@app.get("/api/blackboards", dependencies=[Depends(verify_auth)])
+async def list_blackboards() -> list[dict[str, Any]]:
+    return db.list_blackboards()
+
+
+@app.get("/api/blackboards/{project_id}", dependencies=[Depends(verify_auth)])
+async def get_blackboard(project_id: str) -> dict[str, Any]:
+    return db.get_blackboard(project_id)
+
+
 @app.post("/api/turns/{conv_id}/cancel", dependencies=[Depends(verify_auth)])
 async def cancel_turn(conv_id: str) -> dict[str, bool]:
     return {"cancelled": cancel_active_turn(conv_id)}

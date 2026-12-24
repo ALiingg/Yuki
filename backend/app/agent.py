@@ -15,11 +15,13 @@ from app.subagents import (
     cancel_subagent_task,
     ensure_worker_bot,
     get_subagent_status_snapshot,
+    handoff_subagent_task,
     launch_subagent_task,
     resolve_session_target,
     send_message_to_subagent,
+    send_peer_message,
 )
-from app.tools import execute_tool, get_tool_definitions
+from app.tools import execute_tool, format_tool_trace_line, get_tool_definitions
 from app.workspace import workspace
 
 
@@ -35,55 +37,7 @@ def _build_client(api_key: str | None = None, base_url: str | None = None) -> As
 
 
 def _format_status(tool_name: str, args_json: str) -> str:
-    try:
-        args = json.loads(args_json) if args_json else {}
-    except json.JSONDecodeError:
-        args = {}
-    if tool_name == "create_bot":
-        return f"正在招募新成员：{args.get('name', '新机器人')}（{args.get('role_desc', '')}）…"
-    if tool_name == "delegate_task":
-        who = args.get("bot_name") or args.get("session_id") or args.get("project_id") or ""
-        suffix = f"（{who}）" if who else ""
-        return f"已派发给团队成员{suffix}：{args.get('title', '后台任务')}"
-    if tool_name == "subagent_status":
-        return "正在查看后台小雪人状态…"
-    if tool_name == "send_subagent_message":
-        return f"正在向小雪人 {args.get('session_id', '')} 追加指令…"
-    if tool_name == "cancel_subagent_task":
-        return "正在取消后台子智能体任务…"
-    if tool_name == "web_search":
-        return f"正在联网搜索：{args.get('query', '')}"
-    if tool_name == "fetch_webpage":
-        return f"正在读取网页：{args.get('url', '')}"
-    if tool_name == "save_memory":
-        return "正在写入长期记忆…"
-    if tool_name == "search_memory":
-        return "正在检索长期记忆…"
-    if tool_name == "workspace_list":
-        return "正在查看工作区文件…"
-    if tool_name == "workspace_read":
-        return f"正在读取工作区：{args.get('path', '')}"
-    if tool_name == "workspace_write":
-        return f"正在写入工作区：{args.get('path', '')}"
-    if tool_name == "generate_image":
-        return "正在生成图片…"
-    if tool_name == "infra_host_health":
-        return "正在巡检 10400 节点与服务健康…"
-    if tool_name == "infra_docker_status":
-        return "正在检查 10400 Docker 容器状态…"
-    if tool_name == "infra_docker_logs":
-        return f"正在查看容器日志：{args.get('container_name', '')}"
-    if tool_name == "infra_http_probe":
-        return f"正在探测服务：{args.get('url', '')}"
-    if tool_name == "senmaas_cred_status":
-        return "正在查询 SenMaaS 堡垒机与数据库凭证有效期…"
-    if tool_name == "senmaas_cred_renew":
-        return f"正在安全检查/续期 SenMaaS 凭证（{args.get('target', 'ssh')}）…"
-    if tool_name.startswith("mcp__"):
-        return f"正在调用外部 MCP 工具：{tool_name}"
-    if tool_name == "create_reminder":
-        return f"正在创建提醒：{args.get('title', '')}"
-    return f"正在调用工具：{tool_name}"
+    return format_tool_trace_line(tool_name, args_json)
 
 
 async def _create_completion_with_effort(
@@ -227,11 +181,29 @@ async def stream_chat_turn(
             f"{memory_block}"
         )
     else:
+        bb_list = database.list_blackboards()
+        bb_hint = ""
+        if bb_list:
+            bb_lines = [
+                f"### 项目黑板 `{b['project_id']}` (by {b.get('updated_by', '')})\n{b['content'][:600]}"
+                for b in bb_list[:4]
+                if b.get("content")
+            ]
+            if bb_lines:
+                bb_hint = "\n\n【当前项目共享黑板（Task Ledgers）】\n" + "\n\n".join(bb_lines)
+        swarm_guide = (
+            "\n\n【团队协同 Swarm 2.0 准则】\n"
+            "1. 派发运维/投递/核查类任务给子机器人时，务必填写 `acceptance_criteria`（例如：必须返回真实 SMTP 250 回执与 Message-ID，或具体命令输出），系统会在子机器人完成后自动验收，不达标自动打回重做。\n"
+            "2. 多阶段任务（如先并行查两件事，都齐了再汇总发邮件/写文档）可用 `depends_on: [task_id1, task_id2]` 创建自动接力流水线。\n"
+            "3. 重要事实/约束/文件路径用 `blackboard_update` 写入项目黑板，全队实时共享。"
+        )
         system_content = (
             f"{persona.system_prompt}\n\n"
             f"当前时间：{now_local}"
+            f"{swarm_guide}"
             f"{ws_block}"
             f"{sess_block}"
+            f"{bb_hint}"
             f"{memory_block}"
         )
 
@@ -435,6 +407,8 @@ async def stream_chat_turn(
                         bot_name=d_args.get("bot_name"),
                         bot_role=d_args.get("bot_role"),
                         bot_avatar=d_args.get("bot_avatar"),
+                        acceptance_criteria=d_args.get("acceptance_criteria") or "",
+                        depends_on=d_args.get("depends_on"),
                     )
                     yield _sse("task_started", {"task": task})
                     result_str = json.dumps(
@@ -490,13 +464,48 @@ async def stream_chat_turn(
                     )
                     result_str = json.dumps(res, ensure_ascii=False)
                     ui_event = None
+                elif call["name"] == "message_peer":
+                    try:
+                        p_args = json.loads(call["arguments"]) if call["arguments"] else {}
+                    except json.JSONDecodeError:
+                        p_args = {}
+                    res = send_peer_message(
+                        database=database,
+                        sender_name=bot_display_name,
+                        sender_session_id=conv.get("session_id") or "yuki-master",
+                        parent_conversation_id=conversation_id,
+                        target_bot=str(p_args.get("target_bot") or ""),
+                        message=str(p_args.get("message") or ""),
+                        project_id=conv.get("project_id") or "general",
+                    )
+                    result_str = json.dumps(res, ensure_ascii=False)
+                    ui_event = None
+                elif call["name"] == "handoff_task":
+                    try:
+                        h_args = json.loads(call["arguments"]) if call["arguments"] else {}
+                    except json.JSONDecodeError:
+                        h_args = {}
+                    res = handoff_subagent_task(
+                        database=database,
+                        sender_name=bot_display_name,
+                        parent_conversation_id=conversation_id,
+                        project_id=conv.get("project_id") or "general",
+                        title=str(h_args.get("title") or "协作任务"),
+                        goal=str(h_args.get("goal") or ""),
+                        target_bot=str(h_args.get("target_bot") or ""),
+                        bot_role=str(h_args.get("bot_role") or ""),
+                        bot_avatar=str(h_args.get("bot_avatar") or "orbit"),
+                        acceptance_criteria=str(h_args.get("acceptance_criteria") or ""),
+                    )
+                    result_str = json.dumps(res, ensure_ascii=False)
+                    ui_event = None
                 else:
                     result_str, ui_event = await execute_tool(
                         name=call["name"],
                         arguments_json=call["arguments"],
                         database=database,
                         openai_client=oai,
-                        source="auto",
+                        source=bot_display_name,
                     )
                 if ui_event and ui_event.get("type") == "image" and ui_event.get("url"):
                     generated_image_url = ui_event["url"]

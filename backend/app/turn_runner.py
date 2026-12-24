@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator
@@ -32,6 +33,7 @@ class ActiveTurn:
     content: str = ""
     tool_events: list[str] = field(default_factory=list)
     image_url: str | None = None
+    started_at: float = field(default_factory=time.time)
     done: bool = False
     subscribers: list[asyncio.Queue[str | None]] = field(default_factory=list)
     task: asyncio.Task[Any] | None = None
@@ -45,6 +47,7 @@ class ActiveTurn:
             "content": self.content,
             "tool_events": list(self.tool_events),
             "image_url": self.image_url,
+            "started_at": self.started_at,
         }
 
 

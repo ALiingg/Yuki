@@ -355,3 +355,43 @@ def test_file_upload_and_download():
         assert dl.content == md_bytes
     finally:
         os.remove(path)
+
+
+def test_swarm2_blackboard_traces_and_dag():
+    from app.tools import format_tool_trace_line
+
+    client, path, _ws = _make_client()
+    try:
+        # 1. Antigravity concrete trace formatting
+        assert format_tool_trace_line("host_shell_exec", '{"command": "ls -la /app/workspace"}') == "Ran  ls -la /app/workspace"
+        assert format_tool_trace_line("web_search", '{"query": "Quebec winter carnival"}') == "Searched  Quebec winter carnival"
+        assert format_tool_trace_line("message_peer", '{"target_bot": "Kira", "message": "查下天气"}').startswith("Messaged @Kira")
+
+        # 2. Project Shared Blackboard
+        bb1 = app_main.db.update_blackboard("senmaas", "- SMTP: 250 OK", updated_by="Haru")
+        assert "SMTP: 250 OK" in bb1["content"]
+        bb2 = app_main.db.update_blackboard("senmaas", "- Backup: verified", updated_by="Yuki", mode="append")
+        assert "SMTP: 250 OK" in bb2["content"] and "Backup: verified" in bb2["content"]
+        r = client.get("/api/blackboards/senmaas")
+        assert r.status_code == 200
+        assert "Backup: verified" in r.json()["content"]
+
+        # 3. Task live steps + DAG queued status
+        t1 = app_main.db.create_subagent_task(
+            "conv1", "查日志", "查日志目标", session_id="haru", project_id="senmaas",
+            acceptance_criteria="必须有真实日志",
+        )
+        t1_upd = app_main.db.update_subagent_task(
+            t1["id"], steps=["Ran  tail -n 20 /var/log/mail.log", "Verified ✓ 通过主脑验收"], rework_count=1
+        )
+        assert len(t1_upd["steps"]) == 2
+        assert t1_upd["rework_count"] == 1
+        t2 = app_main.db.create_subagent_task(
+            "conv1", "汇总发信", "汇总上游结果", session_id="kira", project_id="senmaas",
+            depends_on=[t1["id"]], status="queued", progress_text="等待前置任务完成（0/1）…",
+        )
+        assert t2["status"] == "queued"
+        assert t2["depends_on"] == [t1["id"]]
+        assert len(app_main.db.list_queued_tasks()) == 1
+    finally:
+        os.remove(path)

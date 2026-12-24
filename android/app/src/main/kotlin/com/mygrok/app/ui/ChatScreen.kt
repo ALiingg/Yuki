@@ -558,13 +558,20 @@ fun ChatScreen(
                     } else {
                         resolveBotIconKey(activeBot.avatar, activeBot.roleDesc, activeBot.title)
                     }
-                    val workerLiveStatus: String? = if (!state.isStreaming && activeBot?.kind == "worker") {
-                        val runningTask = state.subagentTasks.firstOrNull { t ->
-                            t.status == "running" && activeBot.sessionId.isNotBlank() && t.sessionId == activeBot.sessionId
+                    val activeBotName = activeBot?.title?.ifBlank { "Yuki" } ?: "Yuki"
+                    val workerLiveTask: SubagentTaskItem? = if (!state.isStreaming && activeBot?.kind == "worker") {
+                        state.subagentTasks.firstOrNull { t ->
+                            (t.status == "running" || t.status == "queued") &&
+                                activeBot.sessionId.isNotBlank() &&
+                                t.sessionId == activeBot.sessionId
                         }
+                    } else {
+                        null
+                    }
+                    val workerLiveStatus: String? = if (!state.isStreaming && activeBot?.kind == "worker") {
                         when {
-                            runningTask != null -> runningTask.progressText.ifBlank { "${activeBot.title} 正在思考与执行…" }
-                            activeBot.botStatus == "running" -> "${activeBot.title} 正在思考与执行…"
+                            workerLiveTask != null -> workerLiveTask.progressText.ifBlank { "$activeBotName 正在思考与执行…" }
+                            activeBot.botStatus == "running" -> "$activeBotName 正在思考与执行…"
                             else -> null
                         }
                     } else {
@@ -586,16 +593,19 @@ fun ChatScreen(
                                 streamingTextFlow = if (isActiveStream) viewModel.streamingText else null,
                                 liveStatus = if (isActiveStream) state.liveStatus else null,
                                 botIconKey = activeBotIconKey,
+                                botName = activeBotName,
                                 onCopy = { text -> clipboard.setText(AnnotatedString(text)) },
                                 onSpeak = { text -> onSpeakText(text) }
                             )
                         }
                         if (workerLiveStatus != null) {
                             item(key = "worker_live_thinking") {
-                                ShimmerStatusPill(
-                                    text = workerLiveStatus,
+                                ExecutionTraceBlock(
+                                    steps = workerLiveTask?.steps.orEmpty(),
+                                    liveStatus = workerLiveStatus,
                                     isLive = true,
-                                    iconKey = activeBotIconKey
+                                    botIconKey = activeBotIconKey,
+                                    botName = activeBotName
                                 )
                             }
                         }
@@ -810,12 +820,114 @@ private fun EmptyWelcomeView(
 }
 
 @Composable
+private fun ExecutionTraceBlock(
+    steps: List<String>,
+    liveStatus: String?,
+    isLive: Boolean,
+    botIconKey: String = "snowflake",
+    botName: String = "Yuki"
+) {
+    var userToggled by remember { mutableStateOf<Boolean?>(null) }
+    val expanded = userToggled ?: isLive
+    val lines = remember(steps, liveStatus, isLive) {
+        val out = steps.toMutableList()
+        if (isLive && !liveStatus.isNullOrBlank() && out.lastOrNull() != liveStatus.trim()) {
+            out.add(liveStatus.trim())
+        }
+        out
+    }
+    val headerLabel = when {
+        isLive && steps.isNotEmpty() -> "$botName Thinking · ${steps.size} 步"
+        isLive -> "$botName Thinking"
+        steps.size > 1 -> "已完成执行 · ${steps.size} 个步骤"
+        steps.size == 1 -> steps.first()
+        else -> liveStatus ?: "已思考"
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { userToggled = !expanded }
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            BotVectorBadge(
+                iconKey = botIconKey,
+                badgeSize = 18.dp,
+                highlighted = isLive,
+                running = isLive
+            )
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = headerLabel,
+                color = if (isLive) GrokTextPrimary else GrokTextSecondary,
+                fontSize = 12.sp,
+                fontWeight = if (isLive) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = if (expanded) "⌄" else "›",
+                color = GrokTextSecondary,
+                fontSize = 12.sp
+            )
+        }
+        if (expanded && (lines.isNotEmpty() || isLive)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, top = 4.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(2.dp)
+                        .height((lines.size * 22 + if (isLive) 22 else 8).coerceAtLeast(24).dp)
+                        .background(if (isLive) GrokAccent.copy(alpha = 0.45f) else GrokBorder)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    lines.forEachIndexed { idx, line ->
+                        val isLastLive = isLive && idx == lines.lastIndex
+                        val lineColor = when {
+                            line.contains("✗") -> GrokDanger
+                            line.startsWith("Verified ✓") -> GrokSuccess
+                            isLastLive -> GrokTextPrimary
+                            else -> GrokTextSecondary
+                        }
+                        Text(
+                            text = line,
+                            color = lineColor,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                    if (isLive) {
+                        Text(
+                            text = "Thinking…",
+                            color = GrokTextSecondary.copy(alpha = 0.75f),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun MessageBubble(
     message: MessageItem,
     isActiveStream: Boolean,
     streamingTextFlow: StateFlow<String>?,
     liveStatus: String?,
     botIconKey: String = "snowflake",
+    botName: String = "Yuki",
     onCopy: (String) -> Unit,
     onSpeak: (String) -> Unit
 ) {
@@ -831,11 +943,15 @@ private fun MessageBubble(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
     ) {
-        if (!isUser && (message.toolEvents.isNotEmpty() || liveStatus != null)) {
-            val statusToShow = liveStatus ?: message.toolEvents.lastOrNull()
-            if (!statusToShow.isNullOrBlank()) {
-                ShimmerStatusPill(text = statusToShow, isLive = liveStatus != null, iconKey = botIconKey)
-            }
+        if (!isUser && (isActiveStream || message.toolEvents.isNotEmpty() || liveStatus != null)) {
+            val traceLive = isActiveStream && (liveStatus != null || displayContent.isBlank())
+            ExecutionTraceBlock(
+                steps = message.toolEvents,
+                liveStatus = liveStatus,
+                isLive = traceLive,
+                botIconKey = botIconKey,
+                botName = botName
+            )
         }
 
         if (displayContent.isBlank() && message.imageUrl.isNullOrBlank()) {

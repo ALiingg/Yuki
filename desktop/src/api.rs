@@ -187,6 +187,12 @@ pub struct SubagentTaskItem {
     pub progress_text: String,
     #[serde(default)]
     pub result: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub rework_count: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]

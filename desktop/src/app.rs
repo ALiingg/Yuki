@@ -36,12 +36,14 @@ pub struct ActiveStream {
     pub user_msg: MessageItem,
     pub assistant_msg: MessageItem,
     pub live_status: Option<String>,
+    pub started_at: std::time::Instant,
     pub handle: tokio::task::JoinHandle<()>,
 }
 
 pub struct ActiveTakeover {
     pub assistant_msg: MessageItem,
     pub live_status: Option<String>,
+    pub started_at: std::time::Instant,
 }
 
 pub struct YukiDesktopApp {
@@ -84,6 +86,9 @@ pub struct YukiDesktopApp {
     pub attached_preview: Option<Arc<gpui_kit::Image>>,
     pub attached_files: Vec<UploadedFileItem>,
     pub uploading_file: bool,
+    pub expanded_traces: HashSet<String>,
+    pub collapsed_live_traces: HashSet<String>,
+    pub task_started_at: HashMap<String, std::time::Instant>,
     pub image_cache: HashMap<String, Arc<gpui_kit::Image>>,
     pub image_loading: HashSet<String>,
 
@@ -273,6 +278,9 @@ impl YukiDesktopApp {
             attached_preview: None,
             attached_files: Vec::new(),
             uploading_file: false,
+            expanded_traces: HashSet::new(),
+            collapsed_live_traces: HashSet::new(),
+            task_started_at: HashMap::new(),
             image_cache: HashMap::new(),
             image_loading: HashSet::new(),
             show_new_bot_form: false,
@@ -642,6 +650,7 @@ impl YukiDesktopApp {
                             ActiveTakeover {
                                 assistant_msg: msg.clone(),
                                 live_status: t.status.clone(),
+                                started_at: std::time::Instant::now(),
                             },
                         );
                         if app.current_conv_id.as_deref() == Some(t.conversation_id.as_str()) {
@@ -772,6 +781,7 @@ impl YukiDesktopApp {
                                             *tk = ActiveTakeover {
                                                 assistant_msg: fresh.clone(),
                                                 live_status: Some(status),
+                                                started_at: std::time::Instant::now(),
                                             };
                                             fresh
                                         }
@@ -789,6 +799,7 @@ impl YukiDesktopApp {
                                             ActiveTakeover {
                                                 assistant_msg: fresh.clone(),
                                                 live_status: Some(status),
+                                                started_at: std::time::Instant::now(),
                                             },
                                         );
                                         fresh
@@ -978,8 +989,46 @@ impl YukiDesktopApp {
     }
 
     fn upsert_task(&mut self, task: SubagentTaskItem) {
+        if task.status == "running" {
+            self.task_started_at
+                .entry(task.id.clone())
+                .or_insert_with(std::time::Instant::now);
+        } else {
+            self.task_started_at.remove(&task.id);
+        }
         self.tasks.retain(|t| t.id != task.id);
         self.tasks.insert(0, task);
+    }
+
+    pub fn toggle_trace(&mut self, key: String, is_live: bool, cx: &mut Context<Self>) {
+        if is_live {
+            if !self.collapsed_live_traces.remove(&key) {
+                self.collapsed_live_traces.insert(key);
+            }
+        } else if !self.expanded_traces.remove(&key) {
+            self.expanded_traces.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub fn is_trace_expanded(&self, key: &str, is_live: bool) -> bool {
+        if is_live {
+            !self.collapsed_live_traces.contains(key)
+        } else {
+            self.expanded_traces.contains(key)
+        }
+    }
+
+    pub fn current_stream_elapsed_secs(&self) -> Option<u64> {
+        let key = self.current_conv_key();
+        self.active_streams
+            .get(&key)
+            .map(|s| s.started_at.elapsed().as_secs())
+            .or_else(|| {
+                self.active_takeovers
+                    .get(&key)
+                    .map(|t| t.started_at.elapsed().as_secs())
+            })
     }
 
     fn is_chat_near_bottom(&self) -> bool {
@@ -1475,6 +1524,7 @@ impl YukiDesktopApp {
                 user_msg,
                 assistant_msg,
                 live_status: Some(format!("{bot_name} 正在思考…")),
+                started_at: std::time::Instant::now(),
                 handle: join,
             },
         );

@@ -68,6 +68,9 @@ data class SubagentTaskItem(
     @SerialName("progress_text") val progressText: String = "",
     val result: String = "",
     @SerialName("image_url") val imageUrl: String? = null,
+    val steps: List<String> = emptyList(),
+    @SerialName("depends_on") val dependsOn: List<String> = emptyList(),
+    @SerialName("rework_count") val reworkCount: Int = 0,
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("updated_at") val updatedAt: String = ""
 )

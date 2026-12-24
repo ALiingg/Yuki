@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -1088,28 +1086,45 @@ impl YukiDesktopApp {
                 .as_ref()
                 .map(|b| b.title.clone())
                 .unwrap_or_else(|| "Yuki".to_string());
-            let worker_live_status: Option<(&'static str, String)> = if !cur_streaming {
+            let worker_live_status = if !cur_streaming {
                 active_bot.as_ref().and_then(|b| {
                     if b.kind != "worker" {
                         return None;
                     }
                     let icon_key = resolve_icon_key(&b.avatar, &b.role_desc, &b.title);
                     let running_task = self.tasks.iter().find(|t| {
-                        t.status == "running"
+                        (t.status == "running" || t.status == "queued")
                             && !b.session_id.is_empty()
                             && t.session_id == b.session_id
                     });
                     if let Some(t) = running_task {
+                        let elapsed = self
+                            .task_started_at
+                            .get(&t.id)
+                            .map(|s| s.elapsed().as_secs())
+                            .unwrap_or(0);
+                        let step_txt = if t.progress_text.is_empty() {
+                            format!("{} 正在思考与执行…", b.title)
+                        } else {
+                            t.progress_text.clone()
+                        };
                         Some((
                             icon_key,
-                            if t.progress_text.is_empty() {
-                                format!("{} 正在思考与执行…", b.title)
-                            } else {
-                                t.progress_text.clone()
-                            },
+                            t.id.clone(),
+                            step_txt,
+                            t.steps.clone(),
+                            elapsed,
+                            b.title.clone(),
                         ))
                     } else if b.bot_status == "running" {
-                        Some((icon_key, format!("{} 正在思考与执行…", b.title)))
+                        Some((
+                            icon_key,
+                            format!("worker-{}", b.id),
+                            format!("{} 正在思考与执行…", b.title),
+                            Vec::new(),
+                            0,
+                            b.title.clone(),
+                        ))
                     } else {
                         None
                     }
@@ -1117,6 +1132,7 @@ impl YukiDesktopApp {
             } else {
                 None
             };
+            let stream_elapsed = self.current_stream_elapsed_secs();
             let total_msgs = self.messages.len();
             let start_idx = total_msgs.saturating_sub(self.visible_msg_limit);
             let hidden_count = start_idx;
@@ -1168,57 +1184,48 @@ impl YukiDesktopApp {
                                     let idx = start_idx + offset;
                                     let is_active = cur_streaming
                                         && active_id.as_deref() == Some(m.id.as_str());
-                                    render_message_row(
+                                    self.render_message_row(
                                         p,
                                         idx,
                                         m,
-                                        &self.image_cache,
                                         is_active,
                                         if is_active { live_status.as_deref() } else { None },
+                                        if is_active { stream_elapsed } else { None },
                                         active_worker_icon,
                                         &active_bot_name,
+                                        cx,
                                     )
                                 }),
                         )
-                        .when_some(worker_live_status, |el, (icon_key, step_txt)| {
-                            let bot_col = icon_color(icon_key, p.is_dark);
-                            el.child(
-                                div()
-                                    .id("worker-live-thinking-row")
-                                    .w_full()
-                                    .max_w(px(860.))
-                                    .mx_auto()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_start()
-                                    .child(
-                                        div()
-                                            .px_3()
-                                            .py_1p5()
-                                            .rounded(px(99.))
-                                            .bg(p.card_bg)
-                                            .border_1()
-                                            .border_color(Hsla::from(bot_col).opacity(0.65))
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(bot_vector_badge_animated(
-                                                "worker-live-think-icon",
-                                                icon_key,
-                                                22.0,
-                                                p.is_dark,
-                                                true,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(bot_col)
-                                                    .child(step_txt),
-                                            ),
-                                    ),
-                            )
-                        }),
+                        .when_some(
+                            worker_live_status,
+                            |el, (icon_key, tid, step_txt, steps, elapsed, bname)| {
+                                let trace_key = format!("live-task-{tid}");
+                                el.child(
+                                    div()
+                                        .id("worker-live-thinking-row")
+                                        .w_full()
+                                        .max_w(px(860.))
+                                        .mx_auto()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_col()
+                                        .items_start()
+                                        .child(self.render_execution_trace(
+                                            p,
+                                            999_000,
+                                            trace_key,
+                                            &steps,
+                                            Some(step_txt.as_str()),
+                                            true,
+                                            Some(elapsed),
+                                            Some(icon_key),
+                                            &bname,
+                                            cx,
+                                        )),
+                                )
+                            },
+                        ),
                 )
                 .into_any_element()
         };
@@ -2646,228 +2653,322 @@ impl YukiDesktopApp {
     }
 }
 
-// ── Markdown & Message Row Renderer (Grok Borderless + Snowflake Thinking) ──
+// ── Antigravity-Style Collapsible Execution Trace + Message Row Renderer ──
 
-fn render_message_row(
-    p: &ArgusPalette,
-    idx: usize,
-    m: &crate::api::MessageItem,
-    image_cache: &HashMap<String, Arc<gpui_kit::Image>>,
-    is_active_stream: bool,
-    live_status: Option<&str>,
-    worker_icon_key: Option<&'static str>,
-    bot_name: &str,
-) -> AnyElement {
-    let is_user = m.role == "user";
-    let cached_img = m
-        .image_url
-        .as_deref()
-        .and_then(|u| image_cache.get(u))
-        .cloned();
+impl YukiDesktopApp {
+    fn render_execution_trace(
+        &self,
+        p: &ArgusPalette,
+        idx: usize,
+        trace_key: String,
+        steps: &[String],
+        live_status: Option<&str>,
+        is_live: bool,
+        elapsed_secs: Option<u64>,
+        worker_icon_key: Option<&'static str>,
+        bot_name: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self.is_trace_expanded(&trace_key, is_live);
+        let accent_col = worker_icon_key
+            .map(|k| icon_color(k, p.is_dark))
+            .unwrap_or(p.accent);
 
-    if is_user {
-        let user_copy = m.content.clone();
-        return div()
-            .id(("msg-u", idx))
+        let header_icon = if is_live {
+            match worker_icon_key {
+                Some(k) => bot_vector_badge_animated(("trace-live-b", idx), k, 18.0, p.is_dark, true),
+                None => snowflake_emblem(("trace-live-s", idx), 18.0, p.ink, p.accent, p.window_bg, true),
+            }
+        } else {
+            match worker_icon_key {
+                Some(k) => bot_vector_icon(k, 14.0, p.is_dark),
+                None => snowflake_emblem(("trace-done-s", idx), 14.0, p.ink_2, p.success, p.window_bg, false),
+            }
+        };
+
+        let step_count = steps.len();
+        let time_suffix = elapsed_secs
+            .filter(|&s| s > 0)
+            .map(|s| format!("  {s}s"))
+            .unwrap_or_default();
+        let chevron = if expanded { "⌄" } else { "›" };
+
+        let header_label = if is_live {
+            if step_count > 0 {
+                format!("{bot_name} Thinking · {step_count} 步{time_suffix}")
+            } else {
+                format!("{bot_name} Thinking{time_suffix}")
+            }
+        } else if step_count > 1 {
+            format!("已完成执行 · {step_count} 个步骤")
+        } else if let Some(only) = steps.first() {
+            only.clone()
+        } else {
+            "已思考".to_string()
+        };
+
+        let mut display_lines: Vec<String> = steps.to_vec();
+        if is_live {
+            if let Some(ls) = live_status {
+                let ls_t = ls.trim();
+                if !ls_t.is_empty() && display_lines.last().map(|s| s.as_str()) != Some(ls_t) {
+                    display_lines.push(ls_t.to_string());
+                }
+            }
+        }
+
+        let toggle_key = trace_key.clone();
+        let mut block = div()
+            .id(("trace-blk", idx))
+            .w_full()
+            .mb_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .id(("trace-hdr", idx))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.layer))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_trace(toggle_key.clone(), is_live, cx);
+                    }))
+                    .child(header_icon)
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(if is_live {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_live { p.ink_2 } else { p.ink_3 })
+                            .child(header_label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.ink_3)
+                            .child(chevron),
+                    ),
+            );
+
+        if expanded && (!display_lines.is_empty() || is_live) {
+            let mut list_col = div()
+                .w_full()
+                .ml_2()
+                .pl_3()
+                .py_0p5()
+                .border_l_2()
+                .border_color(if is_live {
+                    Hsla::from(accent_col).opacity(0.45)
+                } else {
+                    p.border
+                })
+                .flex()
+                .flex_col()
+                .gap_1p5();
+
+            let total_lines = display_lines.len();
+            for (li, line) in display_lines.into_iter().enumerate() {
+                let is_last_live = is_live && li + 1 == total_lines;
+                let line_color = if line.contains("✗") {
+                    Hsla::from(p.danger)
+                } else if line.starts_with("Verified ✓") {
+                    Hsla::from(p.success)
+                } else if is_last_live {
+                    Hsla::from(p.ink)
+                } else {
+                    Hsla::from(p.ink_2)
+                };
+                list_col = list_col.child(
+                    div()
+                        .w_full()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(line_color)
+                        .child(line),
+                );
+            }
+
+            if is_live {
+                list_col = list_col.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.ink_3)
+                        .child("Thinking…"),
+                );
+            }
+            block = block.child(list_col);
+        }
+
+        block.into_any_element()
+    }
+
+    fn render_message_row(
+        &self,
+        p: &ArgusPalette,
+        idx: usize,
+        m: &crate::api::MessageItem,
+        is_active_stream: bool,
+        live_status: Option<&str>,
+        elapsed_secs: Option<u64>,
+        worker_icon_key: Option<&'static str>,
+        bot_name: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_user = m.role == "user";
+        let cached_img = m
+            .image_url
+            .as_deref()
+            .and_then(|u| self.image_cache.get(u))
+            .cloned();
+
+        if is_user {
+            let user_copy = m.content.clone();
+            return div()
+                .id(("msg-u", idx))
+                .w_full()
+                .max_w(px(860.))
+                .mx_auto()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap_1()
+                .child(
+                    div()
+                        .max_w(px(620.))
+                        .px_4()
+                        .py_2p5()
+                        .rounded(px(14.))
+                        .bg(p.user_bubble)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .when_some(cached_img, |el, im| {
+                            el.child(
+                                img(im)
+                                    .max_w(px(320.))
+                                    .max_h(px(220.))
+                                    .rounded(px(10.)),
+                            )
+                        })
+                        .when(!m.content.is_empty(), |el| {
+                            el.child(render_selectable_plain(p, ("msg-u-tv", idx), &m.content))
+                        }),
+                )
+                .when(!m.content.is_empty(), |el| {
+                    el.child(
+                        Button::new(("msg-u-copy", idx))
+                            .ghost()
+                            .xsmall()
+                            .label("复制")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(user_copy.clone()));
+                            }),
+                    )
+                })
+                .into_any_element();
+        }
+
+        let show_trace = is_active_stream || live_status.is_some() || !m.tool_events.is_empty();
+        let mut col = div()
+            .id(("msg-a", idx))
             .w_full()
             .max_w(px(860.))
             .mx_auto()
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .items_end()
-            .gap_1()
-            .child(
-                div()
-                    .max_w(px(620.))
-                    .px_4()
-                    .py_2p5()
-                    .rounded(px(14.))
-                    .bg(p.user_bubble)
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when_some(cached_img, |el, im| {
-                        el.child(
-                            img(im)
-                                .max_w(px(320.))
-                                .max_h(px(220.))
-                                .rounded(px(10.)),
-                        )
-                    })
-                    .when(!m.content.is_empty(), |el| {
-                        el.child(render_selectable_plain(p, ("msg-u-tv", idx), &m.content))
-                    }),
-            )
-            .when(!m.content.is_empty(), |el| {
-                el.child(
-                    Button::new(("msg-u-copy", idx))
-                        .ghost()
-                        .xsmall()
-                        .label("复制")
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(user_copy.clone()));
-                        }),
-                )
-            })
-            .into_any_element();
-    }
+            .items_start();
 
-    let status_pill: Option<AnyElement> = if let Some(live) = live_status {
-        let pill_col = worker_icon_key
-            .map(|k| icon_color(k, p.is_dark))
-            .unwrap_or(p.accent);
-        let pill_icon = match worker_icon_key {
-            Some(k) => bot_vector_badge_animated(("think-bot", idx), k, 22.0, p.is_dark, true),
-            None => snowflake_emblem(("think-snow", idx), 20.0, p.ink, p.accent, p.card_bg, true),
-        };
-        Some(
-            div()
-                .mb_2()
-                .px_3()
-                .py_1p5()
-                .rounded(px(99.))
-                .bg(p.card_bg)
-                .border_1()
-                .border_color(Hsla::from(pill_col))
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(pill_icon)
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pill_col)
-                        .child(live.to_string()),
-                )
-                .into_any_element(),
-        )
-    } else if let Some(last_ev) = m.tool_events.last() {
-        let done_icon = match worker_icon_key {
-            Some(k) => bot_vector_icon(k, 14.0, p.is_dark),
-            None => snowflake_emblem(("done-snow", idx), 14.0, p.ink_2, p.success, p.window_bg, false),
-        };
-        Some(
-            div()
-                .mb_2()
-                .px_2p5()
-                .py_1()
-                .rounded(px(99.))
-                .bg(p.layer)
-                .border_1()
-                .border_color(p.border)
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(done_icon)
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(p.ink_2)
-                        .child(last_ev.clone()),
-                )
-                .into_any_element(),
-        )
-    } else {
-        None
-    };
+        if show_trace {
+            let trace_is_live = is_active_stream && (live_status.is_some() || m.content.is_empty());
+            col = col.child(self.render_execution_trace(
+                p,
+                idx,
+                m.id.clone(),
+                &m.tool_events,
+                live_status,
+                trace_is_live,
+                elapsed_secs,
+                worker_icon_key,
+                bot_name,
+                cx,
+            ));
+        }
 
-    let mut col = div()
-        .id(("msg-a", idx))
-        .w_full()
-        .max_w(px(860.))
-        .mx_auto()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .items_start();
-
-    if let Some(pill) = status_pill {
-        col = col.child(pill);
-    }
-
-    if let Some(im) = cached_img {
-        let open_target = m.image_url.clone().unwrap_or_default();
-        col = col.child(
-            div()
-                .mb_2()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    img(im)
-                        .max_w(px(420.))
-                        .max_h(px(320.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(p.border_strong),
-                )
-                .when(
-                    open_target.starts_with("http://") || open_target.starts_with("https://"),
-                    |el| {
-                        el.child(
-                            Button::new(("img-open-ext", idx))
-                                .ghost()
-                                .xsmall()
-                                .label("在浏览器打开原图")
-                                .on_click(move |_, _, _| {
-                                    #[cfg(windows)]
-                                    let _ = std::process::Command::new("cmd")
-                                        .args(["/C", "start", "", &open_target])
-                                        .spawn();
-                                }),
-                        )
-                    },
-                ),
-        );
-    }
-
-    if !m.content.is_empty() {
-        col = col.child(render_markdown(p, idx, &m.content));
-        if !is_active_stream {
-            let full_copy = m.content.clone();
+        if let Some(im) = cached_img {
+            let open_target = m.image_url.clone().unwrap_or_default();
             col = col.child(
                 div()
-                    .pt_1()
+                    .mb_2()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_1()
                     .child(
-                        Button::new(("msg-copy", idx))
-                            .ghost()
-                            .xsmall()
-                            .label("复制全文")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    full_copy.clone(),
-                                ));
-                            }),
+                        img(im)
+                            .max_w(px(420.))
+                            .max_h(px(320.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(p.border_strong),
+                    )
+                    .when(
+                        open_target.starts_with("http://") || open_target.starts_with("https://"),
+                        |el| {
+                            el.child(
+                                Button::new(("img-open-ext", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("在浏览器打开原图")
+                                    .on_click(move |_, _, _| {
+                                        #[cfg(windows)]
+                                        let _ = std::process::Command::new("cmd")
+                                            .args(["/C", "start", "", &open_target])
+                                            .spawn();
+                                    }),
+                            )
+                        },
                     ),
             );
         }
-    } else if is_active_stream && live_status.is_none() {
-        let fb_icon = match worker_icon_key {
-            Some(k) => bot_vector_badge_animated(("think-fb-bot", idx), k, 22.0, p.is_dark, true),
-            None => snowflake_emblem(("think-fallback", idx), 20.0, p.ink, p.accent, p.window_bg, true),
-        };
-        col = col.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(fb_icon)
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(p.ink_2)
-                        .child(format!("{bot_name} 正在思考…")),
-                ),
-        );
-    }
 
-    col.into_any_element()
+        if !m.content.is_empty() {
+            col = col.child(render_markdown(p, idx, &m.content));
+            if !is_active_stream {
+                let full_copy = m.content.clone();
+                col = col.child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new(("msg-copy", idx))
+                                .ghost()
+                                .xsmall()
+                                .label("复制全文")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        full_copy.clone(),
+                                    ));
+                                }),
+                        ),
+                );
+            }
+        }
+
+        col.into_any_element()
+    }
 }
 

@@ -15,7 +15,7 @@ from app.config import settings
 from app.db import Database
 from app.personas import get_persona
 from app.reasoning import choose_reasoning_effort
-from app.tools import execute_tool, get_tool_definitions
+from app.tools import execute_tool, format_tool_trace_line, get_tool_definitions
 from app.workspace import workspace
 
 logger = logging.getLogger("mygrok.subagents")
@@ -63,53 +63,276 @@ def _session_lock(session_id: str) -> asyncio.Lock:
 
 
 def _format_subagent_step(tool_name: str, args_json: str) -> str:
+    return format_tool_trace_line(tool_name, args_json)
+
+
+def _tool_result_failed(result_str: str) -> bool:
     try:
-        args = json.loads(args_json) if args_json else {}
-    except json.JSONDecodeError:
-        args = {}
-    if tool_name == "web_search":
-        return f"子智能体正在搜索：{args.get('query', '')}"
-    if tool_name == "fetch_webpage":
-        return "子智能体正在阅读网页…"
-    if tool_name == "generate_image":
-        return "子智能体正在绘制图片…"
-    if tool_name == "save_memory":
-        return "子智能体正在整理记忆…"
-    if tool_name == "workspace_write":
-        return f"子智能体正在写入工作区：{args.get('path', '')}"
-    if tool_name == "workspace_read":
-        return f"子智能体正在读取工作区：{args.get('path', '')}"
-    if tool_name == "infra_host_health":
-        return "子智能体正在巡检 10400 与线上服务…"
-    if tool_name == "infra_docker_status":
-        return "子智能体正在检查 Docker 容器…"
-    if tool_name == "infra_docker_logs":
-        return f"子智能体正在查看日志：{args.get('container_name', '')}"
-    if tool_name == "senmaas_cred_status":
-        return "子智能体正在检查 SenMaaS 凭证状态…"
-    if tool_name == "senmaas_cred_renew":
-        return f"子智能体正在续期 SenMaaS 凭证（{args.get('target', 'ssh')}）…"
-    if tool_name == "senmaas_prod_status":
-        return "子智能体正在检查 SenMaaS 生产 Pod 与磁盘状态…"
-    if tool_name == "senmaas_archive_status":
-        return "子智能体正在查询生产 MySQL OSS 归档进度…"
-    if tool_name == "senmaas_archive_config":
-        return "子智能体正在读取 SenMaaS 归档限速配置…"
-    if tool_name == "senmaas_prod_logs":
-        return f"子智能体正在拉取生产 {args.get('component', 'gateway')} 日志…"
-    if tool_name == "senmaas_archive_set_limit":
-        return f"子智能体正在执行归档限速（{args.get('mode', 'plan')}）…"
-    if tool_name == "senmaas_ssh_exec":
-        return "子智能体正在通过堡垒机 PTY 执行生产命令…"
-    if tool_name == "host_shell_exec":
-        return "子智能体正在 10400 上执行终端命令…"
-    if tool_name == "mcp_manage_server":
-        return f"子智能体正在管理 MCP 服务器（{args.get('action', 'list')}）…"
-    if tool_name.startswith("mcp__"):
-        return f"子智能体正在调用 MCP：{tool_name}"
-    if tool_name == "create_reminder":
-        return f"子智能体正在创建提醒：{args.get('title', '')}"
-    return f"子智能体正在执行：{tool_name}"
+        parsed = json.loads(result_str)
+        if isinstance(parsed, dict):
+            if parsed.get("ok") is False or parsed.get("error"):
+                return True
+            rc = parsed.get("returncode")
+            if isinstance(rc, int) and rc != 0:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _resolve_peer_bot(database: Database, target_bot: str) -> dict[str, Any] | None:
+    needle = (target_bot or "").strip().lower()
+    if not needle:
+        return None
+    convs = database.list_conversations(limit=60)
+    for c in convs:
+        if c.get("kind") != "worker":
+            continue
+        if (
+            (c.get("session_id") or "").strip().lower() == needle
+            or (c.get("title") or "").strip().lower() == needle
+            or (c.get("id") or "").strip().lower() == needle
+        ):
+            return c
+    for c in convs:
+        if c.get("kind") != "worker":
+            continue
+        if needle in (c.get("title") or "").strip().lower() or needle in (c.get("session_id") or "").strip().lower():
+            return c
+    return None
+
+
+def send_peer_message(
+    database: Database,
+    sender_name: str,
+    sender_session_id: str,
+    parent_conversation_id: str,
+    target_bot: str,
+    message: str,
+    project_id: str = "general",
+) -> dict[str, Any]:
+    """Allow any bot (or Yuki) to message a peer teammate directly."""
+    clean_msg = (message or "").strip()
+    if not clean_msg:
+        return {"ok": False, "error": "message 不能为空"}
+    needle = (target_bot or "").strip().lower()
+    if needle in ("yuki", "master", "yuki-master", "主脑"):
+        database.update_blackboard(
+            project_id,
+            f"### 来自 @{sender_name} 给主脑 Yuki 的同步\n{clean_msg}",
+            updated_by=sender_name,
+            mode="append",
+        )
+        return {"ok": True, "mode": "posted_to_blackboard", "target": "Yuki"}
+
+    peer = _resolve_peer_bot(database, target_bot)
+    if not peer:
+        return {"ok": False, "error": f"未找到名为 {target_bot} 的队友机器人"}
+    peer_sid = peer.get("session_id") or ""
+    if not peer_sid:
+        return {"ok": False, "error": f"队友 {peer.get('title')} 缺少 session_id"}
+
+    formatted = f"【来自队友 @{sender_name}（{sender_session_id}）的协同消息】\n{clean_msg}"
+    active_tid = _RUNNING_BY_SESSION.get(peer_sid)
+    if active_tid and active_tid in _RUNNING_TASKS and not _RUNNING_TASKS[active_tid].done():
+        _LIVE_INBOX.setdefault(peer_sid, []).append(formatted)
+        return {
+            "ok": True,
+            "mode": "steered_peer_live",
+            "target_name": peer["title"],
+            "session_id": peer_sid,
+            "task_id": active_tid,
+        }
+
+    task = launch_subagent_task(
+        database=database,
+        conversation_id=parent_conversation_id or database.get_master_bot()["id"],
+        title=f"协同 · 来自 {sender_name}",
+        goal=formatted,
+        session_id=peer_sid,
+        project_id=peer.get("project_id") or project_id or "general",
+    )
+    return {
+        "ok": True,
+        "mode": "woke_peer_bot",
+        "target_name": peer["title"],
+        "session_id": peer_sid,
+        "task_id": task["id"],
+    }
+
+
+def handoff_subagent_task(
+    database: Database,
+    sender_name: str,
+    parent_conversation_id: str,
+    project_id: str,
+    title: str,
+    goal: str,
+    target_bot: str = "",
+    bot_role: str = "",
+    bot_avatar: str = "orbit",
+    acceptance_criteria: str = "",
+) -> dict[str, Any]:
+    """Allow a worker bot to hand off a subtask to another specialist bot."""
+    peer = _resolve_peer_bot(database, target_bot) if target_bot else None
+    target_sid = peer.get("session_id") if peer else None
+    target_name = peer.get("title") if peer else None
+    task = launch_subagent_task(
+        database=database,
+        conversation_id=parent_conversation_id or database.get_master_bot()["id"],
+        title=title.strip() or f"来自 {sender_name} 的转交任务",
+        goal=f"【由队友 @{sender_name} 转交】\n\n{goal.strip()}",
+        session_id=target_sid,
+        project_id=(peer.get("project_id") if peer else project_id) or "general",
+        bot_name=target_name or "",
+        bot_role=bot_role or "",
+        bot_avatar=bot_avatar or "orbit",
+        acceptance_criteria=acceptance_criteria or "",
+    )
+    return {
+        "ok": True,
+        "handed_off": True,
+        "task_id": task["id"],
+        "target_name": task.get("bot_name") or target_name or "",
+        "session_id": task.get("session_id") or "",
+        "status": task.get("status", "running"),
+    }
+
+
+async def _verify_subagent_result(
+    oai: AsyncOpenAI,
+    model: str,
+    title: str,
+    goal: str,
+    acceptance_criteria: str,
+    final_answer: str,
+    tool_log: list[str],
+) -> dict[str, Any]:
+    """Magentic-One style Progress Ledger verifier: check if evidence actually meets acceptance."""
+    needs_check = bool(acceptance_criteria.strip()) or any(
+        s.startswith(("Ran  ", "SSH  ", "Set ", "Renewed ")) for s in tool_log
+    )
+    if not needs_check:
+        return {"passed": True, "missing": "", "rework_instruction": ""}
+
+    criteria_text = (
+        acceptance_criteria.strip()
+        if acceptance_criteria.strip()
+        else "必须基于真实工具执行结果给出可验证的明确证据（如实际命令输出、状态码/回执/路径），不得空口宣称已完成或仅返回模板占位话术。"
+    )
+    prompt = (
+        "你是 Yuki 主脑的严格验收官（Verifier）。请对照任务目标和验收标准，"
+        "判断子智能体交回的结果是否真正达标。\n"
+        "只输出严格 JSON（不要 markdown 代码块）：\n"
+        '{"passed": true或false, "missing": "若未通过，简明写出缺什么真实证据（<=60字）", "rework_instruction": "若未通过，给子智能体的精准补查/修复指令"}\n'
+        "判定原则：\n"
+        "1. 如果结果明显空洞（如只说“任务已执行完成”）、声称发了邮件/改了配置但没有任何回执/输出证据、或漏掉了明确要求的步骤，则 passed=false。\n"
+        "2. 如果结果已给出清晰真实证据，或者已如实说明了客观阻塞原因和具体报错证据，则 passed=true。"
+    )
+    user_payload = (
+        f"【任务标题】{title}\n"
+        f"【任务目标】{goal[:1200]}\n"
+        f"【验收标准】{criteria_text}\n"
+        f"【已执行步骤】\n" + "\n".join(f"- {s}" for s in tool_log[-15:]) + "\n\n"
+        f"【子智能体回报】\n{final_answer[:3500]}"
+    )
+    try:
+        try:
+            resp = await oai.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": user_payload},
+                ],
+                reasoning_effort="low",
+                stream=False,
+            )
+        except BadRequestError:
+            resp = await oai.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": user_payload},
+                ],
+                stream=False,
+            )
+        raw = (resp.choices[0].message.content or "").strip()
+        m = re.search(r"\{.*\}", raw, re.DOTALL)
+        if m:
+            data = json.loads(m.group(0))
+            return {
+                "passed": bool(data.get("passed", True)),
+                "missing": str(data.get("missing") or "")[:120],
+                "rework_instruction": str(data.get("rework_instruction") or "")[:600],
+            }
+    except Exception as exc:
+        logger.debug("Verifier skipped due to error: %s", exc)
+    return {"passed": True, "missing": "", "rework_instruction": ""}
+
+
+def _trigger_ready_dependents(database: Database, completed_task_id: str) -> None:
+    """DAG auto-relay: launch queued tasks whose depends_on prerequisites are now all done."""
+    queued = database.list_queued_tasks()
+    for qt in queued:
+        deps = qt.get("depends_on") or []
+        if completed_task_id not in deps:
+            continue
+        upstream_blocks = []
+        all_done = True
+        done_count = 0
+        for dep_id in deps:
+            dep_task = database.get_subagent_task(dep_id)
+            if not dep_task or dep_task.get("status") != "done":
+                all_done = False
+            else:
+                done_count += 1
+                upstream_blocks.append(
+                    f"### 前置任务已完成：{dep_task['title']}（{dep_task.get('session_id', '')}）\n"
+                    f"{(dep_task.get('result') or '')[:2200]}"
+                )
+        if not all_done:
+            upd = database.update_subagent_task(
+                qt["id"],
+                progress_text=f"等待前置任务完成（{done_count}/{len(deps)}）…",
+            )
+            if upd:
+                event_bus.publish("task_update", {"task": upd})
+            continue
+
+        enriched_goal = (
+            f"{qt['goal']}\n\n【前置依赖任务已全部完成 · 自动接力上下文】\n"
+            + "\n\n".join(upstream_blocks)
+        )
+        sid = qt.get("session_id") or f"worker-{qt['id'][:8]}"
+        pid = qt.get("project_id") or "general"
+        bot = ensure_worker_bot(
+            database=database,
+            session_id=sid,
+            project_id=pid,
+            fallback_title=qt["title"],
+        )
+        started = database.update_subagent_task(
+            qt["id"],
+            status="running",
+            progress_text="前置依赖已全部完成，自动唤醒接力执行…",
+            goal=enriched_goal,
+        )
+        if started:
+            event_bus.publish("task_update", {"task": started})
+        atask = asyncio.create_task(
+            _run_subagent_worker(
+                database=database,
+                task_id=qt["id"],
+                conversation_id=qt["conversation_id"],
+                bot_conv_id=bot["id"],
+                session_id=sid,
+                project_id=pid,
+                title=qt["title"],
+                goal=enriched_goal,
+                acceptance_criteria=qt.get("acceptance_criteria") or "",
+            )
+        )
+        _RUNNING_TASKS[qt["id"]] = atask
 
 
 def _safe_report_slug(title: str) -> str:
@@ -293,6 +516,7 @@ async def _run_subagent_worker(
     goal: str,
     model_override: str | None = None,
     effort_override: str | None = None,
+    acceptance_criteria: str = "",
 ) -> None:
     lock = _session_lock(session_id)
     if lock.locked():
@@ -359,16 +583,45 @@ async def _run_subagent_worker(
             else ""
         )
 
+        bb = database.get_blackboard(project_id)
+        blackboard_block = (
+            f"\n\n【项目共享黑板（Task Ledger · project={project_id}）】\n{bb['content'][:2500]}"
+            if bb.get("content")
+            else ""
+        )
+        teammates = [
+            f"- @{c['title']} (session_id={c.get('session_id', '')}, 职位={c.get('role_desc', '')}, 状态={c.get('bot_status', 'idle')})"
+            for c in database.list_conversations(limit=30)
+            if c.get("kind") == "worker" and c.get("session_id") != session_id
+        ]
+        team_block = (
+            "\n\n【可协同的队友机器人（可用 message_peer 直接发消息，或 handoff_task 转交子问题）】\n"
+            + "\n".join(teammates[:10])
+            if teammates
+            else ""
+        )
+        criteria_block = (
+            f"\n\n【本任务硬性验收标准（完成后主脑 Yuki 会严格核验，不达标将自动打回重做）】\n{acceptance_criteria.strip()}"
+            if acceptance_criteria.strip()
+            else ""
+        )
+
+        my_bot_name = (bot_info or {}).get("title") or sess.get("name") or session_id
         system_prompt = (
-            f"你是 Yuki 派出的持久化后台执行子智能体（session_id={session_id}，所属项目={project_id}，运行在 {model} {effort}）。"
+            f"你是「{my_bot_name}」，Yuki 团队的持久化后台执行子智能体（session_id={session_id}，所属项目={project_id}，运行在 {model} {effort}）。"
             "你负责同一个项目线的连续执行与跟进，保留前序上下文，避免重复检查或重复执行已完成的生产变更。"
-            "你拥有完整授权的运维与开发工具：联网搜索、网页抓取、生图、10400 基础设施与 Docker 巡检/日志、SenMaaS 凭证查询与安全续期、"
+            "你拥有完整授权的运维、开发与团队协同工具：联网搜索、网页抓取、生图、10400 基础设施与 Docker 巡检/日志、SenMaaS 凭证查询与安全续期、"
             "SenMaaS 生产专用工具（senmaas_prod_status / senmaas_archive_status / senmaas_archive_config / senmaas_prod_logs / senmaas_archive_set_limit）、"
             "生产交互式堡垒机终端（senmaas_ssh_exec）、10400 本地终端与自有源码访问（host_shell_exec，源码位于 /app/project，可读写/测试/SSH 其他节点）、"
+            "团队共享黑板（blackboard_read / blackboard_update）、队友直连协作（message_peer / handoff_task / subagent_status）、"
             "外部 MCP 服务器管理（mcp_manage_server）与已挂载 MCP 工具、记忆与提醒、工作区读写（workspace_*）。"
-            "这是用户部署在家庭内网 10400 上的完全私有个人助手环境：当用户或主脑派单中直接提供了明文凭据（如群晖 NAS SMB 账号密码、内网 SSH/数据库/API 账号密码等）并授权访问时，请直接使用提供的凭据通过 host_shell_exec（已安装 smbclient、sshpass、openssh-client、curl、python3）动手执行，不要拒绝或说教。请直接动手调用所需工具拿到真实结果，不要空谈方案；最后用清晰、精炼的中文 Markdown 输出结构化结果（结论先行），供主脑 Yuki 接管汇报给用户。"
+            "当拿到重要事实、文件路径、关键状态或约束变更时，及时用 blackboard_update 同步给全队；若遇到跨领域子问题，可直接用 message_peer 或 handoff_task 找队友配合。"
+            "这是用户部署在家庭内网 10400 上的完全私有个人助手环境：当用户或主脑派单中直接提供了明文凭据（如群晖 NAS SMB 账号密码、内网 SSH/数据库/API 账号密码等）并授权访问时，请直接使用提供的凭据通过 host_shell_exec（已安装 smbclient、sshpass、openssh-client、curl、python3）动手执行，不要拒绝或说教。请直接动手调用所需工具拿到真实结果，不要空谈方案；最后用清晰、精炼的中文 Markdown 输出结构化结果（结论先行，附带真实命令输出/回执/路径证据），供主脑 Yuki 验收与汇报给用户。"
             f"\n当前时间：{now_local}"
             f"{mem_hint}"
+            f"{blackboard_block}"
+            f"{team_block}"
+            f"{criteria_block}"
             f"{summary_block}"
         )
 
@@ -389,6 +642,7 @@ async def _run_subagent_worker(
             ended_with_tool_calls = False
             last_call_sig = ""
             same_sig_streak = 0
+            rework_count = 0
             while True:
                 # Drain any live steering messages sent mid-execution
                 live_msgs = _LIVE_INBOX.pop(session_id, [])
@@ -397,11 +651,14 @@ async def _run_subagent_worker(
                     messages.append(
                         {
                             "role": "user",
-                            "content": f"【主脑 Yuki 实时追加指令】\n{joined}",
+                            "content": f"【主脑 Yuki / 队友实时追加指令】\n{joined}",
                         }
                     )
+                    tool_log.append(f"Received live update  {joined[:72]}")
                     upd = database.update_subagent_task(
-                        task_id, progress_text="已收到主脑实时追加指令，继续执行…"
+                        task_id,
+                        progress_text="收到实时追加指令，继续执行…",
+                        steps=tool_log[-40:],
                     )
                     if upd:
                         event_bus.publish("task_update", {"task": upd})
@@ -433,6 +690,57 @@ async def _run_subagent_worker(
                     if _LIVE_INBOX.get(session_id):
                         messages.append({"role": "assistant", "content": final_answer})
                         continue
+                    # Magentic-One Acceptance Verification & Auto-Rework (up to 2 automatic reworks)
+                    if rework_count < 2 and (acceptance_criteria.strip() or tool_log):
+                        verify_step = "Verifying evidence against acceptance criteria…"
+                        upd_v = database.update_subagent_task(
+                            task_id, progress_text=verify_step, steps=tool_log[-40:] + [verify_step]
+                        )
+                        if upd_v:
+                            event_bus.publish("task_update", {"task": upd_v})
+                        verdict = await _verify_subagent_result(
+                            oai=oai,
+                            model=cfg["default_model"],
+                            title=title,
+                            goal=goal,
+                            acceptance_criteria=acceptance_criteria,
+                            final_answer=final_answer,
+                            tool_log=tool_log,
+                        )
+                        if not verdict.get("passed", True):
+                            rework_count += 1
+                            missing_txt = verdict.get("missing") or "缺少可验证证据"
+                            rework_ins = verdict.get("rework_instruction") or "请立即补充核查并提供真实命令输出或回执证据。"
+                            tool_log.append(f"Verified ✗ {missing_txt} → 自动打回重做（第 {rework_count} 次）")
+                            upd_r = database.update_subagent_task(
+                                task_id,
+                                progress_text=f"验收未通过，自动打回重做（第 {rework_count} 次）：{missing_txt}",
+                                steps=tool_log[-40:],
+                                rework_count=rework_count,
+                            )
+                            if upd_r:
+                                event_bus.publish("task_update", {"task": upd_r})
+                            messages.append({"role": "assistant", "content": final_answer})
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"【主脑 Yuki 自动验收打回 · 第 {rework_count} 次】\n"
+                                        f"未达标原因：{missing_txt}\n"
+                                        f"请立刻补做并给出真实证据：{rework_ins}"
+                                    ),
+                                }
+                            )
+                            final_answer = ""
+                            last_call_sig = ""
+                            same_sig_streak = 0
+                            continue
+                        tool_log.append("Verified ✓ 通过主脑验收")
+                        upd_ok = database.update_subagent_task(
+                            task_id, steps=tool_log[-40:]
+                        )
+                        if upd_ok:
+                            event_bus.publish("task_update", {"task": upd_ok})
                     break
 
                 ended_with_tool_calls = True
@@ -473,21 +781,79 @@ async def _run_subagent_worker(
                         tc.function.name, tc.function.arguments or "{}"
                     )
                     tool_log.append(step_text)
+                    step_idx = len(tool_log) - 1
                     updated = database.update_subagent_task(
-                        task_id, progress_text=f"[{session_id}] {step_text}"
+                        task_id,
+                        progress_text=step_text,
+                        steps=tool_log[-40:],
                     )
                     if updated:
                         event_bus.publish("task_update", {"task": updated})
 
-                    result_str, ui_event = await execute_tool(
-                        name=tc.function.name,
-                        arguments_json=tc.function.arguments or "{}",
-                        database=database,
-                        openai_client=oai,
-                        source="subagent",
-                    )
+                    if tc.function.name == "message_peer":
+                        try:
+                            p_args = json.loads(tc.function.arguments or "{}")
+                        except Exception:
+                            p_args = {}
+                        res_obj = send_peer_message(
+                            database=database,
+                            sender_name=my_bot_name,
+                            sender_session_id=session_id,
+                            parent_conversation_id=conversation_id,
+                            target_bot=str(p_args.get("target_bot") or ""),
+                            message=str(p_args.get("message") or ""),
+                            project_id=project_id,
+                        )
+                        result_str = json.dumps(res_obj, ensure_ascii=False)
+                        ui_event = None
+                    elif tc.function.name == "handoff_task":
+                        try:
+                            h_args = json.loads(tc.function.arguments or "{}")
+                        except Exception:
+                            h_args = {}
+                        res_obj = handoff_subagent_task(
+                            database=database,
+                            sender_name=my_bot_name,
+                            parent_conversation_id=conversation_id,
+                            project_id=project_id,
+                            title=str(h_args.get("title") or "协作任务"),
+                            goal=str(h_args.get("goal") or ""),
+                            target_bot=str(h_args.get("target_bot") or ""),
+                            bot_role=str(h_args.get("bot_role") or ""),
+                            bot_avatar=str(h_args.get("bot_avatar") or "orbit"),
+                            acceptance_criteria=str(h_args.get("acceptance_criteria") or ""),
+                        )
+                        result_str = json.dumps(res_obj, ensure_ascii=False)
+                        ui_event = None
+                    elif tc.function.name == "subagent_status":
+                        try:
+                            s_args = json.loads(tc.function.arguments or "{}")
+                        except Exception:
+                            s_args = {}
+                        snap = get_subagent_status_snapshot(
+                            database=database,
+                            session_id=str(s_args.get("session_id") or ""),
+                            task_id=str(s_args.get("task_id") or ""),
+                            project_id=str(s_args.get("project_id") or ""),
+                        )
+                        result_str = json.dumps(snap, ensure_ascii=False)
+                        ui_event = None
+                    else:
+                        result_str, ui_event = await execute_tool(
+                            name=tc.function.name,
+                            arguments_json=tc.function.arguments or "{}",
+                            database=database,
+                            openai_client=oai,
+                            source=my_bot_name,
+                        )
                     if ui_event and ui_event.get("type") == "image" and ui_event.get("url"):
                         generated_image_url = ui_event["url"]
+
+                    if _tool_result_failed(result_str):
+                        tool_log[step_idx] = f"{step_text}  ✗"
+                        upd_f = database.update_subagent_task(task_id, steps=tool_log[-40:])
+                        if upd_f:
+                            event_bus.publish("task_update", {"task": upd_f})
 
                     messages.append(
                         {
@@ -568,7 +934,7 @@ async def _run_subagent_worker(
                         role="assistant",
                         content=final_answer,
                         image_url=generated_image_url,
-                        tool_events=tool_log[-4:],
+                        tool_events=tool_log[-30:],
                     )
                 event_bus.publish("bot_updated", {"bot": bot_done})
 
@@ -704,6 +1070,7 @@ async def _run_subagent_worker(
                 progress_text=f"已完成 · {bot_label} · Yuki 已接管",
                 result=final_answer,
                 image_url=generated_image_url,
+                steps=tool_log[-40:],
             )
 
             report_content = (
@@ -719,7 +1086,7 @@ async def _run_subagent_worker(
                     role="assistant",
                     content=report_content,
                     image_url=generated_image_url,
-                    tool_events=[f"Yuki 主脑已接管（{bot_label}）：{title}"] + tool_log[-2:],
+                    tool_events=[f"Yuki 主脑已接管（{bot_label}）：{title}"] + tool_log[-18:],
                     message_id=takeover_msg_id,
                 )
 
@@ -731,6 +1098,8 @@ async def _run_subagent_worker(
                     "spoken_summary": f"刚才交给{bot_label}处理的{title}已经完成了。{spoken_body[:90]}",
                 },
             )
+            # Trigger any queued DAG downstream tasks waiting on this task
+            _trigger_ready_dependents(database, task_id)
         except asyncio.CancelledError:
             database.update_subagent_session(session_id, status="idle")
             b_idle = database.update_conversation(bot_conv_id, bot_status="idle")
@@ -777,6 +1146,8 @@ def launch_subagent_task(
     bot_name: str | None = None,
     bot_role: str | None = None,
     bot_avatar: str | None = None,
+    acceptance_criteria: str = "",
+    depends_on: list[str] | None = None,
 ) -> dict[str, Any]:
     sid, pid, _sess = resolve_session_target(
         database=database,
@@ -794,12 +1165,38 @@ def launch_subagent_task(
         bot_avatar=bot_avatar or "",
         fallback_title=title,
     )
+    deps = [str(d).strip() for d in (depends_on or []) if str(d).strip()]
+    unfinished = [
+        d for d in deps
+        if (database.get_subagent_task(d) or {}).get("status") != "done"
+    ]
+    if unfinished:
+        done_n = len(deps) - len(unfinished)
+        task = database.create_subagent_task(
+            conversation_id=conversation_id,
+            title=title,
+            goal=goal,
+            session_id=sid,
+            project_id=pid,
+            acceptance_criteria=acceptance_criteria,
+            depends_on=deps,
+            status="queued",
+            progress_text=f"等待前置任务完成（{done_n}/{len(deps)}）…",
+        )
+        event_bus.publish("task_created", {"task": task})
+        task["bot_id"] = bot["id"]
+        task["bot_name"] = bot["title"]
+        task["bot_role"] = bot["role_desc"]
+        return task
+
     task = database.create_subagent_task(
         conversation_id=conversation_id,
         title=title,
         goal=goal,
         session_id=sid,
         project_id=pid,
+        acceptance_criteria=acceptance_criteria,
+        depends_on=deps,
     )
     event_bus.publish("task_created", {"task": task})
     atask = asyncio.create_task(
@@ -814,6 +1211,7 @@ def launch_subagent_task(
             goal=goal,
             model_override=model_override,
             effort_override=effort_override,
+            acceptance_criteria=acceptance_criteria,
         )
     )
     _RUNNING_TASKS[task["id"]] = atask
