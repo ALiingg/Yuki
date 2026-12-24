@@ -249,10 +249,12 @@ async def stream_chat_turn(
         tools = get_tool_definitions(
             enable_search=enable_search, include_delegate=True, database=database
         )
+    bot_display_name = (conv.get("title") or "Yuki").strip() or "Yuki"
     effort, effort_label = choose_reasoning_effort(
         user_message=user_message,
         has_image=bool(user_img_data_url),
         configured=configured_effort,
+        bot_name=bot_display_name,
     )
 
     final_text_parts: list[str] = []

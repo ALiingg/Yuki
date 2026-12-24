@@ -65,7 +65,7 @@ pub struct YukiDesktopApp {
     pub active_streams: HashMap<String, ActiveStream>,
     pub stream_gen_seq: u64,
     pub pending_bg_messages: Vec<MessageItem>,
-    pub chat_input: Entity<InputState>,
+    pub chat_input: Entity<TextareaState>,
     pub _chat_input_sub: Subscription,
     pub attached_image: Option<EncodedImage>,
     pub attached_preview: Option<Arc<gpui_kit::Image>>,
@@ -120,10 +120,13 @@ impl YukiDesktopApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let chat_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("问 Yuki 任何事…（Enter 发送，输出时也可随时继续发或打断）")
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+                .placeholder("问 Yuki 任何事…（Enter 发送 · Shift+Enter 换行）")
         });
         let chat_input_sub = cx.subscribe_in(&chat_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
+            if matches!(ev, InputEvent::PressEnter { shift: false, .. }) {
                 this.send_chat_from_input_with_window(window, cx);
             }
         });
@@ -692,6 +695,23 @@ impl YukiDesktopApp {
         msgs
     }
 
+    fn sync_chat_placeholder(&self, cx: &mut Context<Self>) {
+        let placeholder = match self
+            .current_conv_id
+            .as_deref()
+            .and_then(|cid| self.conversations.iter().find(|c| c.id == cid))
+        {
+            Some(b) if b.kind != "master" => {
+                format!("给 {} 发消息…（Enter 发送 · Shift+Enter 换行）", b.title)
+            }
+            _ => "问 Yuki 任何事…（Enter 发送 · Shift+Enter 换行）".to_string(),
+        };
+        let input = self.chat_input.clone();
+        let _ = self.main_window.update(cx, |_, win, cx| {
+            input.update(cx, |s, cx| s.set_placeholder(placeholder, win, cx));
+        });
+    }
+
     // ── Chat Actions ────────────────────────────────────────────────────────
 
     pub fn start_new_chat(&mut self, cx: &mut Context<Self>) {
@@ -699,6 +719,7 @@ impl YukiDesktopApp {
         self.pending_bg_messages.clear();
         self.current_conv_id = None;
         self.messages.clear();
+        self.sync_chat_placeholder(cx);
         cx.notify();
     }
 
@@ -706,6 +727,7 @@ impl YukiDesktopApp {
         // Never cancel active streams in other conversations when switching bots!
         self.pending_bg_messages.clear();
         self.current_conv_id = Some(conv_id.clone());
+        self.sync_chat_placeholder(cx);
         cx.notify();
 
         let client = self.client.clone();

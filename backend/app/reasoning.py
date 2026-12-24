@@ -32,17 +32,19 @@ def choose_reasoning_effort(
     user_message: str,
     has_image: bool = False,
     configured: str = "auto",
+    bot_name: str = "Yuki",
 ) -> tuple[str, str]:
     """Return (effort, status_label) where effort is one of none/low/medium/high."""
+    name = (bot_name or "Yuki").strip() or "Yuki"
+    labels = {
+        "low": f"{name} 正在快速思考 (low)…",
+        "medium": f"{name} 正在推理分析 (medium)…",
+        "high": f"{name} 正在深度思考 (high)…",
+    }
     mode = (configured or "auto").strip().lower()
     if mode in ("none", "off", "disabled"):
         return "none", ""
     if mode in ("low", "medium", "high"):
-        labels = {
-            "low": "Yuki 正在快速思考 (low)…",
-            "medium": "Yuki 正在推理分析 (medium)…",
-            "high": "Yuki 正在深度思考 (high)…",
-        }
         return mode, labels[mode]
 
     text = (user_message or "").strip()
@@ -51,7 +53,7 @@ def choose_reasoning_effort(
     # 1. Explicit deep reasoning triggers -> high
     for pat in _HIGH_EXPLICIT_PATTERNS:
         if re.search(pat, text):
-            return "high", "Yuki 正在深度思考 (high)…"
+            return "high", labels["high"]
 
     # 2. Count medium technical/analytical complexity signals
     med_hits = sum(1 for pat in _MEDIUM_PATTERNS if re.search(pat, text))
@@ -60,18 +62,18 @@ def choose_reasoning_effort(
 
     # 3. Very short casual chat or pure execution delegation -> low
     if length <= 32 and med_hits == 0 and not has_image:
-        return "low", "Yuki 正在快速思考 (low)…"
+        return "low", labels["low"]
 
     is_fast_exec = any(re.search(pat, text) for pat in _FAST_DELEGATE_OR_CASUAL_PATTERNS)
     if is_fast_exec and med_hits == 0 and length < 120:
-        return "low", "Yuki 正在快速思考 (low)…"
+        return "low", labels["low"]
 
     # 4. High complexity escalation: long multi-signal prompt
     if (length >= 220 and med_hits >= 2) or (has_code_block and length >= 320) or (length >= 150 and med_hits >= 3):
-        return "high", "Yuki 正在深度思考 (high)…"
+        return "high", labels["high"]
 
     # 5. Medium complexity: technical/code/error/comparison/image-with-question/long text
     if med_hits >= 1 or multi_line or length >= 110 or (has_image and length >= 20):
-        return "medium", "Yuki 正在推理分析 (medium)…"
+        return "medium", labels["medium"]
 
-    return "low", "Yuki 正在快速思考 (low)…"
+    return "low", labels["low"]

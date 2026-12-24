@@ -1238,9 +1238,9 @@ impl YukiDesktopApp {
                             .pt_2p5()
                             .pb_2()
                             .flex()
-                            .items_center()
+                            .items_end()
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.chat_input)))
+                            .child(div().flex_1().child(Textarea::new(&self.chat_input)))
                             .when(self.is_current_streaming(), |el| {
                                 el.child(
                                     Button::new("chat-stop-btn")
@@ -1376,7 +1376,7 @@ impl YukiDesktopApp {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(p.ink_3)
-                                    .child("Ctrl+V 贴截图 · Alt+Space 呼出 · Enter 发送"),
+                                    .child("Ctrl+V 贴截图 · Alt+Space 呼出 · Enter 发送 · Shift+Enter 换行"),
                             ),
                     ),
             );

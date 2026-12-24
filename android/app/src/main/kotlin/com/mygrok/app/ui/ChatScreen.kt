@@ -632,8 +632,16 @@ fun ChatScreen(
                     onClose = { voiceController.stopVoiceMode() }
                 )
 
+                val composerBot = state.conversations.firstOrNull { it.id == state.currentConversationId }
+                val composerPlaceholder = if (composerBot != null && composerBot.kind != "master") {
+                    "给 ${composerBot.title} 发消息…"
+                } else {
+                    "问 Yuki 任何事…"
+                }
+
                 FloatingPillComposer(
                     inputText = state.inputText,
+                    placeholder = composerPlaceholder,
                     attachedImageUri = state.attachedImageUri,
                     enableSearch = state.settings.enableSearch,
                     isStreaming = state.isStreaming,
@@ -944,6 +952,7 @@ private fun MessageBubble(
 @Composable
 private fun FloatingPillComposer(
     inputText: String,
+    placeholder: String = "问 Yuki 任何事…",
     attachedImageUri: android.net.Uri?,
     enableSearch: Boolean,
     isStreaming: Boolean,
@@ -1009,7 +1018,7 @@ private fun FloatingPillComposer(
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = onInputChange,
-                        placeholder = { Text("问 Yuki 任何事…", color = GrokTextSecondary, fontSize = 14.sp) },
+                        placeholder = { Text(placeholder, color = GrokTextSecondary, fontSize = 14.sp) },
                         maxLines = 4,
                         shape = RoundedCornerShape(20.dp),
                         colors = OutlinedTextFieldDefaults.colors(
