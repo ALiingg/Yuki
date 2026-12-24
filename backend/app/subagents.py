@@ -43,6 +43,22 @@ class EventBus:
 
 event_bus = EventBus()
 
+# Per-session execution locks (same worker runs serially; different workers run in parallel)
+_SESSION_LOCKS: dict[str, asyncio.Lock] = {}
+# Running asyncio tasks indexed by task_id, and active task_id indexed by session_id
+_RUNNING_TASKS: dict[str, asyncio.Task[Any]] = {}
+_RUNNING_BY_SESSION: dict[str, str] = {}
+# Live steering messages injected into an already-running session mid-loop
+_LIVE_INBOX: dict[str, list[str]] = {}
+
+
+def _session_lock(session_id: str) -> asyncio.Lock:
+    lock = _SESSION_LOCKS.get(session_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SESSION_LOCKS[session_id] = lock
+    return lock
+
 
 def _format_subagent_step(tool_name: str, args_json: str) -> str:
     try:
@@ -99,254 +115,428 @@ def _safe_report_slug(title: str) -> str:
     return (cleaned or "report")[:36]
 
 
+def _normalize_id(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_\-]+", "-", (raw or "").strip().lower()).strip("-")
+    return cleaned[:48]
+
+
+async def _compress_session_context(
+    oai: AsyncOpenAI,
+    model: str,
+    prev_summary: str,
+    older_turns: list[dict[str, Any]],
+) -> str:
+    """Compress older session turns into a durable rolling context_summary."""
+    turn_lines = []
+    for m in older_turns:
+        role = "任务指令" if m.get("role") == "user" else "执行结论"
+        turn_lines.append(f"[{role}] {str(m.get('content', ''))[:600]}")
+    raw_block = "\n".join(turn_lines)
+    fallback = (prev_summary + "\n" + raw_block)[-1800:].strip()
+    try:
+        resp = await oai.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "请把以下子智能体的历史执行上下文压缩成精炼的中文摘要（不超过 450 字），"
+                        "务必保留：已完成的操作、关键数据/配置变更前后的值、路径/ID、尚未完成的后续待办与踩坑点。"
+                        "严禁包含任何明文密码、TOTP、API Key 或私钥。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"已有摘要：\n{prev_summary or '（无）'}\n\n新增历史记录：\n{raw_block}",
+                },
+            ],
+            stream=False,
+        )
+        txt = (resp.choices[0].message.content or "").strip()
+        return txt[:1800] if txt else fallback
+    except Exception:
+        return fallback
+
+
+def resolve_session_target(
+    database: Database,
+    session_id: str | None = None,
+    project_id: str | None = None,
+    resume_task_id: str | None = None,
+    title: str = "",
+) -> tuple[str, str, dict[str, Any]]:
+    """Resolve persistent (session_id, project_id, session_dict) for a subagent launch."""
+    sid = _normalize_id(session_id or "")
+    pid = _normalize_id(project_id or "") or "general"
+
+    if resume_task_id:
+        prev_task = database.get_subagent_task(resume_task_id.strip())
+        if prev_task:
+            if not sid and prev_task.get("session_id"):
+                sid = prev_task["session_id"]
+            if pid == "general" and prev_task.get("project_id"):
+                pid = prev_task["project_id"]
+
+    if not sid:
+        if pid and pid != "general":
+            sid = f"{pid}-worker"
+        else:
+            # Reuse existing general session if explicitly named, else isolate per ad-hoc task
+            sid = f"worker-{_safe_report_slug(title) or 'task'}"
+            sid = _normalize_id(sid) or f"worker-{datetime.now().strftime('%H%M%S')}"
+
+    sess = database.get_or_create_subagent_session(
+        session_id=sid, project_id=pid, name=title or sid
+    )
+    return sess["id"], sess["project_id"], sess
+
+
 async def _run_subagent_worker(
     database: Database,
     task_id: str,
     conversation_id: str,
+    session_id: str,
+    project_id: str,
     title: str,
     goal: str,
     model_override: str | None = None,
     effort_override: str | None = None,
 ) -> None:
-    cfg = database.effective_config()
-    oai = AsyncOpenAI(
-        api_key=settings.openai_api_key or "not-set",
-        base_url=settings.openai_base_url,
-    )
-    model = model_override or cfg.get("subagent_model") or cfg["default_model"]
-    effort = (
-        effort_override
-        or cfg.get("subagent_reasoning_effort")
-        or cfg.get("reasoning_effort")
-        or "low"
-    ).strip().lower()
-    if effort == "auto":
-        effort = "low"
-    tools = get_tool_definitions(
-        enable_search=True, include_delegate=False, database=database
-    )
+    lock = _session_lock(session_id)
+    if lock.locked():
+        queued = database.update_subagent_task(
+            task_id, progress_text=f"正在排队等待同会话小雪人（{session_id}）完成上一步…"
+        )
+        if queued:
+            event_bus.publish("task_update", {"task": queued})
 
-    try:
-        now_dt = datetime.now(ZoneInfo(cfg["timezone"]))
-        now_local = now_dt.strftime("%Y-%m-%d %H:%M %Z")
-        date_prefix = now_dt.strftime("%Y-%m-%d")
-    except Exception:
-        now_dt = datetime.now()
-        now_local = now_dt.strftime("%Y-%m-%d %H:%M")
-        date_prefix = now_dt.strftime("%Y-%m-%d")
+    async with lock:
+        _RUNNING_BY_SESSION[session_id] = task_id
+        database.update_subagent_session(session_id, status="running", last_task_id=task_id)
 
-    pinned = [m for m in database.list_memories(limit=50) if m.get("pinned")]
-    mem_hint = ""
-    if pinned:
-        mem_hint = "\n已知核心记忆：\n" + "\n".join(f"- {m['content']}" for m in pinned[:6])
+        cfg = database.effective_config()
+        oai = AsyncOpenAI(
+            api_key=settings.openai_api_key or "not-set",
+            base_url=settings.openai_base_url,
+        )
+        model = model_override or cfg.get("subagent_model") or cfg["default_model"]
+        effort = (
+            effort_override
+            or cfg.get("subagent_reasoning_effort")
+            or cfg.get("reasoning_effort")
+            or "low"
+        ).strip().lower()
+        if effort == "auto":
+            effort = "low"
+        tools = get_tool_definitions(
+            enable_search=True, include_delegate=False, database=database
+        )
 
-    system_prompt = (
-        "你是 Yuki 派出的后台执行子智能体（默认运行在快速执行模型 gpt-6.2-sol low 上），负责独立、彻底、利落地完成所有动手执行类任务。"
-        "你拥有完整授权的运维与开发工具：联网搜索、网页抓取、生图、10400 基础设施与 Docker 巡检/日志、SenMaaS 凭证查询与安全续期、"
-        "SenMaaS 生产专用工具（senmaas_prod_status / senmaas_archive_status / senmaas_archive_config / senmaas_prod_logs / senmaas_archive_set_limit）、"
-        "生产交互式堡垒机终端（senmaas_ssh_exec）、10400 本地终端与自有源码访问（host_shell_exec，源码位于 /app/project，可读写/测试/SSH 其他节点）、"
-        "外部 MCP 服务器管理（mcp_manage_server）与已挂载 MCP 工具、记忆与提醒、工作区读写（workspace_*）。"
-        "严禁输出任何明文密码、TOTP、API Key 或私钥内容！请直接动手调用所需工具拿到真实结果，不要空谈方案；最后用清晰、精炼的中文 Markdown 输出结构化结果（结论先行），供主脑 Yuki 接管汇报给用户。"
-        f"\n当前时间：{now_local}"
-        f"{mem_hint}"
-    )
+        try:
+            now_dt = datetime.now(ZoneInfo(cfg["timezone"]))
+            now_local = now_dt.strftime("%Y-%m-%d %H:%M %Z")
+            date_prefix = now_dt.strftime("%Y-%m-%d")
+        except Exception:
+            now_dt = datetime.now()
+            now_local = now_dt.strftime("%Y-%m-%d %H:%M")
+            date_prefix = now_dt.strftime("%Y-%m-%d")
 
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": f"任务标题：{title}\n任务目标：{goal}"},
-    ]
+        sess = database.get_or_create_subagent_session(session_id, project_id, title)
+        prior_summary = (sess.get("context_summary") or "").strip()
+        prior_history: list[dict[str, Any]] = list(sess.get("history") or [])
 
-    generated_image_url: str | None = None
-    tool_log: list[str] = []
+        pinned = [m for m in database.list_memories(limit=50) if m.get("pinned")]
+        mem_hint = ""
+        if pinned:
+            mem_hint = "\n已知核心记忆：\n" + "\n".join(f"- {m['content']}" for m in pinned[:6])
 
-    try:
-        final_answer = ""
-        for _ in range(6):
-            req_kwargs: dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "tools": tools,
-                "tool_choice": "auto",
-                "stream": False,
-            }
-            if effort and effort not in ("none", "off", "disabled"):
-                try:
-                    resp = await oai.chat.completions.create(
-                        **req_kwargs, reasoning_effort=effort
-                    )
-                except BadRequestError:
-                    resp = await oai.chat.completions.create(**req_kwargs)
-            else:
-                resp = await oai.chat.completions.create(**req_kwargs)
+        summary_block = (
+            f"\n\n【本小雪人历史上下文摘要（session_id={session_id}, project={project_id}）】\n{prior_summary}"
+            if prior_summary
+            else ""
+        )
 
-            msg = resp.choices[0].message
-            tool_calls = msg.tool_calls or []
+        system_prompt = (
+            f"你是 Yuki 派出的持久化后台执行子智能体（session_id={session_id}，所属项目={project_id}，运行在 {model} {effort}）。"
+            "你负责同一个项目线的连续执行与跟进，保留前序上下文，避免重复检查或重复执行已完成的生产变更。"
+            "你拥有完整授权的运维与开发工具：联网搜索、网页抓取、生图、10400 基础设施与 Docker 巡检/日志、SenMaaS 凭证查询与安全续期、"
+            "SenMaaS 生产专用工具（senmaas_prod_status / senmaas_archive_status / senmaas_archive_config / senmaas_prod_logs / senmaas_archive_set_limit）、"
+            "生产交互式堡垒机终端（senmaas_ssh_exec）、10400 本地终端与自有源码访问（host_shell_exec，源码位于 /app/project，可读写/测试/SSH 其他节点）、"
+            "外部 MCP 服务器管理（mcp_manage_server）与已挂载 MCP 工具、记忆与提醒、工作区读写（workspace_*）。"
+            "严禁输出任何明文密码、TOTP、API Key 或私钥内容！请直接动手调用所需工具拿到真实结果，不要空谈方案；最后用清晰、精炼的中文 Markdown 输出结构化结果（结论先行），供主脑 Yuki 接管汇报给用户。"
+            f"\n当前时间：{now_local}"
+            f"{mem_hint}"
+            f"{summary_block}"
+        )
 
-            if not tool_calls:
-                final_answer = (msg.content or "").strip()
-                break
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        # Restore recent verbatim history for this persistent session
+        for hm in prior_history[-10:]:
+            if hm.get("role") in ("user", "assistant") and hm.get("content"):
+                messages.append({"role": hm["role"], "content": hm["content"]})
 
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": msg.content or None,
-                    "tool_calls": [
+        user_turn_text = f"任务标题：{title}\n任务目标：{goal}"
+        messages.append({"role": "user", "content": user_turn_text})
+
+        generated_image_url: str | None = None
+        tool_log: list[str] = []
+
+        try:
+            final_answer = ""
+            for _ in range(8):
+                # Drain any live steering messages sent mid-execution
+                live_msgs = _LIVE_INBOX.pop(session_id, [])
+                if live_msgs:
+                    joined = "\n".join(f"- {m}" for m in live_msgs)
+                    messages.append(
                         {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments or "{}",
-                            },
+                            "role": "user",
+                            "content": f"【主脑 Yuki 实时追加指令】\n{joined}",
                         }
-                        for tc in tool_calls
-                    ],
+                    )
+                    upd = database.update_subagent_task(
+                        task_id, progress_text="已收到主脑实时追加指令，继续执行…"
+                    )
+                    if upd:
+                        event_bus.publish("task_update", {"task": upd})
+
+                req_kwargs: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "tools": tools,
+                    "tool_choice": "auto",
+                    "stream": False,
                 }
-            )
+                if effort and effort not in ("none", "off", "disabled"):
+                    try:
+                        resp = await oai.chat.completions.create(
+                            **req_kwargs, reasoning_effort=effort
+                        )
+                    except BadRequestError:
+                        resp = await oai.chat.completions.create(**req_kwargs)
+                else:
+                    resp = await oai.chat.completions.create(**req_kwargs)
 
-            for tc in tool_calls:
-                step_text = _format_subagent_step(tc.function.name, tc.function.arguments or "{}")
-                tool_log.append(step_text)
-                updated = database.update_subagent_task(task_id, progress_text=step_text)
-                if updated:
-                    event_bus.publish("task_update", {"task": updated})
+                msg = resp.choices[0].message
+                tool_calls = msg.tool_calls or []
 
-                result_str, ui_event = await execute_tool(
-                    name=tc.function.name,
-                    arguments_json=tc.function.arguments or "{}",
-                    database=database,
-                    openai_client=oai,
-                    source="subagent",
-                )
-                if ui_event and ui_event.get("type") == "image" and ui_event.get("url"):
-                    generated_image_url = ui_event["url"]
+                if not tool_calls:
+                    final_answer = (msg.content or "").strip()
+                    # Check once more if a live steering message arrived while waiting on LLM
+                    if _LIVE_INBOX.get(session_id):
+                        messages.append({"role": "assistant", "content": final_answer})
+                        continue
+                    break
 
                 messages.append(
                     {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": result_str,
+                        "role": "assistant",
+                        "content": msg.content or None,
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.function.name,
+                                    "arguments": tc.function.arguments or "{}",
+                                },
+                            }
+                            for tc in tool_calls
+                        ],
                     }
                 )
 
-        if not final_answer and generated_image_url:
-            final_answer = f"「{title}」图片已生成完成。"
-        if not final_answer:
-            final_answer = f"「{title}」后台任务已执行完成。"
-
-        # Auto-archive full raw report to Yuki's workspace/reports/
-        report_path = f"reports/{date_prefix}-{_safe_report_slug(title)}.md"
-        try:
-            workspace.write_file(
-                report_path,
-                f"# {title}\n\n- 时间：{now_local}\n- 任务目标：{goal}\n\n---\n\n{final_answer}\n",
-            )
-        except Exception as exc:
-            logger.warning("Failed to archive subagent report to workspace: %s", exc)
-
-        # Main Brain Yuki Takeover: synthesize subagent findings in Yuki's own persona & context
-        takeover_text = ""
-        try:
-            updated_progress = database.update_subagent_task(
-                task_id, progress_text="Yuki 主脑正在接管整理结论…"
-            )
-            if updated_progress:
-                event_bus.publish("task_update", {"task": updated_progress})
-
-            conv = database.get_conversation(conversation_id) if conversation_id else None
-            persona = get_persona(conv["persona"] if conv else "grok")
-            recent_msgs = database.list_messages(conversation_id, limit=8) if conversation_id else []
-            history_lines = []
-            for rm in recent_msgs[-6:]:
-                who = "用户" if rm["role"] == "user" else "Yuki"
-                history_lines.append(f"{who}：{rm['content'][:260]}")
-            history_ctx = "\n".join(history_lines)
-
-            brain_model = cfg["default_model"]
-            brain_effort, _ = choose_reasoning_effort(
-                f"{title}\n{goal}\n{final_answer[:600]}",
-                configured=cfg.get("reasoning_effort", "auto"),
-            )
-            takeover_prompt = (
-                f"{persona.system_prompt}\n\n"
-                f"当前时间：{now_local}\n"
-                "【接管汇报指令】：你刚才派给后台子智能体（gpt-6.2-sol）的执行任务已经完成了。"
-                "现在请你以你自己的主脑身份和人格口吻**接管结果并主动汇报给用户**：\n"
-                "1. 先用自然亲切的一句话自然承接（不要生硬套模板或原样照搬机器日志）。\n"
-                "2. 提炼保留所有关键数据、状态、表格、链接与核心结论，不要丢重要信息。\n"
-                "3. 结合你们刚才的上下文，动脑给出你的分析判断和清晰可执行的下一步建议（如果子智能体遇到权限/工具卡点，明确告诉用户原因和下一步该怎么配合推进）。\n"
-                "4. 直接输出给用户的最终回复（Markdown 格式，简洁有力）。"
-            )
-            takeover_user = (
-                f"【最近对话上下文】\n{history_ctx or '（无）'}\n\n"
-                f"【后台子智能体已完成任务】\n"
-                f"- 任务标题：{title}\n"
-                f"- 任务目标：{goal}\n"
-                f"- 已归档路径：{report_path}\n\n"
-                f"【子智能体执行回报】\n{final_answer}"
-            )
-            brain_kwargs: dict[str, Any] = {
-                "model": brain_model,
-                "messages": [
-                    {"role": "system", "content": takeover_prompt},
-                    {"role": "user", "content": takeover_user},
-                ],
-                "stream": False,
-            }
-            if brain_effort and brain_effort not in ("none", "off", "disabled"):
-                try:
-                    brain_resp = await oai.chat.completions.create(
-                        **brain_kwargs, reasoning_effort=brain_effort
+                for tc in tool_calls:
+                    step_text = _format_subagent_step(
+                        tc.function.name, tc.function.arguments or "{}"
                     )
-                except BadRequestError:
-                    brain_resp = await oai.chat.completions.create(**brain_kwargs)
-            else:
-                brain_resp = await oai.chat.completions.create(**brain_kwargs)
-            takeover_text = (brain_resp.choices[0].message.content or "").strip()
-        except Exception as exc:
-            logger.warning("Main brain takeover failed for task %s: %s", task_id, exc)
+                    tool_log.append(step_text)
+                    updated = database.update_subagent_task(
+                        task_id, progress_text=f"[{session_id}] {step_text}"
+                    )
+                    if updated:
+                        event_bus.publish("task_update", {"task": updated})
 
-        completed_task = database.update_subagent_task(
-            task_id,
-            status="done",
-            progress_text="已完成 · Yuki 已接管汇报",
-            result=final_answer,
-            image_url=generated_image_url,
-        )
+                    result_str, ui_event = await execute_tool(
+                        name=tc.function.name,
+                        arguments_json=tc.function.arguments or "{}",
+                        database=database,
+                        openai_client=oai,
+                        source="subagent",
+                    )
+                    if ui_event and ui_event.get("type") == "image" and ui_event.get("url"):
+                        generated_image_url = ui_event["url"]
 
-        report_content = (
-            f"【后台子智能体已完成 · {title}】\n\n{takeover_text}"
-            if takeover_text
-            else f"【后台子智能体已完成 · {title}】\n\n{final_answer}"
-        )
-        spoken_body = takeover_text or final_answer
-        saved_msg = None
-        if conversation_id and database.get_conversation(conversation_id):
-            saved_msg = database.add_message(
-                conversation_id=conversation_id,
-                role="assistant",
-                content=report_content,
-                image_url=generated_image_url,
-                tool_events=[f"Yuki 主脑已接管汇报：{title}"] + tool_log[-2:],
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": result_str,
+                        }
+                    )
+
+            if not final_answer and generated_image_url:
+                final_answer = f"「{title}」图片已生成完成。"
+            if not final_answer:
+                final_answer = f"「{title}」后台任务已执行完成。"
+
+            # Persist updated session history & compress long context into context_summary
+            new_history = list(prior_history)
+            new_history.append({"role": "user", "content": user_turn_text[:1500]})
+            new_history.append({"role": "assistant", "content": final_answer[:3000]})
+            new_summary = prior_summary
+            if len(new_history) > 12:
+                older = new_history[:-8]
+                new_history = new_history[-8:]
+                new_summary = await _compress_session_context(
+                    oai, model, prior_summary, older
+                )
+            elif not new_summary:
+                new_summary = f"[{title}] {final_answer[:240]}"
+            database.update_subagent_session(
+                session_id,
+                status="idle",
+                context_summary=new_summary,
+                history=new_history,
+                last_task_id=task_id,
+                inc_turn=True,
             )
 
-        event_bus.publish(
-            "task_done",
-            {
-                "task": completed_task,
-                "message": saved_msg,
-                "spoken_summary": f"刚才交给后台处理的{title}已经完成了。{spoken_body[:90]}",
-            },
-        )
-    except Exception as exc:
-        logger.exception("Subagent task %s failed", task_id)
-        failed_task = database.update_subagent_task(
-            task_id,
-            status="failed",
-            progress_text=f"执行失败：{exc}",
-            result=str(exc),
-        )
-        event_bus.publish("task_failed", {"task": failed_task, "error": str(exc)})
+            # Auto-archive full raw report to Yuki's workspace/reports/
+            report_path = f"reports/{date_prefix}-{_safe_report_slug(title)}.md"
+            try:
+                workspace.write_file(
+                    report_path,
+                    (
+                        f"# {title}\n\n"
+                        f"- 时间：{now_local}\n"
+                        f"- 子智能体会话：`{session_id}`（项目：`{project_id}`）\n"
+                        f"- 任务目标：{goal}\n\n---\n\n{final_answer}\n"
+                    ),
+                )
+            except Exception as exc:
+                logger.warning("Failed to archive subagent report to workspace: %s", exc)
+
+            # Main Brain Yuki Takeover: synthesize subagent findings in Yuki's own persona & context
+            takeover_text = ""
+            try:
+                updated_progress = database.update_subagent_task(
+                    task_id, progress_text=f"[{session_id}] Yuki 主脑正在接管整理结论…"
+                )
+                if updated_progress:
+                    event_bus.publish("task_update", {"task": updated_progress})
+
+                conv = database.get_conversation(conversation_id) if conversation_id else None
+                persona = get_persona(conv["persona"] if conv else "grok")
+                recent_msgs = database.list_messages(conversation_id, limit=8) if conversation_id else []
+                history_lines = []
+                for rm in recent_msgs[-6:]:
+                    who = "用户" if rm["role"] == "user" else "Yuki"
+                    history_lines.append(f"{who}：{rm['content'][:260]}")
+                history_ctx = "\n".join(history_lines)
+
+                brain_model = cfg["default_model"]
+                brain_effort, _ = choose_reasoning_effort(
+                    f"{title}\n{goal}\n{final_answer[:600]}",
+                    configured=cfg.get("reasoning_effort", "auto"),
+                )
+                takeover_prompt = (
+                    f"{persona.system_prompt}\n\n"
+                    f"当前时间：{now_local}\n"
+                    "【接管汇报指令】：你刚才派给后台子智能体的执行任务已经完成了。"
+                    "现在请你以你自己的主脑身份和人格口吻**接管结果并主动汇报给用户**：\n"
+                    "1. 先用自然亲切的一句话自然承接（不要生硬套模板或原样照搬机器日志）。\n"
+                    "2. 提炼保留所有关键数据、状态、表格、链接与核心结论，不要丢重要信息。\n"
+                    "3. 结合你们刚才的上下文，动脑给出你的分析判断和清晰可执行的下一步建议。\n"
+                    "4. 直接输出给用户的最终回复（Markdown 格式，简洁有力）。"
+                )
+                takeover_user = (
+                    f"【最近对话上下文】\n{history_ctx or '（无）'}\n\n"
+                    f"【后台子智能体已完成任务】\n"
+                    f"- 小雪人会话：{session_id}（项目：{project_id}）\n"
+                    f"- 任务标题：{title}\n"
+                    f"- 任务目标：{goal}\n"
+                    f"- 已归档路径：{report_path}\n\n"
+                    f"【子智能体执行回报】\n{final_answer}"
+                )
+                brain_kwargs: dict[str, Any] = {
+                    "model": brain_model,
+                    "messages": [
+                        {"role": "system", "content": takeover_prompt},
+                        {"role": "user", "content": takeover_user},
+                    ],
+                    "stream": False,
+                }
+                if brain_effort and brain_effort not in ("none", "off", "disabled"):
+                    try:
+                        brain_resp = await oai.chat.completions.create(
+                            **brain_kwargs, reasoning_effort=brain_effort
+                        )
+                    except BadRequestError:
+                        brain_resp = await oai.chat.completions.create(**brain_kwargs)
+                else:
+                    brain_resp = await oai.chat.completions.create(**brain_kwargs)
+                takeover_text = (brain_resp.choices[0].message.content or "").strip()
+            except Exception as exc:
+                logger.warning("Main brain takeover failed for task %s: %s", task_id, exc)
+
+            completed_task = database.update_subagent_task(
+                task_id,
+                status="done",
+                progress_text=f"已完成 · {session_id} · Yuki 已接管",
+                result=final_answer,
+                image_url=generated_image_url,
+            )
+
+            report_content = (
+                f"【后台子智能体已完成 · {title}】\n\n{takeover_text}"
+                if takeover_text
+                else f"【后台子智能体已完成 · {title}】\n\n{final_answer}"
+            )
+            spoken_body = takeover_text or final_answer
+            saved_msg = None
+            if conversation_id and database.get_conversation(conversation_id):
+                saved_msg = database.add_message(
+                    conversation_id=conversation_id,
+                    role="assistant",
+                    content=report_content,
+                    image_url=generated_image_url,
+                    tool_events=[f"Yuki 主脑已接管（{session_id}）：{title}"] + tool_log[-2:],
+                )
+
+            event_bus.publish(
+                "task_done",
+                {
+                    "task": completed_task,
+                    "message": saved_msg,
+                    "spoken_summary": f"刚才交给后台处理的{title}已经完成了。{spoken_body[:90]}",
+                },
+            )
+        except asyncio.CancelledError:
+            database.update_subagent_session(session_id, status="idle")
+            cancelled_task = database.update_subagent_task(
+                task_id,
+                status="cancelled",
+                progress_text=f"已取消（{session_id}）",
+            )
+            event_bus.publish(
+                "task_failed", {"task": cancelled_task, "error": "任务已取消"}
+            )
+            raise
+        except Exception as exc:
+            logger.exception("Subagent task %s failed", task_id)
+            database.update_subagent_session(session_id, status="idle")
+            failed_task = database.update_subagent_task(
+                task_id,
+                status="failed",
+                progress_text=f"执行失败（{session_id}）：{exc}",
+                result=str(exc),
+            )
+            event_bus.publish("task_failed", {"task": failed_task, "error": str(exc)})
+        finally:
+            _RUNNING_TASKS.pop(task_id, None)
+            if _RUNNING_BY_SESSION.get(session_id) == task_id:
+                _RUNNING_BY_SESSION.pop(session_id, None)
 
 
 def launch_subagent_task(
@@ -356,25 +546,163 @@ def launch_subagent_task(
     goal: str,
     model_override: str | None = None,
     effort_override: str | None = None,
+    session_id: str | None = None,
+    project_id: str | None = None,
+    resume_task_id: str | None = None,
 ) -> dict[str, Any]:
+    sid, pid, _sess = resolve_session_target(
+        database=database,
+        session_id=session_id,
+        project_id=project_id,
+        resume_task_id=resume_task_id,
+        title=title,
+    )
     task = database.create_subagent_task(
         conversation_id=conversation_id,
         title=title,
         goal=goal,
+        session_id=sid,
+        project_id=pid,
     )
     event_bus.publish("task_created", {"task": task})
-    asyncio.create_task(
+    atask = asyncio.create_task(
         _run_subagent_worker(
             database=database,
             task_id=task["id"],
             conversation_id=conversation_id,
+            session_id=sid,
+            project_id=pid,
             title=title,
             goal=goal,
             model_override=model_override,
             effort_override=effort_override,
         )
     )
+    _RUNNING_TASKS[task["id"]] = atask
     return task
+
+
+def send_message_to_subagent(
+    database: Database,
+    conversation_id: str,
+    session_id: str,
+    message: str,
+    title: str = "",
+) -> dict[str, Any]:
+    """Deliver a follow-up instruction to an existing subagent session (live-steer if running, resume if idle)."""
+    sid = _normalize_id(session_id)
+    if not sid:
+        return {"ok": False, "error": "session_id 不能为空"}
+    sess = database.get_subagent_session(sid)
+    if not sess:
+        return {"ok": False, "error": f"找不到子智能体会话 {sid}"}
+
+    active_tid = _RUNNING_BY_SESSION.get(sid)
+    if active_tid and active_tid in _RUNNING_TASKS and not _RUNNING_TASKS[active_tid].done():
+        _LIVE_INBOX.setdefault(sid, []).append(message.strip())
+        return {
+            "ok": True,
+            "mode": "steered_live",
+            "session_id": sid,
+            "task_id": active_tid,
+            "detail": f"已向正在运行的小雪人 {sid} 注入实时追加指令",
+        }
+
+    # Session is idle -> wake it up seamlessly with its full history & context_summary
+    follow_title = title.strip() or f"续跟 · {sess.get('name') or sid}"
+    task = launch_subagent_task(
+        database=database,
+        conversation_id=conversation_id,
+        title=follow_title,
+        goal=message.strip(),
+        session_id=sid,
+        project_id=sess.get("project_id") or "general",
+    )
+    return {
+        "ok": True,
+        "mode": "resumed_session",
+        "session_id": sid,
+        "task_id": task["id"],
+        "title": task["title"],
+    }
+
+
+def cancel_subagent_task(
+    database: Database,
+    task_id: str = "",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Cancel a running subagent task by task_id or session_id."""
+    tid = (task_id or "").strip()
+    if not tid and session_id:
+        tid = _RUNNING_BY_SESSION.get(_normalize_id(session_id), "")
+    if not tid:
+        return {"ok": False, "error": "未找到正在运行的匹配任务（请提供 task_id 或 session_id）"}
+
+    atask = _RUNNING_TASKS.get(tid)
+    if atask and not atask.done():
+        atask.cancel()
+        return {"ok": True, "cancelled": True, "task_id": tid}
+
+    # Mark stale DB row cancelled if still listed as running
+    existing = database.get_subagent_task(tid)
+    if existing and existing.get("status") == "running":
+        database.update_subagent_task(tid, status="cancelled", progress_text="已取消")
+        if existing.get("session_id"):
+            database.update_subagent_session(existing["session_id"], status="idle")
+        return {"ok": True, "cancelled": True, "task_id": tid}
+
+    return {"ok": False, "error": f"任务 {tid} 当前不在运行中"}
+
+
+def get_subagent_status_snapshot(
+    database: Database,
+    session_id: str = "",
+    task_id: str = "",
+    project_id: str = "",
+) -> dict[str, Any]:
+    """Return compact live status of persistent subagent sessions and tasks."""
+    if task_id:
+        t = database.get_subagent_task(task_id.strip())
+        return {"ok": bool(t), "task": t}
+    if session_id:
+        s = database.get_subagent_session(_normalize_id(session_id))
+        if s:
+            s_out = {k: v for k, v in s.items() if k != "history"}
+            s_out["history_messages"] = len(s.get("history") or [])
+            s_out["active_task_id"] = _RUNNING_BY_SESSION.get(s["id"], "")
+            return {"ok": True, "session": s_out}
+        return {"ok": False, "error": f"找不到会话 {session_id}"}
+
+    sessions = database.list_subagent_sessions(project_id=project_id or None, limit=12)
+    compact_sessions = []
+    for s in sessions:
+        compact_sessions.append(
+            {
+                "session_id": s["id"],
+                "project_id": s["project_id"],
+                "name": s["name"],
+                "status": s["status"],
+                "turn_count": s["turn_count"],
+                "last_task_id": s["last_task_id"],
+                "active_task_id": _RUNNING_BY_SESSION.get(s["id"], ""),
+                "context_summary": (s.get("context_summary") or "")[:300],
+                "updated_at": s["updated_at"],
+            }
+        )
+    recent_tasks = [
+        {
+            "task_id": t["id"],
+            "session_id": t.get("session_id", ""),
+            "project_id": t.get("project_id", "general"),
+            "title": t["title"],
+            "status": t["status"],
+            "progress_text": t["progress_text"],
+            "updated_at": t["updated_at"],
+        }
+        for t in database.list_subagent_tasks(limit=10)
+    ]
+    return {"ok": True, "sessions": compact_sessions, "recent_tasks": recent_tasks}
 
 
 async def sse_event_stream() -> AsyncGenerator[str, None]:

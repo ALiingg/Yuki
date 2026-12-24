@@ -88,12 +88,27 @@ class Database:
                 CREATE TABLE IF NOT EXISTS subagent_tasks (
                     id TEXT PRIMARY KEY,
                     conversation_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    project_id TEXT NOT NULL DEFAULT 'general',
                     title TEXT NOT NULL,
                     goal TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'running',
                     progress_text TEXT NOT NULL DEFAULT '已启动子智能体…',
                     result TEXT NOT NULL DEFAULT '',
                     image_url TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS subagent_sessions (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL DEFAULT 'general',
+                    name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'idle',
+                    context_summary TEXT NOT NULL DEFAULT '',
+                    history_json TEXT NOT NULL DEFAULT '[]',
+                    last_task_id TEXT NOT NULL DEFAULT '',
+                    turn_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -157,6 +172,15 @@ class Database:
             for col_name, ddl in migrations:
                 if col_name not in existing_cols:
                     conn.execute(ddl)
+
+            task_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(subagent_tasks)").fetchall()
+            }
+            if "session_id" not in task_cols:
+                conn.execute("ALTER TABLE subagent_tasks ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+            if "project_id" not in task_cols:
+                conn.execute("ALTER TABLE subagent_tasks ADD COLUMN project_id TEXT NOT NULL DEFAULT 'general'")
 
     # --- Runtime Settings (Persisted Admin Console Overrides) ---
 
@@ -758,20 +782,130 @@ class Database:
             cur = conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
             return cur.rowcount > 0
 
-    # --- Background Subagent Tasks ---
+    # --- Background Subagent Tasks & Persistent Sessions ---
+
+    def _deserialize_session(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["history"] = json.loads(d.pop("history_json", "[]") or "[]")
+        except Exception:
+            d["history"] = []
+        return d
+
+    def get_subagent_session(self, session_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM subagent_sessions WHERE id = ?", (session_id.strip(),)
+            ).fetchone()
+            return self._deserialize_session(row) if row else None
+
+    def get_or_create_subagent_session(
+        self,
+        session_id: str,
+        project_id: str = "general",
+        name: str = "",
+    ) -> dict[str, Any]:
+        sid = session_id.strip() or f"worker-{uuid.uuid4().hex[:8]}"
+        pid = (project_id or "general").strip() or "general"
+        existing = self.get_subagent_session(sid)
+        if existing:
+            if name and not existing.get("name"):
+                self.update_subagent_session(sid, name=name)
+                existing["name"] = name
+            return existing
+        now = _utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO subagent_sessions
+                (id, project_id, name, status, context_summary, history_json, last_task_id, turn_count, created_at, updated_at)
+                VALUES (?, ?, ?, 'idle', '', '[]', '', 0, ?, ?)
+                """,
+                (sid, pid, (name or sid).strip(), now, now),
+            )
+        return self.get_subagent_session(sid)  # type: ignore[return-value]
+
+    def update_subagent_session(
+        self,
+        session_id: str,
+        status: str | None = None,
+        name: str | None = None,
+        project_id: str | None = None,
+        context_summary: str | None = None,
+        history: list[dict[str, Any]] | None = None,
+        last_task_id: str | None = None,
+        inc_turn: bool = False,
+    ) -> dict[str, Any] | None:
+        existing = self.get_subagent_session(session_id)
+        if not existing:
+            return None
+        now = _utc_now()
+        new_status = status if status is not None else existing["status"]
+        new_name = name if name is not None else existing["name"]
+        new_pid = project_id if project_id is not None else existing["project_id"]
+        new_summary = context_summary if context_summary is not None else existing["context_summary"]
+        new_hist = history if history is not None else existing["history"]
+        new_last = last_task_id if last_task_id is not None else existing["last_task_id"]
+        new_turns = int(existing.get("turn_count", 0)) + (1 if inc_turn else 0)
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE subagent_sessions
+                SET status = ?, name = ?, project_id = ?, context_summary = ?,
+                    history_json = ?, last_task_id = ?, turn_count = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_status,
+                    new_name,
+                    new_pid,
+                    new_summary,
+                    json.dumps(new_hist, ensure_ascii=False),
+                    new_last,
+                    new_turns,
+                    now,
+                    session_id,
+                ),
+            )
+        return self.get_subagent_session(session_id)
+
+    def list_subagent_sessions(
+        self, project_id: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if project_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM subagent_sessions
+                    WHERE project_id = ?
+                    ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (project_id.strip(), limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM subagent_sessions ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [self._deserialize_session(r) for r in rows]
 
     def create_subagent_task(
-        self, conversation_id: str, title: str, goal: str
+        self,
+        conversation_id: str,
+        title: str,
+        goal: str,
+        session_id: str = "",
+        project_id: str = "general",
     ) -> dict[str, Any]:
         tid = uuid.uuid4().hex
         now = _utc_now()
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO subagent_tasks (id, conversation_id, title, goal, status, progress_text, result, image_url, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'running', '已派发给后台子智能体…', '', NULL, ?, ?)
+                INSERT INTO subagent_tasks (id, conversation_id, session_id, project_id, title, goal, status, progress_text, result, image_url, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'running', '已派发给后台子智能体…', '', NULL, ?, ?)
                 """,
-                (tid, conversation_id, title.strip(), goal.strip(), now, now),
+                (tid, conversation_id, session_id.strip(), (project_id or "general").strip(), title.strip(), goal.strip(), now, now),
             )
         return self.get_subagent_task(tid)  # type: ignore[return-value]
 
@@ -831,6 +965,14 @@ class Database:
                 SET status = 'failed',
                     progress_text = '服务重启已中止',
                     updated_at = ?
+                WHERE status = 'running'
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                UPDATE subagent_sessions
+                SET status = 'idle', updated_at = ?
                 WHERE status = 'running'
                 """,
                 (now,),

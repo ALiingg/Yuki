@@ -27,7 +27,12 @@ from app.scheduler import (
     start_scheduler,
     stop_scheduler,
 )
-from app.subagents import launch_subagent_task, sse_event_stream
+from app.subagents import (
+    cancel_subagent_task,
+    get_subagent_status_snapshot,
+    launch_subagent_task,
+    sse_event_stream,
+)
 from app.workspace import workspace
 
 ADMIN_HTML_PATH = Path(__file__).parent / "static" / "admin.html"
@@ -644,6 +649,16 @@ async def delete_task(task_id: str) -> dict[str, bool]:
     if not db.delete_subagent_task(task_id):
         raise HTTPException(status_code=404, detail="Task not found")
     return {"deleted": True}
+
+
+@app.post("/api/tasks/{task_id}/cancel", dependencies=[Depends(verify_auth)])
+async def cancel_task_api(task_id: str) -> dict[str, Any]:
+    return cancel_subagent_task(db, task_id=task_id)
+
+
+@app.get("/api/subagent/sessions", dependencies=[Depends(verify_auth)])
+async def list_subagent_sessions_api(project_id: str | None = None) -> dict[str, Any]:
+    return get_subagent_status_snapshot(db, project_id=project_id or "")
 
 
 @app.get("/api/events", dependencies=[Depends(verify_auth)])

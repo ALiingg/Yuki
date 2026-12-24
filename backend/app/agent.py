@@ -11,7 +11,12 @@ from app.config import settings
 from app.db import Database
 from app.personas import get_persona
 from app.reasoning import choose_reasoning_effort
-from app.subagents import launch_subagent_task
+from app.subagents import (
+    cancel_subagent_task,
+    get_subagent_status_snapshot,
+    launch_subagent_task,
+    send_message_to_subagent,
+)
 from app.tools import execute_tool, get_tool_definitions
 from app.workspace import workspace
 
@@ -33,7 +38,15 @@ def _format_status(tool_name: str, args_json: str) -> str:
     except json.JSONDecodeError:
         args = {}
     if tool_name == "delegate_task":
-        return f"已派发后台子智能体：{args.get('title', '后台任务')}"
+        sid = args.get("session_id") or args.get("project_id") or ""
+        suffix = f"（{sid}）" if sid else ""
+        return f"已派发后台子智能体{suffix}：{args.get('title', '后台任务')}"
+    if tool_name == "subagent_status":
+        return "正在查看后台小雪人状态…"
+    if tool_name == "send_subagent_message":
+        return f"正在向小雪人 {args.get('session_id', '')} 追加指令…"
+    if tool_name == "cancel_subagent_task":
+        return "正在取消后台子智能体任务…"
     if tool_name == "web_search":
         return f"正在联网搜索：{args.get('query', '')}"
     if tool_name == "fetch_webpage":
@@ -146,10 +159,25 @@ async def stream_chat_turn(
         else ""
     )
 
+    sessions = database.list_subagent_sessions(limit=6)
+    sess_block = ""
+    if sessions:
+        s_lines = []
+        for s in sessions:
+            summ = (s.get("context_summary") or "").replace("\n", " ")[:100]
+            s_lines.append(
+                f"- session_id=`{s['id']}` [project={s['project_id']}, {s['status']}, {s['turn_count']}轮]: {summ or s['name']}"
+            )
+        sess_block = (
+            "\n\n【当前已有的持久化小雪人会话（同项目连续任务请直接复用相同 session_id 或用 send_subagent_message 续跟）】\n"
+            + "\n".join(s_lines)
+        )
+
     system_content = (
         f"{persona.system_prompt}\n\n"
         f"当前时间：{now_local}"
         f"{ws_block}"
+        f"{sess_block}"
         f"{memory_block}"
     )
 
@@ -275,12 +303,60 @@ async def stream_chat_turn(
                         goal=d_args.get("goal") or user_message,
                         model_override=None,
                         effort_override=d_args.get("effort"),
+                        session_id=d_args.get("session_id"),
+                        project_id=d_args.get("project_id"),
+                        resume_task_id=d_args.get("resume_task_id"),
                     )
                     yield _sse("task_started", {"task": task})
                     result_str = json.dumps(
-                        {"delegated": True, "task_id": task["id"], "title": task["title"]},
+                        {
+                            "delegated": True,
+                            "task_id": task["id"],
+                            "session_id": task.get("session_id", ""),
+                            "project_id": task.get("project_id", "general"),
+                            "title": task["title"],
+                        },
                         ensure_ascii=False,
                     )
+                    ui_event = None
+                elif call["name"] == "subagent_status":
+                    try:
+                        s_args = json.loads(call["arguments"]) if call["arguments"] else {}
+                    except json.JSONDecodeError:
+                        s_args = {}
+                    snap = get_subagent_status_snapshot(
+                        database=database,
+                        session_id=s_args.get("session_id", ""),
+                        task_id=s_args.get("task_id", ""),
+                        project_id=s_args.get("project_id", ""),
+                    )
+                    result_str = json.dumps(snap, ensure_ascii=False)
+                    ui_event = None
+                elif call["name"] == "send_subagent_message":
+                    try:
+                        m_args = json.loads(call["arguments"]) if call["arguments"] else {}
+                    except json.JSONDecodeError:
+                        m_args = {}
+                    res = send_message_to_subagent(
+                        database=database,
+                        conversation_id=conversation_id,
+                        session_id=m_args.get("session_id", ""),
+                        message=m_args.get("message", ""),
+                        title=m_args.get("title", ""),
+                    )
+                    result_str = json.dumps(res, ensure_ascii=False)
+                    ui_event = None
+                elif call["name"] == "cancel_subagent_task":
+                    try:
+                        c_args = json.loads(call["arguments"]) if call["arguments"] else {}
+                    except json.JSONDecodeError:
+                        c_args = {}
+                    res = cancel_subagent_task(
+                        database=database,
+                        task_id=c_args.get("task_id", ""),
+                        session_id=c_args.get("session_id", ""),
+                    )
+                    result_str = json.dumps(res, ensure_ascii=False)
                     ui_event = None
                 else:
                     result_str, ui_event = await execute_tool(

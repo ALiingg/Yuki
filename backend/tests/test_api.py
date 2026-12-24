@@ -254,3 +254,53 @@ def test_senmaas_archive_limit_validation_and_tool_split():
     assert err_oob is not None
     d_apply, err_apply = validate_archive_limit_params(mode="apply", rate_limit_mbps=50, confirm_apply=True)
     assert err_apply is None and d_apply["SENMAAS_REQUEST_LOG_ARCHIVE_RATE_LIMIT_MBPS"] == "50"
+
+
+def test_persistent_subagent_sessions_and_orchestration():
+    from app.subagents import cancel_subagent_task, get_subagent_status_snapshot, resolve_session_target
+    from app.tools import get_tool_definitions
+
+    client, path, _ws = _make_client()
+    try:
+        # Main brain must have all orchestration tools
+        main_names = {t["function"]["name"] for t in get_tool_definitions(include_delegate=True)}
+        assert {"delegate_task", "subagent_status", "send_subagent_message", "cancel_subagent_task"}.issubset(main_names)
+
+        # Create/reuse session by session_id + project_id
+        sid1, pid1, _ = resolve_session_target(app_main.db, session_id="senmaas-ops", project_id="senmaas", title="巡检")
+        assert sid1 == "senmaas-ops"
+        assert pid1 == "senmaas"
+        t1 = app_main.db.create_subagent_task("conv1", "巡检", "查归档", session_id=sid1, project_id=pid1)
+        app_main.db.update_subagent_session(
+            sid1,
+            context_summary="已检查归档：rate_limit=5",
+            history=[{"role": "user", "content": "查归档"}, {"role": "assistant", "content": "rate_limit=5"}],
+            last_task_id=t1["id"],
+            inc_turn=True,
+        )
+
+        # Resume by resume_task_id -> resolves to exact same session_id & project_id
+        sid2, pid2, s2 = resolve_session_target(app_main.db, resume_task_id=t1["id"], title="续跟")
+        assert sid2 == "senmaas-ops"
+        assert pid2 == "senmaas"
+        assert "rate_limit=5" in s2["context_summary"]
+        assert s2["turn_count"] == 1
+
+        # Cancel running task marks cancelled cleanly
+        cres = cancel_subagent_task(app_main.db, task_id=t1["id"])
+        assert cres["ok"] is True
+        assert app_main.db.get_subagent_task(t1["id"])["status"] == "cancelled"
+
+        # REST endpoint /api/subagent/sessions
+        r = client.get("/api/subagent/sessions?project_id=senmaas")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is True
+        assert len(body["sessions"]) == 1
+        assert body["sessions"][0]["session_id"] == "senmaas-ops"
+
+        snap = get_subagent_status_snapshot(app_main.db, session_id="senmaas-ops")
+        assert snap["ok"] is True
+        assert snap["session"]["history_messages"] == 2
+    finally:
+        os.remove(path)

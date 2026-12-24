@@ -38,12 +38,24 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delegate_task",
-            "description": "【默认首选的执行派发工具】将任何动手执行类或耗时任务（包括但不限于：SenMaaS 堡垒机/数据库凭证检查与续期、10400 节点与 Docker 容器巡检/查日志、服务探测、外部 MCP 调用、联网搜索、网页抓取、画图生成、整理写工作区报告）异步派发给后台执行子智能体（gpt-6.2-sol low）去干。调用后会立即返回，绝不阻塞与用户的当前对话，子智能体完成后会自动把结果推送汇报给用户并归档到工作区。",
+            "description": "【默认首选的执行派发工具】将任何动手执行类或耗时任务异步派发给后台执行子智能体（gpt-6.2-sol low）执行。支持持久化复用同一个子智能体（强烈建议同一项目线的连续任务传相同的 session_id 或 project_id，如 session_id='senmaas-ops' / '10400-ops' / 'research'，或传 resume_task_id 接续上次任务），避免丢失上下文与重复操作；不同项目可并行派给不同 session_id。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "简短的任务标题（4-12字），用于显示在手机顶部灵动岛"},
                     "goal": {"type": "string", "description": "给后台子智能体的完整、清晰的任务目标与要求"},
+                    "session_id": {
+                        "type": "string",
+                        "description": "可选：持久化小雪人会话 ID（如 senmaas-ops、10400-ops、yuki-dev、research）。同一连续任务传相同 session_id 可完整复用前序上下文与摘要！",
+                    },
+                    "project_id": {
+                        "type": "string",
+                        "description": "可选：项目分组 ID（如 senmaas、10400、yuki、research），按项目隔离上下文；未填 session_id 时将自动复用 <project_id>-worker",
+                    },
+                    "resume_task_id": {
+                        "type": "string",
+                        "description": "可选：接续某个历史任务 ID 对应的子智能体会话",
+                    },
                     "effort": {
                         "type": "string",
                         "enum": ["low", "medium", "high"],
@@ -52,6 +64,51 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["title", "goal"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "subagent_status",
+            "description": "查询持久化后台小雪人会话列表、当前进度、最近任务状态与上下文摘要（支持按 session_id / task_id / project_id 精确查询）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "可选：指定小雪人会话 ID", "default": ""},
+                    "task_id": {"type": "string", "description": "可选：指定任务 ID", "default": ""},
+                    "project_id": {"type": "string", "description": "可选：按项目筛选", "default": ""},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_subagent_message",
+            "description": "向已有持久化小雪人会话（session_id）追加指令：若它正在执行，则实时注入到下一轮工具调用中纠偏/追加要求；若它当前空闲，则自动带着完整前序上下文唤醒继续干活。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "目标小雪人会话 ID（如 senmaas-ops）"},
+                    "message": {"type": "string", "description": "要追加或继续执行的指令"},
+                    "title": {"type": "string", "description": "可选：若唤醒空闲会话时显示的新任务标题", "default": ""},
+                },
+                "required": ["session_id", "message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_subagent_task",
+            "description": "立即取消/中止某个正在运行的后台子智能体任务（可传 task_id 或 session_id）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "正在运行的任务 ID", "default": ""},
+                    "session_id": {"type": "string", "description": "或指定要中止的小雪人会话 ID", "default": ""},
+                },
             },
         },
     },
@@ -508,8 +565,9 @@ def get_tool_definitions(
         ]
         return tools
 
-    # Subagent execution worker gets all execution tools + dynamic MCP tools
-    tools = [t for t in tools if t["function"]["name"] != "delegate_task"]
+    # Subagent execution worker gets all execution tools + dynamic MCP tools (no recursive delegation)
+    _main_only = {"delegate_task", "subagent_status", "send_subagent_message", "cancel_subagent_task"}
+    tools = [t for t in tools if t["function"]["name"] not in _main_only]
     if not enable_search:
         tools = [
             t
