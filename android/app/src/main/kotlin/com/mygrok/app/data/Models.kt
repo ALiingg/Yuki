@@ -60,6 +60,8 @@ data class ReminderItem(
 data class SubagentTaskItem(
     val id: String,
     @SerialName("conversation_id") val conversationId: String = "",
+    @SerialName("session_id") val sessionId: String = "",
+    @SerialName("project_id") val projectId: String = "general",
     val title: String,
     val goal: String = "",
     val status: String = "running",

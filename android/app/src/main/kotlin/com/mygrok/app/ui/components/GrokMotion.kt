@@ -239,7 +239,8 @@ fun SnowflakeThinkingIcon(
 }
 
 @Composable
-fun ShimmerStatusPill(text: String, isLive: Boolean) {
+fun ShimmerStatusPill(text: String, isLive: Boolean, iconKey: String = "snowflake") {
+    val accentCol = if (iconKey == "snowflake") GrokAccent else botIconColor(iconKey)
     val bgBrush = if (isLive) {
         val infinite = rememberInfiniteTransition(label = "shimmer")
         val phase by infinite.animateFloat(
@@ -254,7 +255,7 @@ fun ShimmerStatusPill(text: String, isLive: Boolean) {
         Brush.horizontalGradient(
             colors = listOf(
                 GrokSurfaceElevated,
-                GrokAccent.copy(alpha = 0.16f),
+                accentCol.copy(alpha = 0.16f),
                 GrokSurfaceElevated
             ),
             startX = phase * 300f - 120f,
@@ -269,15 +270,24 @@ fun ShimmerStatusPill(text: String, isLive: Boolean) {
             .padding(bottom = 6.dp)
             .clip(RoundedCornerShape(20.dp))
             .background(bgBrush)
-            .border(1.dp, if (isLive) GrokAccent.copy(alpha = 0.45f) else GrokBorder, RoundedCornerShape(20.dp))
+            .border(1.dp, if (isLive) accentCol.copy(alpha = 0.48f) else GrokBorder, RoundedCornerShape(20.dp))
             .padding(horizontal = 11.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        SnowflakeThinkingIcon(
-            size = 18.dp,
-            thinking = isLive,
-            tint = if (isLive) GrokAccent else GrokSuccess
-        )
+        if (iconKey == "snowflake") {
+            SnowflakeThinkingIcon(
+                size = 18.dp,
+                thinking = isLive,
+                tint = if (isLive) GrokAccent else GrokSuccess
+            )
+        } else {
+            BotVectorBadge(
+                iconKey = iconKey,
+                badgeSize = 22.dp,
+                highlighted = isLive,
+                running = isLive
+            )
+        }
         Spacer(Modifier.width(8.dp))
         Text(
             text = text,

@@ -1,4 +1,7 @@
+use std::cell::Cell;
 use std::f32::consts::PI;
+use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::*;
 
@@ -341,5 +344,82 @@ pub fn bot_vector_badge(key: &'static str, badge_px: f32, is_dark: bool) -> AnyE
         .items_center()
         .justify_center()
         .child(bot_vector_icon(key, icon_sz, is_dark))
+        .into_any_element()
+}
+
+/// Worker bot's own vector icon badge with an optional smooth orbital ring when actively thinking/working.
+/// Keeps each bot's unique icon intact (never swaps to Yuki's snowflake).
+pub fn bot_vector_badge_animated(
+    id: impl Into<ElementId>,
+    key: &'static str,
+    badge_px: f32,
+    is_dark: bool,
+    running: bool,
+) -> AnyElement {
+    if !running {
+        return bot_vector_badge(key, badge_px, is_dark);
+    }
+
+    let col = icon_color(key, is_dark);
+    let hsla = Hsla::from(col);
+    let bg = hsla.opacity(if is_dark { 0.22 } else { 0.15 });
+    let border = hsla.opacity(if is_dark { 0.35 } else { 0.28 });
+    let icon_sz = (badge_px * 0.60).max(13.0);
+
+    let phase = Rc::new(Cell::new(0.0f32));
+    let phase_paint = phase.clone();
+
+    div()
+        .relative()
+        .size(px(badge_px))
+        .rounded(px(99.))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(bot_vector_icon(key, icon_sz, is_dark))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let t = phase_paint.get();
+                    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+                    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+                    let r = f32::from(bounds.size.width).min(f32::from(bounds.size.height)) * 0.5
+                        - 1.2;
+                    let sw = (r * 0.16).clamp(1.6, 2.6);
+                    let start = -PI / 2.0 + t * 2.0 * PI;
+                    let sweep = PI * 0.85;
+                    let segs = 24;
+                    let mut pb = PathBuilder::stroke(px(sw));
+                    for i in 0..=segs {
+                        let a = start + sweep * (i as f32 / segs as f32);
+                        let pt = point(px(cx + r * a.cos()), px(cy + r * a.sin()));
+                        if i == 0 {
+                            pb.move_to(pt);
+                        } else {
+                            pb.line_to(pt);
+                        }
+                    }
+                    let pulse = (PI * t).sin();
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, hsla.opacity(0.65 + 0.35 * pulse));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(1350)).repeat(),
+            move |el, delta| {
+                phase.set(delta);
+                el
+            },
+        )
         .into_any_element()
 }

@@ -49,6 +49,7 @@ data class ChatUiState(
     val attachedImageBase64: String? = null,
     val isStreaming: Boolean = false,
     val streamingMessageId: String? = null,
+    val streamingConvIds: Set<String> = emptySet(),
     val liveStatus: String? = null,
     val errorBanner: String? = null,
     val connectionMessage: String? = null,
@@ -72,10 +73,41 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val _streamingText = MutableStateFlow("")
     val streamingText: StateFlow<String> = _streamingText.asStateFlow()
 
-    private var streamJob: Job? = null
+    private data class ActiveStream(
+        val gen: Long,
+        val userMsg: MessageItem,
+        var assistantMsg: MessageItem,
+        var liveStatus: String?,
+        val contentBuilder: StringBuilder,
+        val toolEvents: MutableList<String>,
+        var job: Job? = null
+    )
+
+    private val activeStreams = mutableMapOf<String, ActiveStream>()
+    private var streamGenSeq = 0L
     private var eventStreamJob: Job? = null
     private val pendingBgMessages = mutableListOf<MessageItem>()
     var voiceModeActive: Boolean = false
+
+    private fun currentConvKey(): String = _uiState.value.currentConversationId ?: "__pending__"
+
+    private fun findStreamKeyByGen(gen: Long): String? =
+        activeStreams.entries.firstOrNull { it.value.gen == gen }?.key
+
+    private fun mergeActiveStream(convId: String, msgs: List<MessageItem>): List<MessageItem> {
+        val st = activeStreams[convId] ?: return msgs
+        val out = msgs.toMutableList()
+        val hasUser = out.takeLast(3).any {
+            it.id == st.userMsg.id || (it.role == "user" && it.content == st.userMsg.content)
+        }
+        if (!hasUser) {
+            out.add(st.userMsg)
+        }
+        if (out.none { it.id == st.assistantMsg.id }) {
+            out.add(st.assistantMsg.copy(content = st.contentBuilder.toString()))
+        }
+        return out
+    }
 
     init {
         refreshAll()
@@ -235,8 +267,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     }
                                     s.copy(conversations = next)
                                 }
-                                if (bot.botStatus != "running" && !_uiState.value.isStreaming && _uiState.value.currentConversationId == bot.id) {
-                                    selectConversation(bot)
+                                // Reload current worker bot messages both when a new order starts AND when it finishes
+                                if (!activeStreams.containsKey(bot.id) && _uiState.value.currentConversationId == bot.id) {
+                                    reloadCurrentMessages(bot.id)
                                 }
                             }
                         }
@@ -362,7 +395,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startNewConversation() {
-        streamJob?.cancel()
+        // Keep any existing bot streams running in the background when switching away
         _streamingText.value = ""
         _uiState.update {
             it.copy(
@@ -376,22 +409,47 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun reloadCurrentMessages(convId: String) {
+        viewModelScope.launch {
+            runCatching { api.listMessages(_uiState.value.settings, convId) }
+                .onSuccess { msgs ->
+                    if (_uiState.value.currentConversationId == convId) {
+                        val merged = mergeActiveStream(convId, msgs)
+                        _uiState.update { it.copy(messages = merged) }
+                    }
+                }
+        }
+    }
+
     fun selectConversation(conv: ConversationItem) {
-        streamJob?.cancel()
-        _streamingText.value = ""
+        // Never cancel active streams in other conversations when switching bots!
+        val active = activeStreams[conv.id]
+        _streamingText.value = active?.contentBuilder?.toString().orEmpty()
         _uiState.update {
             it.copy(
                 currentConversationId = conv.id,
-                isStreaming = false,
-                streamingMessageId = null,
-                liveStatus = null,
+                isStreaming = active != null,
+                streamingMessageId = active?.assistantMsg?.id,
+                liveStatus = active?.liveStatus,
                 errorBanner = null
             )
         }
         viewModelScope.launch {
             runCatching { api.listMessages(_uiState.value.settings, conv.id) }
                 .onSuccess { msgs ->
-                    _uiState.update { it.copy(messages = msgs) }
+                    if (_uiState.value.currentConversationId == conv.id) {
+                        val liveNow = activeStreams[conv.id]
+                        val merged = mergeActiveStream(conv.id, msgs)
+                        _streamingText.value = liveNow?.contentBuilder?.toString().orEmpty()
+                        _uiState.update {
+                            it.copy(
+                                messages = merged,
+                                isStreaming = liveNow != null,
+                                streamingMessageId = liveNow?.assistantMsg?.id,
+                                liveStatus = liveNow?.liveStatus
+                            )
+                        }
+                    }
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(errorBanner = "加载消息失败: ${err.message}") }
@@ -458,30 +516,39 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopStreaming() {
-        val partial = _streamingText.value
-        val activeId = _uiState.value.streamingMessageId
-        streamJob?.cancel()
+        stopStreamingFor(currentConvKey())
+    }
+
+    private fun stopStreamingFor(convKey: String) {
+        val st = activeStreams.remove(convKey) ?: return
+        st.job?.cancel()
+        val partial = st.contentBuilder.toString()
+        val activeId = st.assistantMsg.id
+        val isViewing = currentConvKey() == convKey
         _uiState.update { s ->
-            val updatedMessages = if (activeId != null) {
-                if (partial.isNotEmpty()) {
+            if (!isViewing) {
+                s.copy(streamingConvIds = activeStreams.keys.toSet())
+            } else {
+                val updatedMessages = if (partial.isNotEmpty()) {
                     s.messages.map { m -> if (m.id == activeId) m.copy(content = partial) else m }
                 } else {
                     s.messages.filterNot { m ->
                         m.id == activeId && m.content.isBlank() && m.imageUrl == null && m.toolEvents.isEmpty()
                     }
                 }
-            } else {
-                s.messages
+                val flushed = flushPendingBgMessagesLocked(s.currentConversationId, updatedMessages)
+                s.copy(
+                    isStreaming = false,
+                    streamingMessageId = null,
+                    streamingConvIds = activeStreams.keys.toSet(),
+                    liveStatus = null,
+                    messages = flushed
+                )
             }
-            val flushed = flushPendingBgMessagesLocked(s.currentConversationId, updatedMessages)
-            s.copy(
-                isStreaming = false,
-                streamingMessageId = null,
-                liveStatus = null,
-                messages = flushed
-            )
         }
-        _streamingText.value = ""
+        if (isViewing) {
+            _streamingText.value = ""
+        }
     }
 
     private fun flushPendingBgMessagesLocked(
@@ -499,13 +566,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendMessage(overridePrompt: String? = null) {
         val state = _uiState.value
-        if (state.isStreaming) {
-            stopStreaming()
+        val initialKey = currentConvKey()
+        if (activeStreams.containsKey(initialKey)) {
+            stopStreamingFor(initialKey)
         }
         val text = (overridePrompt ?: state.inputText).trim()
         val imgB64 = state.attachedImageBase64
         if (text.isEmpty() && imgB64 == null) return
 
+        val botName = state.conversations.firstOrNull { it.id == state.currentConversationId }?.title ?: "Yuki"
         val effectivePrompt = text.ifEmpty { "请帮我分析这张图片" }
         val userMsg = MessageItem(
             id = "local-user-${UUID.randomUUID()}",
@@ -522,6 +591,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             content = ""
         )
 
+        val myGen = ++streamGenSeq
+        val contentBuilder = StringBuilder()
+        val toolEvents = mutableListOf<String>()
+        val initialStatus = "$botName 正在思考…"
+        val streamState = ActiveStream(
+            gen = myGen,
+            userMsg = userMsg,
+            assistantMsg = assistantPlaceholder,
+            liveStatus = initialStatus,
+            contentBuilder = contentBuilder,
+            toolEvents = toolEvents
+        )
+        activeStreams[initialKey] = streamState
+
         _streamingText.value = ""
         _uiState.update {
             it.copy(
@@ -531,17 +614,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 messages = it.messages + userMsg + assistantPlaceholder,
                 isStreaming = true,
                 streamingMessageId = assistantLocalId,
-                liveStatus = "Yuki 正在思考…",
+                streamingConvIds = activeStreams.keys.toSet(),
+                liveStatus = initialStatus,
                 errorBanner = null
             )
         }
 
-        streamJob = viewModelScope.launch {
-            val contentBuilder = StringBuilder()
+        val job = viewModelScope.launch {
             var generatedImage: String? = null
-            val toolEvents = mutableListOf<String>()
             var lastFlushMs = 0L
-            var clearedStatus = false
 
             runCatching {
                 api.streamChat(
@@ -550,20 +631,37 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     message = effectivePrompt,
                     imageBase64 = imgB64
                 ).collect { ev ->
+                    val streamKey = findStreamKeyByGen(myGen) ?: return@collect
+                    val st = activeStreams[streamKey] ?: return@collect
+                    val isViewing = currentConvKey() == streamKey
+
                     when (ev) {
                         is StreamEvent.Meta -> {
-                            _uiState.update { it.copy(currentConversationId = ev.conversationId) }
+                            if (streamKey != ev.conversationId) {
+                                activeStreams.remove(streamKey)
+                                st.assistantMsg = st.assistantMsg.copy(conversationId = ev.conversationId)
+                                activeStreams[ev.conversationId] = st
+                                _uiState.update { s ->
+                                    s.copy(
+                                        currentConversationId = if (isViewing) ev.conversationId else s.currentConversationId,
+                                        streamingConvIds = activeStreams.keys.toSet()
+                                    )
+                                }
+                            }
                         }
                         is StreamEvent.Status -> {
                             toolEvents.add(ev.text)
-                            clearedStatus = false
-                            _uiState.update { s ->
-                                s.copy(
-                                    liveStatus = ev.text,
-                                    messages = s.messages.map { m ->
-                                        if (m.id == assistantLocalId) m.copy(toolEvents = toolEvents.toList()) else m
-                                    }
-                                )
+                            st.liveStatus = ev.text
+                            st.assistantMsg = st.assistantMsg.copy(toolEvents = toolEvents.toList())
+                            if (isViewing) {
+                                _uiState.update { s ->
+                                    s.copy(
+                                        liveStatus = ev.text,
+                                        messages = s.messages.map { m ->
+                                            if (m.id == assistantLocalId) m.copy(toolEvents = toolEvents.toList()) else m
+                                        }
+                                    )
+                                }
                             }
                         }
                         is StreamEvent.TaskStarted -> {
@@ -571,24 +669,31 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         is StreamEvent.Delta -> {
                             contentBuilder.append(ev.text)
-                            if (!clearedStatus) {
-                                clearedStatus = true
-                                _uiState.update { it.copy(liveStatus = null) }
-                            }
-                            val now = android.os.SystemClock.uptimeMillis()
-                            if (now - lastFlushMs >= 36L) {
-                                lastFlushMs = now
-                                _streamingText.value = contentBuilder.toString()
+                            val wasStatus = st.liveStatus != null
+                            st.liveStatus = null
+                            st.assistantMsg = st.assistantMsg.copy(content = contentBuilder.toString())
+                            if (isViewing) {
+                                if (wasStatus) {
+                                    _uiState.update { it.copy(liveStatus = null) }
+                                }
+                                val now = android.os.SystemClock.uptimeMillis()
+                                if (now - lastFlushMs >= 36L) {
+                                    lastFlushMs = now
+                                    _streamingText.value = contentBuilder.toString()
+                                }
                             }
                         }
                         is StreamEvent.Image -> {
                             generatedImage = ev.url
-                            _uiState.update { s ->
-                                s.copy(
-                                    messages = s.messages.map { m ->
-                                        if (m.id == assistantLocalId) m.copy(imageUrl = generatedImage) else m
-                                    }
-                                )
+                            st.assistantMsg = st.assistantMsg.copy(imageUrl = generatedImage)
+                            if (isViewing) {
+                                _uiState.update { s ->
+                                    s.copy(
+                                        messages = s.messages.map { m ->
+                                            if (m.id == assistantLocalId) m.copy(imageUrl = generatedImage) else m
+                                        }
+                                    )
+                                }
                             }
                         }
                         is StreamEvent.Done -> {
@@ -600,89 +705,132 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             } else {
                                 toolEvents.toList()
                             }
-                            _streamingText.value = finalText
-                            _uiState.update { s ->
-                                val updated = s.messages.map { m ->
-                                    if (m.id == assistantLocalId) {
-                                        m.copy(
-                                            conversationId = ev.message?.conversationId ?: m.conversationId,
-                                            content = finalText,
-                                            imageUrl = finalImage,
-                                            toolEvents = finalTools,
-                                            createdAt = ev.message?.createdAt ?: m.createdAt
-                                        )
-                                    } else {
-                                        m
+                            activeStreams.remove(streamKey)
+                            if (isViewing) {
+                                _streamingText.value = finalText
+                                _uiState.update { s ->
+                                    val updated = s.messages.map { m ->
+                                        if (m.id == assistantLocalId) {
+                                            m.copy(
+                                                conversationId = ev.message?.conversationId ?: m.conversationId,
+                                                content = finalText,
+                                                imageUrl = finalImage,
+                                                toolEvents = finalTools,
+                                                createdAt = ev.message?.createdAt ?: m.createdAt
+                                            )
+                                        } else {
+                                            m
+                                        }
                                     }
+                                    s.copy(
+                                        isStreaming = false,
+                                        streamingMessageId = null,
+                                        streamingConvIds = activeStreams.keys.toSet(),
+                                        liveStatus = null,
+                                        pendingSpokenText = if (voiceModeActive || s.settings.autoSpeak) finalText else s.pendingSpokenText,
+                                        messages = flushPendingBgMessagesLocked(s.currentConversationId, updated)
+                                    )
                                 }
-                                s.copy(
-                                    isStreaming = false,
-                                    streamingMessageId = null,
-                                    liveStatus = null,
-                                    pendingSpokenText = if (voiceModeActive || s.settings.autoSpeak) finalText else s.pendingSpokenText,
-                                    // Keep the exact same local id so LazyColumn never destroys/flashes the bubble
-                                    messages = flushPendingBgMessagesLocked(s.currentConversationId, updated)
-                                )
+                                _streamingText.value = ""
+                            } else {
+                                _uiState.update { s ->
+                                    s.copy(
+                                        streamingConvIds = activeStreams.keys.toSet(),
+                                        pendingSpokenText = if (voiceModeActive || s.settings.autoSpeak) finalText else s.pendingSpokenText
+                                    )
+                                }
                             }
-                            _streamingText.value = ""
                             refreshConversationsOnly()
                         }
                         is StreamEvent.Error -> {
                             val partial = contentBuilder.toString()
-                            _uiState.update { s ->
-                                val base = if (partial.isNotEmpty()) {
-                                    s.messages.map { m -> if (m.id == assistantLocalId) m.copy(content = partial) else m }
-                                } else {
-                                    s.messages
+                            activeStreams.remove(streamKey)
+                            if (isViewing) {
+                                _uiState.update { s ->
+                                    val base = if (partial.isNotEmpty()) {
+                                        s.messages.map { m -> if (m.id == assistantLocalId) m.copy(content = partial) else m }
+                                    } else {
+                                        s.messages
+                                    }
+                                    s.copy(
+                                        isStreaming = false,
+                                        streamingMessageId = null,
+                                        streamingConvIds = activeStreams.keys.toSet(),
+                                        liveStatus = null,
+                                        errorBanner = ev.message,
+                                        messages = flushPendingBgMessagesLocked(s.currentConversationId, base)
+                                    )
                                 }
-                                s.copy(
-                                    isStreaming = false,
-                                    streamingMessageId = null,
-                                    liveStatus = null,
-                                    errorBanner = ev.message,
-                                    messages = flushPendingBgMessagesLocked(s.currentConversationId, base)
-                                )
+                                _streamingText.value = ""
+                            } else {
+                                _uiState.update {
+                                    it.copy(
+                                        streamingConvIds = activeStreams.keys.toSet(),
+                                        errorBanner = ev.message
+                                    )
+                                }
                             }
-                            _streamingText.value = ""
                         }
                     }
                 }
             }.onFailure { err ->
-                val partial = contentBuilder.toString()
-                _uiState.update { s ->
-                    val base = if (partial.isNotEmpty()) {
-                        s.messages.map { m -> if (m.id == assistantLocalId) m.copy(content = partial) else m }
+                if (err is kotlinx.coroutines.CancellationException) return@onFailure
+                val streamKey = findStreamKeyByGen(myGen)
+                if (streamKey != null) {
+                    val isViewing = currentConvKey() == streamKey
+                    activeStreams.remove(streamKey)
+                    val partial = contentBuilder.toString()
+                    if (isViewing) {
+                        _uiState.update { s ->
+                            val base = if (partial.isNotEmpty()) {
+                                s.messages.map { m -> if (m.id == assistantLocalId) m.copy(content = partial) else m }
+                            } else {
+                                s.messages
+                            }
+                            s.copy(
+                                isStreaming = false,
+                                streamingMessageId = null,
+                                streamingConvIds = activeStreams.keys.toSet(),
+                                liveStatus = null,
+                                errorBanner = "请求中断: ${err.message}",
+                                messages = flushPendingBgMessagesLocked(s.currentConversationId, base)
+                            )
+                        }
+                        _streamingText.value = ""
                     } else {
-                        s.messages
+                        _uiState.update { it.copy(streamingConvIds = activeStreams.keys.toSet()) }
                     }
-                    s.copy(
-                        isStreaming = false,
-                        streamingMessageId = null,
-                        liveStatus = null,
-                        errorBanner = "请求中断: ${err.message}",
-                        messages = flushPendingBgMessagesLocked(s.currentConversationId, base)
-                    )
                 }
-                _streamingText.value = ""
             }
 
-            if (_uiState.value.isStreaming) {
+            val leftoverKey = findStreamKeyByGen(myGen)
+            if (leftoverKey != null) {
+                val isViewing = currentConvKey() == leftoverKey
+                activeStreams.remove(leftoverKey)
                 val finalSoFar = contentBuilder.toString()
                 _uiState.update { s ->
-                    s.copy(
-                        isStreaming = false,
-                        streamingMessageId = null,
-                        liveStatus = null,
-                        messages = if (finalSoFar.isNotEmpty()) {
-                            s.messages.map { m -> if (m.id == assistantLocalId) m.copy(content = finalSoFar) else m }
-                        } else {
-                            s.messages
-                        }
-                    )
+                    if (!isViewing) {
+                        s.copy(streamingConvIds = activeStreams.keys.toSet())
+                    } else {
+                        s.copy(
+                            isStreaming = false,
+                            streamingMessageId = null,
+                            streamingConvIds = activeStreams.keys.toSet(),
+                            liveStatus = null,
+                            messages = if (finalSoFar.isNotEmpty()) {
+                                s.messages.map { m -> if (m.id == assistantLocalId) m.copy(content = finalSoFar) else m }
+                            } else {
+                                s.messages
+                            }
+                        )
+                    }
                 }
-                _streamingText.value = ""
+                if (isViewing) {
+                    _streamingText.value = ""
+                }
             }
         }
+        streamState.job = job
     }
 
     // --- Memories, Reminders & Tasks ---

@@ -30,6 +30,14 @@ pub enum NavPage {
     Settings,
 }
 
+pub struct ActiveStream {
+    pub seq: u64,
+    pub user_msg: MessageItem,
+    pub assistant_msg: MessageItem,
+    pub live_status: Option<String>,
+    pub handle: tokio::task::JoinHandle<()>,
+}
+
 pub struct YukiDesktopApp {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub client: YukiClient,
@@ -54,12 +62,9 @@ pub struct YukiDesktopApp {
     pub conversations: Vec<ConversationItem>,
     pub current_conv_id: Option<String>,
     pub messages: Vec<MessageItem>,
-    pub is_streaming: bool,
-    pub streaming_msg_id: Option<String>,
-    pub stream_gen: u64,
-    pub active_stream_handle: Option<tokio::task::JoinHandle<()>>,
+    pub active_streams: HashMap<String, ActiveStream>,
+    pub stream_gen_seq: u64,
     pub pending_bg_messages: Vec<MessageItem>,
-    pub live_status: Option<String>,
     pub chat_input: Entity<InputState>,
     pub _chat_input_sub: Subscription,
     pub attached_image: Option<EncodedImage>,
@@ -211,12 +216,9 @@ impl YukiDesktopApp {
             conversations: Vec::new(),
             current_conv_id: None,
             messages: Vec::new(),
-            is_streaming: false,
-            streaming_msg_id: None,
-            stream_gen: 0,
-            active_stream_handle: None,
+            active_streams: HashMap::new(),
+            stream_gen_seq: 0,
             pending_bg_messages: Vec::new(),
-            live_status: None,
             chat_input,
             _chat_input_sub: chat_input_sub,
             attached_image: None,
@@ -523,7 +525,19 @@ impl YukiDesktopApp {
                     .update(cx, |app, cx| {
                         match ev {
                             BgEvent::TaskCreated(t) | BgEvent::TaskUpdate(t) => {
+                                let t_sid = t.session_id.clone();
                                 app.upsert_task(t);
+                                if !t_sid.is_empty() {
+                                    let viewing_this_bot = app
+                                        .current_conv_id
+                                        .as_deref()
+                                        .and_then(|cid| app.conversations.iter().find(|c| c.id == cid))
+                                        .map(|b| b.session_id == t_sid)
+                                        .unwrap_or(false);
+                                    if viewing_this_bot {
+                                        app.scroll_chat_to_bottom(false);
+                                    }
+                                }
                             }
                             BgEvent::TaskDone { task, message } => {
                                 let title = task.title.clone();
@@ -574,7 +588,6 @@ impl YukiDesktopApp {
                             }
                             BgEvent::BotUpdated(bot) => {
                                 let bid = bot.id.clone();
-                                let is_idle = bot.bot_status != "running";
                                 app.conversations.retain(|c| c.id != bid);
                                 if bot.kind == "master" {
                                     app.conversations.insert(0, bot);
@@ -586,9 +599,8 @@ impl YukiDesktopApp {
                                         .unwrap_or(app.conversations.len());
                                     app.conversations.insert(insert_at, bot);
                                 }
-                                // If user is watching this worker bot when it finishes, refresh its chat live
-                                if is_idle
-                                    && !app.is_streaming
+                                // Refresh current worker bot messages live both when a new order starts AND when it finishes
+                                if !app.is_conv_streaming(&bid)
                                     && app.current_conv_id.as_deref() == Some(bid.as_str())
                                 {
                                     app.reload_current_messages(cx);
@@ -624,12 +636,66 @@ impl YukiDesktopApp {
         }
     }
 
+    pub fn current_conv_key(&self) -> String {
+        self.current_conv_id
+            .clone()
+            .unwrap_or_else(|| "__pending__".to_string())
+    }
+
+    pub fn is_conv_streaming(&self, conv_id: &str) -> bool {
+        self.active_streams.contains_key(conv_id)
+    }
+
+    pub fn is_current_streaming(&self) -> bool {
+        self.active_streams.contains_key(&self.current_conv_key())
+    }
+
+    pub fn has_any_stream(&self) -> bool {
+        !self.active_streams.is_empty()
+    }
+
+    pub fn current_live_status(&self) -> Option<String> {
+        self.active_streams
+            .get(&self.current_conv_key())
+            .and_then(|s| s.live_status.clone())
+    }
+
+    pub fn current_streaming_msg_id(&self) -> Option<String> {
+        self.active_streams
+            .get(&self.current_conv_key())
+            .map(|s| s.assistant_msg.id.clone())
+    }
+
+    fn find_stream_key_by_gen(&self, seq: u64) -> Option<String> {
+        self.active_streams
+            .iter()
+            .find(|(_, s)| s.seq == seq)
+            .map(|(k, _)| k.clone())
+    }
+
+    fn merge_active_stream_into_messages(&self, conv_id: &str, mut msgs: Vec<MessageItem>) -> Vec<MessageItem> {
+        if let Some(st) = self.active_streams.get(conv_id) {
+            let has_user = msgs
+                .last()
+                .map(|m| m.role == "user" && m.content == st.user_msg.content)
+                .unwrap_or(false)
+                || msgs.iter().rev().take(3).any(|m| {
+                    m.id == st.user_msg.id || (m.role == "user" && m.content == st.user_msg.content)
+                });
+            if !has_user {
+                msgs.push(st.user_msg.clone());
+            }
+            if !msgs.iter().any(|m| m.id == st.assistant_msg.id) {
+                msgs.push(st.assistant_msg.clone());
+            }
+        }
+        msgs
+    }
+
     // ── Chat Actions ────────────────────────────────────────────────────────
 
     pub fn start_new_chat(&mut self, cx: &mut Context<Self>) {
-        if self.is_streaming {
-            self.interrupt_stream(cx);
-        }
+        // Keep any existing bot streams running in the background when switching away
         self.pending_bg_messages.clear();
         self.current_conv_id = None;
         self.messages.clear();
@@ -637,9 +703,7 @@ impl YukiDesktopApp {
     }
 
     pub fn select_conversation(&mut self, conv_id: String, cx: &mut Context<Self>) {
-        if self.is_streaming {
-            self.interrupt_stream(cx);
-        }
+        // Never cancel active streams in other conversations when switching bots!
         self.pending_bg_messages.clear();
         self.current_conv_id = Some(conv_id.clone());
         cx.notify();
@@ -647,17 +711,20 @@ impl YukiDesktopApp {
         let client = self.client.clone();
         let cfg = self.config.clone();
         let rt = self.rt.clone();
+        let cid_fetch = conv_id.clone();
         let (tx, rx) = async_channel::bounded(1);
         rt.spawn(async move {
-            let _ = tx.send(client.list_messages(&cfg, &conv_id).await).await;
+            let _ = tx.send(client.list_messages(&cfg, &cid_fetch).await).await;
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(msgs)) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
-                    app.messages = msgs;
-                    app.ensure_message_images_loaded(cx);
-                    app.scroll_chat_to_bottom(true);
-                    cx.notify();
+                    if app.current_conv_id.as_deref() == Some(conv_id.as_str()) {
+                        app.messages = app.merge_active_stream_into_messages(&conv_id, msgs);
+                        app.ensure_message_images_loaded(cx);
+                        app.scroll_chat_to_bottom(true);
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -751,7 +818,7 @@ impl YukiDesktopApp {
             if let Ok(Ok(msgs)) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
                     if app.current_conv_id.as_deref() == Some(conv_id.as_str()) {
-                        app.messages = msgs;
+                        app.messages = app.merge_active_stream_into_messages(&conv_id, msgs);
                         app.ensure_message_images_loaded(cx);
                         app.scroll_chat_to_bottom(false);
                         cx.notify();
@@ -799,7 +866,7 @@ impl YukiDesktopApp {
         {
             return;
         }
-        if self.is_streaming {
+        if self.is_current_streaming() {
             self.pending_bg_messages.push(msg);
         } else {
             self.messages.push(msg);
@@ -830,21 +897,26 @@ impl YukiDesktopApp {
     }
 
     pub fn interrupt_stream(&mut self, cx: &mut Context<Self>) {
-        self.stream_gen = self.stream_gen.wrapping_add(1);
-        if let Some(handle) = self.active_stream_handle.take() {
-            handle.abort();
-        }
-        if let Some(active_id) = self.streaming_msg_id.take() {
-            if let Some(pos) = self.messages.iter().position(|m| m.id == active_id) {
-                let m = &self.messages[pos];
-                if m.content.trim().is_empty() && m.image_url.is_none() && m.tool_events.is_empty() {
-                    self.messages.remove(pos);
+        let key = self.current_conv_key();
+        self.interrupt_stream_for(&key, cx);
+    }
+
+    pub fn interrupt_stream_for(&mut self, conv_key: &str, cx: &mut Context<Self>) {
+        if let Some(st) = self.active_streams.remove(conv_key) {
+            st.handle.abort();
+            if self.current_conv_key() == conv_key {
+                if let Some(pos) = self.messages.iter().position(|m| m.id == st.assistant_msg.id) {
+                    let m = &self.messages[pos];
+                    if m.content.trim().is_empty()
+                        && m.image_url.is_none()
+                        && m.tool_events.is_empty()
+                    {
+                        self.messages.remove(pos);
+                    }
                 }
+                self.flush_pending_bg_messages(cx);
             }
         }
-        self.is_streaming = false;
-        self.live_status = None;
-        self.flush_pending_bg_messages(cx);
         cx.notify();
     }
 
@@ -885,15 +957,23 @@ impl YukiDesktopApp {
     }
 
     pub fn send_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
-        if self.is_streaming {
-            self.interrupt_stream(cx);
+        let conv_id = self.current_conv_id.clone();
+        let initial_key = conv_id.clone().unwrap_or_else(|| "__pending__".to_string());
+        if self.active_streams.contains_key(&initial_key) {
+            self.interrupt_stream_for(&initial_key, cx);
         }
-        self.stream_gen = self.stream_gen.wrapping_add(1);
-        let my_gen = self.stream_gen;
+        self.stream_gen_seq = self.stream_gen_seq.wrapping_add(1);
+        let my_gen = self.stream_gen_seq;
+
+        let bot_name = self
+            .current_conv_id
+            .as_deref()
+            .and_then(|cid| self.conversations.iter().find(|c| c.id == cid))
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| "Yuki".to_string());
 
         let user_id = format!("u-{}", uuid::Uuid::new_v4());
         let ai_id = format!("a-{}", uuid::Uuid::new_v4());
-        let conv_id = self.current_conv_id.clone();
         let attached = self.attached_image.take();
         let attached_preview = self.attached_preview.take();
         let img_data_url = attached.as_ref().map(|e| e.data_url.clone());
@@ -902,27 +982,26 @@ impl YukiDesktopApp {
             self.image_cache.insert(url.clone(), prev);
         }
 
-        self.messages.push(MessageItem {
+        let user_msg = MessageItem {
             id: user_id,
             conversation_id: conv_id.clone().unwrap_or_default(),
             role: "user".into(),
             content: prompt.clone(),
             image_url: img_data_url.clone(),
             tool_events: Vec::new(),
-        });
-        self.messages.push(MessageItem {
+        };
+        let assistant_msg = MessageItem {
             id: ai_id.clone(),
             conversation_id: conv_id.clone().unwrap_or_default(),
             role: "assistant".into(),
             content: String::new(),
             image_url: None,
             tool_events: Vec::new(),
-        });
-        self.is_streaming = true;
-        self.streaming_msg_id = Some(ai_id.clone());
-        self.live_status = Some("Yuki 正在思考…".into());
+        };
+
+        self.messages.push(user_msg.clone());
+        self.messages.push(assistant_msg.clone());
         self.scroll_chat_to_bottom(true);
-        cx.notify();
 
         let client = self.client.clone();
         let cfg = self.config.clone();
@@ -933,75 +1012,111 @@ impl YukiDesktopApp {
                 .stream_chat(&cfg, conv_id, prompt, img_data_url, tx)
                 .await;
         });
-        self.active_stream_handle = Some(join);
+
+        self.active_streams.insert(
+            initial_key,
+            ActiveStream {
+                seq: my_gen,
+                user_msg,
+                assistant_msg,
+                live_status: Some(format!("{bot_name} 正在思考…")),
+                handle: join,
+            },
+        );
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
             while let Ok(ev) = rx.recv().await {
                 let keep = this
                     .update(cx, |app, cx| {
-                        if app.stream_gen != my_gen {
+                        let Some(stream_key) = app.find_stream_key_by_gen(my_gen) else {
                             return false;
-                        }
+                        };
+                        let is_viewing = app.current_conv_key() == stream_key;
+
                         match ev {
                             ChatStreamEvent::Meta { conversation_id } => {
-                                app.current_conv_id = Some(conversation_id);
+                                if stream_key != conversation_id {
+                                    if let Some(mut st) = app.active_streams.remove(&stream_key) {
+                                        st.user_msg.conversation_id = conversation_id.clone();
+                                        st.assistant_msg.conversation_id = conversation_id.clone();
+                                        app.active_streams.insert(conversation_id.clone(), st);
+                                    }
+                                    if is_viewing {
+                                        app.current_conv_id = Some(conversation_id);
+                                    }
+                                }
                             }
                             ChatStreamEvent::Status(s) => {
-                                app.live_status = Some(s.clone());
-                                if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
-                                    m.tool_events.push(s);
+                                if let Some(st) = app.active_streams.get_mut(&stream_key) {
+                                    st.live_status = Some(s.clone());
+                                    st.assistant_msg.tool_events.push(s.clone());
                                 }
-                                app.scroll_chat_to_bottom(false);
+                                if is_viewing {
+                                    if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
+                                        m.tool_events.push(s);
+                                    }
+                                    app.scroll_chat_to_bottom(false);
+                                }
                             }
                             ChatStreamEvent::Delta(chunk) => {
-                                app.live_status = None;
-                                if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
-                                    m.content.push_str(&chunk);
+                                if let Some(st) = app.active_streams.get_mut(&stream_key) {
+                                    st.live_status = None;
+                                    st.assistant_msg.content.push_str(&chunk);
                                 }
-                                app.scroll_chat_to_bottom(false);
+                                if is_viewing {
+                                    if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
+                                        m.content.push_str(&chunk);
+                                    }
+                                    app.scroll_chat_to_bottom(false);
+                                }
                             }
                             ChatStreamEvent::Image { url } => {
-                                if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
-                                    m.image_url = Some(url);
+                                if let Some(st) = app.active_streams.get_mut(&stream_key) {
+                                    st.assistant_msg.image_url = Some(url.clone());
                                 }
-                                app.ensure_message_images_loaded(cx);
-                                app.scroll_chat_to_bottom(false);
+                                if is_viewing {
+                                    if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
+                                        m.image_url = Some(url);
+                                    }
+                                    app.ensure_message_images_loaded(cx);
+                                    app.scroll_chat_to_bottom(false);
+                                }
                             }
                             ChatStreamEvent::TaskStarted(t) => {
                                 app.upsert_task(t);
                             }
                             ChatStreamEvent::Done(saved) => {
-                                app.is_streaming = false;
-                                app.streaming_msg_id = None;
-                                app.active_stream_handle = None;
-                                app.live_status = None;
-                                if let Some(sv) = saved {
-                                    if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id)
-                                    {
-                                        if !sv.content.is_empty() {
-                                            m.content = sv.content;
+                                app.active_streams.remove(&stream_key);
+                                if is_viewing {
+                                    if let Some(sv) = saved {
+                                        if let Some(m) =
+                                            app.messages.iter_mut().find(|m| m.id == ai_id)
+                                        {
+                                            if !sv.content.is_empty() {
+                                                m.content = sv.content;
+                                            }
+                                            if sv.image_url.is_some() {
+                                                m.image_url = sv.image_url;
+                                            }
+                                            if !sv.tool_events.is_empty() {
+                                                m.tool_events = sv.tool_events;
+                                            }
                                         }
-                                        if sv.image_url.is_some() {
-                                            m.image_url = sv.image_url;
-                                        }
-                                        if !sv.tool_events.is_empty() {
-                                            m.tool_events = sv.tool_events;
-                                        }
+                                        app.ensure_message_images_loaded(cx);
                                     }
-                                    app.ensure_message_images_loaded(cx);
+                                    app.flush_pending_bg_messages(cx);
+                                    app.scroll_chat_to_bottom(false);
                                 }
-                                app.flush_pending_bg_messages(cx);
-                                app.scroll_chat_to_bottom(false);
                                 app.refresh_conversations(cx);
                                 cx.notify();
                                 return false;
                             }
                             ChatStreamEvent::Error(err) => {
-                                app.is_streaming = false;
-                                app.streaming_msg_id = None;
-                                app.active_stream_handle = None;
-                                app.live_status = None;
-                                app.flush_pending_bg_messages(cx);
+                                app.active_streams.remove(&stream_key);
+                                if is_viewing {
+                                    app.flush_pending_bg_messages(cx);
+                                }
                                 app.set_banner(format!("对话出错：{err}"), true, cx);
                                 return false;
                             }
@@ -1015,12 +1130,12 @@ impl YukiDesktopApp {
                 }
             }
             let _ = this.update(cx, |app, cx| {
-                if app.stream_gen == my_gen && app.is_streaming {
-                    app.is_streaming = false;
-                    app.streaming_msg_id = None;
-                    app.active_stream_handle = None;
-                    app.live_status = None;
-                    app.flush_pending_bg_messages(cx);
+                if let Some(stream_key) = app.find_stream_key_by_gen(my_gen) {
+                    let is_viewing = app.current_conv_key() == stream_key;
+                    app.active_streams.remove(&stream_key);
+                    if is_viewing {
+                        app.flush_pending_bg_messages(cx);
+                    }
                     cx.notify();
                 }
             });

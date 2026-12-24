@@ -1,12 +1,20 @@
 package com.mygrok.app.ui.components
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,22 +65,48 @@ fun botIconColor(key: String): Color = when (key) {
 fun BotVectorBadge(
     iconKey: String,
     badgeSize: Dp = 34.dp,
-    highlighted: Boolean = false
+    highlighted: Boolean = false,
+    running: Boolean = false
 ) {
     val col = botIconColor(iconKey)
     Box(
         modifier = Modifier
             .size(badgeSize)
             .clip(CircleShape)
-            .background(col.copy(alpha = if (highlighted) 0.22f else 0.14f))
+            .background(col.copy(alpha = if (highlighted || running) 0.22f else 0.14f))
             .border(
-                width = if (highlighted) 1.5.dp else 1.dp,
-                color = col.copy(alpha = if (highlighted) 0.85f else 0.45f),
+                width = if (highlighted || running) 1.5.dp else 1.dp,
+                color = col.copy(alpha = if (running) 0.35f else if (highlighted) 0.85f else 0.45f),
                 shape = CircleShape
             ),
         contentAlignment = Alignment.Center
     ) {
-        BotVectorGlyph(iconKey = iconKey, size = badgeSize * 0.62f, color = col)
+        BotVectorGlyph(iconKey = iconKey, size = badgeSize * 0.60f, color = col)
+        if (running) {
+            val infinite = rememberInfiniteTransition(label = "bot_orbit_$iconKey")
+            val angle by infinite.animateFloat(
+                initialValue = 0f,
+                targetValue = 360f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(1350, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "bot_orbit_angle"
+            )
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val sw = (size.minDimension * 0.085f).coerceIn(2f, 4f)
+                val inset = sw / 2f + 1f
+                drawArc(
+                    color = col,
+                    startAngle = angle - 90f,
+                    sweepAngle = 145f,
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = Size(size.width - inset * 2f, size.height - inset * 2f),
+                    style = Stroke(width = sw, cap = StrokeCap.Round)
+                )
+            }
+        }
     }
 }
 

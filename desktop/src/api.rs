@@ -155,6 +155,10 @@ pub struct SubagentTaskItem {
     pub id: String,
     #[serde(default)]
     pub conversation_id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub project_id: String,
     pub title: String,
     #[serde(default)]
     pub goal: String,

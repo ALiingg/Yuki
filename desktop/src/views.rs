@@ -9,7 +9,10 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::app::{NavPage, YukiDesktopApp};
-use crate::icons::{BOT_ICON_SPECS, bot_vector_badge, bot_vector_icon, icon_color, resolve_icon_key};
+use crate::icons::{
+    BOT_ICON_SPECS, bot_vector_badge, bot_vector_badge_animated, bot_vector_icon, icon_color,
+    resolve_icon_key,
+};
 use crate::markdown::render_markdown;
 use crate::motion::{
     IconMotionKind, animate_f32, breathing_dot, ease_enter, ease_move, ease_out,
@@ -277,7 +280,7 @@ impl YukiDesktopApp {
                         ink,
                         p.accent,
                         bar_bg,
-                        self.is_streaming || running_tasks > 0,
+                        self.has_any_stream() || running_tasks > 0,
                     ))
                     .child(
                         div()
@@ -814,7 +817,7 @@ impl YukiDesktopApp {
                                 let selected = self.current_conv_id.as_deref() == Some(conv.id.as_str());
                                 let is_master = conv.kind == "master";
                                 let is_running = conv.bot_status == "running"
-                                    || (selected && self.is_streaming);
+                                    || self.is_conv_streaming(&conv.id);
                                 let cid = conv.id.clone();
                                 let cid_del = conv.id.clone();
                                 let hbg = p.hover;
@@ -851,7 +854,7 @@ impl YukiDesktopApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_conversation(cid.clone(), cx);
                                     }))
-                                    .child(if is_master || is_running {
+                                    .child(if is_master {
                                         div()
                                             .size(px(30.))
                                             .rounded(px(99.))
@@ -873,7 +876,13 @@ impl YukiDesktopApp {
                                             .into_any_element()
                                     } else {
                                         let key = resolve_icon_key(&conv.avatar, &conv.role_desc, &conv.title);
-                                        bot_vector_badge(key, 30.0, p.is_dark)
+                                        bot_vector_badge_animated(
+                                            ("bot-orbit-run", i),
+                                            key,
+                                            30.0,
+                                            p.is_dark,
+                                            is_running,
+                                        )
                                     })
                                     .child(
                                         div()
@@ -1042,8 +1051,49 @@ impl YukiDesktopApp {
                 )
                 .into_any_element()
         } else {
-            let active_id = self.streaming_msg_id.clone();
-            let live_status = self.live_status.clone();
+            let cur_streaming = self.is_current_streaming();
+            let active_id = self.current_streaming_msg_id();
+            let live_status = self.current_live_status();
+            let active_worker_icon: Option<&'static str> = active_bot.as_ref().and_then(|b| {
+                if b.kind == "master" {
+                    None
+                } else {
+                    Some(resolve_icon_key(&b.avatar, &b.role_desc, &b.title))
+                }
+            });
+            let active_bot_name = active_bot
+                .as_ref()
+                .map(|b| b.title.clone())
+                .unwrap_or_else(|| "Yuki".to_string());
+            let worker_live_status: Option<(&'static str, String)> = if !cur_streaming {
+                active_bot.as_ref().and_then(|b| {
+                    if b.kind != "worker" {
+                        return None;
+                    }
+                    let icon_key = resolve_icon_key(&b.avatar, &b.role_desc, &b.title);
+                    let running_task = self.tasks.iter().find(|t| {
+                        t.status == "running"
+                            && !b.session_id.is_empty()
+                            && t.session_id == b.session_id
+                    });
+                    if let Some(t) = running_task {
+                        Some((
+                            icon_key,
+                            if t.progress_text.is_empty() {
+                                format!("{} 正在思考与执行…", b.title)
+                            } else {
+                                t.progress_text.clone()
+                            },
+                        ))
+                    } else if b.bot_status == "running" {
+                        Some((icon_key, format!("{} 正在思考与执行…", b.title)))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             div()
                 .id("chat-msg-scroll")
                 .flex_1()
@@ -1061,7 +1111,7 @@ impl YukiDesktopApp {
                         .gap_5()
                         .flex_shrink_0()
                         .children(self.messages.iter().enumerate().map(|(idx, m)| {
-                            let is_active = self.is_streaming
+                            let is_active = cur_streaming
                                 && active_id.as_deref() == Some(m.id.as_str());
                             render_message_row(
                                 p,
@@ -1070,8 +1120,49 @@ impl YukiDesktopApp {
                                 &self.image_cache,
                                 is_active,
                                 if is_active { live_status.as_deref() } else { None },
+                                active_worker_icon,
+                                &active_bot_name,
                             )
-                        })),
+                        }))
+                        .when_some(worker_live_status, |el, (icon_key, step_txt)| {
+                            let bot_col = icon_color(icon_key, p.is_dark);
+                            el.child(
+                                div()
+                                    .id("worker-live-thinking-row")
+                                    .w_full()
+                                    .max_w(px(860.))
+                                    .mx_auto()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(99.))
+                                            .bg(p.card_bg)
+                                            .border_1()
+                                            .border_color(Hsla::from(bot_col).opacity(0.65))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(bot_vector_badge_animated(
+                                                "worker-live-think-icon",
+                                                icon_key,
+                                                22.0,
+                                                p.is_dark,
+                                                true,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(bot_col)
+                                                    .child(step_txt),
+                                            ),
+                                    ),
+                            )
+                        }),
                 )
                 .into_any_element()
         };
@@ -1095,9 +1186,14 @@ impl YukiDesktopApp {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .when(self.is_streaming, |el| {
-                        el.child(progress_sweep_bar("chat-stream-sweep", p.accent))
-                    })
+                    .when(
+                        self.is_current_streaming()
+                            || active_bot
+                                .as_ref()
+                                .map(|b| b.kind == "worker" && b.bot_status == "running")
+                                .unwrap_or(false),
+                        |el| el.child(progress_sweep_bar("chat-stream-sweep", p.accent)),
+                    )
                     .when_some(self.attached_preview.clone(), |el, prev| {
                         let lbl = self
                             .attached_image
@@ -1145,7 +1241,7 @@ impl YukiDesktopApp {
                             .items_center()
                             .gap_2()
                             .child(div().flex_1().child(Input::new(&self.chat_input)))
-                            .when(self.is_streaming, |el| {
+                            .when(self.is_current_streaming(), |el| {
                                 el.child(
                                     Button::new("chat-stop-btn")
                                         .ghost()
@@ -2451,6 +2547,8 @@ fn render_message_row(
     image_cache: &HashMap<String, Arc<gpui_kit::Image>>,
     is_active_stream: bool,
     live_status: Option<&str>,
+    worker_icon_key: Option<&'static str>,
+    bot_name: &str,
 ) -> AnyElement {
     let is_user = m.role == "user";
     let cached_img = m
@@ -2500,6 +2598,13 @@ fn render_message_row(
     }
 
     let status_pill: Option<AnyElement> = if let Some(live) = live_status {
+        let pill_col = worker_icon_key
+            .map(|k| icon_color(k, p.is_dark))
+            .unwrap_or(p.accent);
+        let pill_icon = match worker_icon_key {
+            Some(k) => bot_vector_badge_animated(("think-bot", idx), k, 22.0, p.is_dark, true),
+            None => snowflake_emblem(("think-snow", idx), 20.0, p.ink, p.accent, p.card_bg, true),
+        };
         Some(
             div()
                 .mb_2()
@@ -2508,28 +2613,25 @@ fn render_message_row(
                 .rounded(px(99.))
                 .bg(p.card_bg)
                 .border_1()
-                .border_color(Hsla::from(p.accent))
+                .border_color(Hsla::from(pill_col))
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(snowflake_emblem(
-                    ("think-snow", idx),
-                    20.0,
-                    p.ink,
-                    p.accent,
-                    p.card_bg,
-                    true,
-                ))
+                .child(pill_icon)
                 .child(
                     div()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.accent)
+                        .text_color(pill_col)
                         .child(live.to_string()),
                 )
                 .into_any_element(),
         )
     } else if let Some(last_ev) = m.tool_events.last() {
+        let done_icon = match worker_icon_key {
+            Some(k) => bot_vector_icon(k, 14.0, p.is_dark),
+            None => snowflake_emblem(("done-snow", idx), 14.0, p.ink_2, p.success, p.window_bg, false),
+        };
         Some(
             div()
                 .mb_2()
@@ -2542,14 +2644,7 @@ fn render_message_row(
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .child(snowflake_emblem(
-                    ("done-snow", idx),
-                    14.0,
-                    p.ink_2,
-                    p.success,
-                    p.window_bg,
-                    false,
-                ))
+                .child(done_icon)
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -2636,24 +2731,21 @@ fn render_message_row(
             );
         }
     } else if is_active_stream && live_status.is_none() {
+        let fb_icon = match worker_icon_key {
+            Some(k) => bot_vector_badge_animated(("think-fb-bot", idx), k, 22.0, p.is_dark, true),
+            None => snowflake_emblem(("think-fallback", idx), 20.0, p.ink, p.accent, p.window_bg, true),
+        };
         col = col.child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(snowflake_emblem(
-                    ("think-fallback", idx),
-                    20.0,
-                    p.ink,
-                    p.accent,
-                    p.window_bg,
-                    true,
-                ))
+                .child(fb_icon)
                 .child(
                     div()
                         .text_size(px(12.5))
                         .text_color(p.ink_2)
-                        .child("Yuki 正在思考…"),
+                        .child(format!("{bot_name} 正在思考…")),
                 ),
         );
     }

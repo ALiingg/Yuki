@@ -294,7 +294,7 @@ fun ChatScreen(
                         items(state.conversations, key = { it.id }) { conv ->
                             val selected = conv.id == state.currentConversationId
                             val isMaster = conv.kind == "master"
-                            val isRunning = conv.botStatus == "running"
+                            val isRunning = conv.botStatus == "running" || (conv.id in state.streamingConvIds)
                             val roleLine = conv.roleDesc.ifBlank {
                                 if (isMaster) "主脑 · 总控与陪伴" else "专属执行助手"
                             }
@@ -314,7 +314,8 @@ fun ChatScreen(
                                 BotVectorBadge(
                                     iconKey = iconKey,
                                     badgeSize = 34.dp,
-                                    highlighted = isMaster || isRunning
+                                    highlighted = isMaster || isRunning,
+                                    running = isRunning
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
@@ -571,6 +572,24 @@ fun ChatScreen(
                         onStartVoice = { toggleVoiceMode() }
                     )
                 } else {
+                    val activeBot = state.conversations.firstOrNull { it.id == state.currentConversationId }
+                    val activeBotIconKey = if (activeBot == null || activeBot.kind == "master") {
+                        "snowflake"
+                    } else {
+                        resolveBotIconKey(activeBot.avatar, activeBot.roleDesc, activeBot.title)
+                    }
+                    val workerLiveStatus: String? = if (!state.isStreaming && activeBot?.kind == "worker") {
+                        val runningTask = state.subagentTasks.firstOrNull { t ->
+                            t.status == "running" && activeBot.sessionId.isNotBlank() && t.sessionId == activeBot.sessionId
+                        }
+                        when {
+                            runningTask != null -> runningTask.progressText.ifBlank { "${activeBot.title} 正在思考与执行…" }
+                            activeBot.botStatus == "running" -> "${activeBot.title} 正在思考与执行…"
+                            else -> null
+                        }
+                    } else {
+                        null
+                    }
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
@@ -586,9 +605,19 @@ fun ChatScreen(
                                 isActiveStream = isActiveStream,
                                 streamingTextFlow = if (isActiveStream) viewModel.streamingText else null,
                                 liveStatus = if (isActiveStream) state.liveStatus else null,
+                                botIconKey = activeBotIconKey,
                                 onCopy = { text -> clipboard.setText(AnnotatedString(text)) },
                                 onSpeak = { text -> onSpeakText(text) }
                             )
+                        }
+                        if (workerLiveStatus != null) {
+                            item(key = "worker_live_thinking") {
+                                ShimmerStatusPill(
+                                    text = workerLiveStatus,
+                                    isLive = true,
+                                    iconKey = activeBotIconKey
+                                )
+                            }
                         }
                         item(key = "bottom_anchor") {
                             Spacer(Modifier.height(14.dp))
@@ -796,6 +825,7 @@ private fun MessageBubble(
     isActiveStream: Boolean,
     streamingTextFlow: StateFlow<String>?,
     liveStatus: String?,
+    botIconKey: String = "snowflake",
     onCopy: (String) -> Unit,
     onSpeak: (String) -> Unit
 ) {
@@ -814,7 +844,7 @@ private fun MessageBubble(
         if (!isUser && (message.toolEvents.isNotEmpty() || liveStatus != null)) {
             val statusToShow = liveStatus ?: message.toolEvents.lastOrNull()
             if (!statusToShow.isNullOrBlank()) {
-                ShimmerStatusPill(text = statusToShow, isLive = liveStatus != null)
+                ShimmerStatusPill(text = statusToShow, isLive = liveStatus != null, iconKey = botIconKey)
             }
         }
 
