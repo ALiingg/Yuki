@@ -147,6 +147,8 @@ async def steer_active_turn(
         role="user",
         content=display_content,
         image_url=stored_img_url,
+        sender_id="user",
+        sender_name="你",
     )
     return {
         "steered": True,

@@ -532,6 +532,8 @@ async def stream_codex_turn(
     turn_ready = asyncio.Event()
     deltas: list[str] = []
     final_agent_text = ""
+    commentary_item_ids: set[str] = set()
+    last_commentary_text = ""
 
     async def steer_pump_loop() -> None:
         if steer_queue is None:
@@ -674,6 +676,9 @@ async def stream_codex_turn(
                 continue
 
             if method == "item/agentMessage/delta":
+                item_id = str(params.get("itemId") or "")
+                if item_id and item_id in commentary_item_ids:
+                    continue
                 d = str(params.get("delta") or "")
                 if d:
                     deltas.append(d)
@@ -682,14 +687,19 @@ async def stream_codex_turn(
             elif method == "item/started":
                 item = params.get("item") or {}
                 itype = str(item.get("type") or "")
-                # Insert a clean paragraph break when Codex starts a new agentMessage
-                # after intermediate commentary/tool calls so paragraphs never glue together!
-                if itype == "agentMessage" and deltas:
-                    tail_txt = "".join(deltas[-4:])
-                    if tail_txt and not tail_txt.endswith("\n\n"):
-                        sep = "\n" if tail_txt.endswith("\n") else "\n\n"
-                        deltas.append(sep)
-                        yield {"type": "delta", "text": sep}
+                if itype == "agentMessage":
+                    item_id = str(item.get("id") or "")
+                    phase = str(item.get("phase") or "").strip().lower()
+                    if phase == "commentary" and item_id:
+                        commentary_item_ids.add(item_id)
+                        continue
+                    # Insert a clean paragraph break when Codex starts a new answer agentMessage
+                    if deltas:
+                        tail_txt = "".join(deltas[-4:])
+                        if tail_txt and not tail_txt.endswith("\n\n"):
+                            sep = "\n" if tail_txt.endswith("\n") else "\n\n"
+                            deltas.append(sep)
+                            yield {"type": "delta", "text": sep}
                 trace_line = _format_codex_item_trace(item)
                 if trace_line:
                     yield {"type": "status", "text": trace_line}
@@ -698,8 +708,14 @@ async def stream_codex_turn(
                 item = params.get("item") or {}
                 itype = str(item.get("type") or "")
                 if itype == "agentMessage":
-                    txt = str(item.get("text") or "")
-                    if txt:
+                    item_id = str(item.get("id") or "")
+                    phase = str(item.get("phase") or "").strip().lower()
+                    txt = str(item.get("text") or "").strip()
+                    if phase == "commentary" or (item_id and item_id in commentary_item_ids):
+                        if txt:
+                            last_commentary_text = txt
+                            yield {"type": "status", "text": _one_line(txt, 110)}
+                    elif txt:
                         final_agent_text = txt
                         if not deltas:
                             deltas.append(txt)
@@ -729,7 +745,7 @@ async def stream_codex_turn(
                     return
                 break
 
-        full_text = "".join(deltas).strip() or final_agent_text.strip()
+        full_text = "".join(deltas).strip() or final_agent_text.strip() or last_commentary_text.strip()
         yield {"type": "done", "text": full_text, "thread_id": active_tid}
 
     except asyncio.CancelledError:

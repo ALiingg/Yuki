@@ -83,24 +83,73 @@ def _parse_mentions(text: str, members: list[dict[str, Any]]) -> tuple[bool, lis
     return False, [b for _, b in found_positions]
 
 
+def _specialist_domain_keywords(bot: dict[str, Any]) -> list[str]:
+    """Build domain keywords for a specialist bot from its title, role_desc, and session_id."""
+    hay = f"{bot.get('title', '')} {bot.get('role_desc', '')} {bot.get('session_id', '')}".lower()
+    kws = [t for t in re.split(r"[\s·/、,，_-]+", hay) if len(t) >= 2]
+    if "senmaas" in hay or "告警" in hay or "监控" in hay:
+        kws.extend([
+            "senmaas", "归档", "oss", "告警", "prometheus", "mysql", "pod", "k8s",
+            "账号池", "额度", "出网", "流量", "生产", "回读", "401", "503",
+        ])
+    if "10400" in hay or "管家" in hay or "宿主机" in hay:
+        kws.extend([
+            "10400", "宿主机", "docker", "容器", "镜像", "registry", "yuki-backend",
+            "searxng", "cloudflared",
+        ])
+    if "旅行" in hay or "魁北克" in hay or "trip" in hay:
+        kws.extend(["旅行", "行程", "酒店", "机票", "景点", "餐厅", "攻略", "魁北克", "蒙特利尔"])
+    return list(dict.fromkeys(kws))
+
+
 def _pick_best_initial_speaker(
-    user_message: str, members: list[dict[str, Any]]
+    user_message: str,
+    members: list[dict[str, Any]],
+    recent_messages: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Pick Yuki master if present; otherwise match specialist role/title keywords."""
+    """Pick the most natural responder when user didn't explicitly `@` anyone:
+    1. If user explicitly asks for master/coordination/everyone -> master Yuki.
+    2. If message clearly matches a specialist's domain keywords -> that specialist directly.
+    3. If this is a natural follow-up within 15 min to the last specialist who spoke -> keep talking to them!
+    4. Fallback -> master Yuki (or first member).
+    """
     master = next((m for m in members if m.get("kind") == "master"), None)
-    if master:
+    specialists = [m for m in members if m.get("kind") != "master"]
+    low = (user_message or "").strip().lower()
+
+    # 1. Explicit master/coordination cues
+    if master and any(k in low for k in ("yuki", "总结", "你们", "大家", "协调", "拉人", "安排一下")):
         return master
-    low = (user_message or "").lower()
-    best_bot = members[0]
-    best_score = -1
-    for m in members:
-        hay = f"{m.get('title', '')} {m.get('role_desc', '')} {m.get('session_id', '')}".lower()
-        tokens = [t for t in re.split(r"[\s·/、,，_-]+", hay) if len(t) >= 2]
-        score = sum(1 for t in tokens if t in low)
-        if score > best_score:
-            best_score = score
-            best_bot = m
-    return best_bot
+
+    # 2. Domain keyword match against specialists
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for sp in specialists:
+        kws = _specialist_domain_keywords(sp)
+        score = sum(2 if k in (sp.get("title", "").lower(), sp.get("session_id", "").lower()) else 1 for k in kws if k in low)
+        scored.append((score, sp))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    if scored and scored[0][0] > 0:
+        if len(scored) == 1 or scored[0][0] > scored[1][0]:
+            return scored[0][1]
+
+    # 3. Conversation continuity: follow-up right after a specialist spoke (within 15 min)
+    if recent_messages and specialists:
+        spec_by_id = {sp["id"]: sp for sp in specialists}
+        last_ai = next((m for m in reversed(recent_messages) if m.get("role") == "assistant"), None)
+        if last_ai and last_ai.get("sender_id") in spec_by_id:
+            created = str(last_ai.get("created_at") or "")
+            is_recent = True
+            if created:
+                try:
+                    dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                    now_utc = datetime.now(dt.tzinfo)
+                    is_recent = (now_utc - dt).total_seconds() <= 900
+                except Exception:
+                    is_recent = True
+            if is_recent:
+                return spec_by_id[last_ai["sender_id"]]
+
+    return master or members[0]
 
 
 def _build_incremental_transcript(
@@ -177,12 +226,17 @@ def _build_member_developer_instructions(
         f"\n\n【你当前所在群聊】\n"
         f"- 群名称：{group_title}（模式：{'圆桌讨论' if group_mode == 'roundtable' else '智能调度'}）\n"
         f"- 群成员名单：\n{roster_text}\n\n"
-        f"【群聊协作规范（务必遵守）】\n"
-        f"1. 你代表「{bot_name}（{bot_role}）」发言，不需要在正文开头重复写自己的名字前缀（前端会展示你的头像与名字）。\n"
-        f"2. 严禁无意义客套（如“收到”“好的谢谢”“赞同楼上”）。只输出有信息量、可执行或有独特视角的观点与结果。\n"
-        f"3. 接力点名机制：只有当你确实需要群内某位特定队友继续查证、执行或补充专业意见时，才在回复末尾明确写出 `@队友名字`（例如 `@Haru 请顺便核对下最近1小时日志`）；如果问题已经完整回答，**千万不要**随意 `@` 队友，以免刷屏。\n"
-        f"4. 如果你是主脑 Yuki：遇到简单问题直接答完即可；遇到明确属于某位成员职责的任务，简短定调后 `@对方名字` 把任务交给 TA，让用户在群里直接看到 TA 干活。\n"
-        f"5. 你拥有完整工具权限（原生终端/文件/联网 + `yuki_swarm` MCP 记忆/黑板/PC桥接/SenMaaS 工具），需要实查时直接动手。"
+        f"【重要权限与边界声明（必读）】\n"
+        f"- 这是**用户本人的私有 Yuki App 内部作战群**（里面只有用户本人与你自己的机器人小队，不是外部钉钉群，也不是 Prometheus 自动告警）。\n"
+        f"- 记忆中关于「告警只读 / 钉钉群只读」的限制仅适用于无人值守告警与外部群，**不适用于本私有 App 群里用户本人的直接明确授权**。\n"
+        f"- 当用户本人在本群明确拍板或指令执行（如“好的按你说的做 @Haru”）时，负责该领域的成员应按工程规范做好前置核验/备份后**直接在本群动手完成并汇报结果**，严禁以“本群只有只读权限”为由推诿、踢皮球或让用户切去私聊！\n"
+        f"- **严禁对已经在群里的成员调用 `delegate_task` 或循环查 `subagent_status` 绕回私聊！** 需要群里队友配合时，直接在回复末尾 `@对方名字` 把话筒递给 TA，让 TA 当场在本群里干活。\n\n"
+        f"【群聊沟通风格（像 Slack / 微信团队群里的真人队友）】\n"
+        f"1. 你代表「{bot_name}（{bot_role}）」发言，正文开头不要写自己的名字前缀（前端会展示你的头像与名字）。\n"
+        f"2. **说人话、短平快、直给结论与关键数字**：日常追问 2~5 句话说清楚即可；除非用户要求完整巡检或对比方案，否则不要动辄甩一堆大标题和长表格，更不要复述刚才队友已经说过的内容。\n"
+        f"3. 严禁无意义客套（“收到”“好的谢谢”“赞同楼上”）。工具调用前的“我先查一下…”过渡句也尽量省略，直接调工具拿完结果再一次性输出干净回复。\n"
+        f"4. 接力规则：只有确实需要另一位群成员继续动手或补充专业观点时，才在末尾写 `@队友名字`；问题已经回答完就别随便 `@` 别人。\n"
+        f"5. 主脑 Yuki 在群里负责统筹与拍板：遇到明显属于某位群成员职责的查询/运维（如 Haru 负责 SenMaaS、Vera 负责 10400），**不要自己越俎代庖去跑对应运维命令**，直接简短一句 `@对方名字` 交给专人处理。"
     )
     return base_persona + core_block + rules
 
@@ -669,11 +723,17 @@ async def stream_group_chat_turn(
                     else "【用户并发点名】用户同时 @ 了多位成员，请聚焦属于你职责的那一部分，简洁高效输出。"
                 )
             else:
-                host = _pick_best_initial_speaker(user_message, members)
+                recent_hist = database.list_messages(group_id, limit=12)
+                host = _pick_best_initial_speaker(user_message, members, recent_messages=recent_hist)
                 initial_wave = [host]
-                wave_hint = (
-                    "【智能调度群聊】用户未点名特定成员。若问题简单可直接回答完；若需要某位专职成员查证或执行，可简短说明后在末尾 `@对方名字` 交给 TA。"
-                )
+                if host.get("kind") == "master":
+                    wave_hint = (
+                        "【智能调度群聊】用户未点名特定成员。若问题简单直接简洁回答；若明显属于群内某位专职成员的职责，不要自己越权跑运维工具，直接简短说明并 `@对方名字` 交给 TA。"
+                    )
+                else:
+                    wave_hint = (
+                        "【智能路由】系统根据话题职责/连续对话把用户的问题直接交给了你。请直接、简洁地回答或动手处理；无需多余客套，也不用再转给 Yuki 除非确实需要跨人协调。"
+                    )
 
             current_wave = initial_wave
             for hop in range(MAX_AUTO_HOPS + 1):
