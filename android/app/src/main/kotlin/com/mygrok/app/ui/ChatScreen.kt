@@ -136,6 +136,7 @@ import com.mygrok.app.ui.theme.GrokSurfaceElevated
 import com.mygrok.app.ui.theme.GrokTextPrimary
 import com.mygrok.app.ui.theme.GrokTextSecondary
 import com.mygrok.app.ui.theme.GrokUserBubble
+import com.mygrok.app.notify.YukiNotifier
 import com.mygrok.app.update.AppUpdater
 import com.mygrok.app.update.UpdateState
 import com.mygrok.app.voice.ContinuousVoiceController
@@ -695,6 +696,7 @@ fun ChatScreen(
             connectionMessage = state.connectionMessage,
             updateState = state.updateState,
             onTest = { viewModel.testConnection(it) },
+            onTestNotification = { viewModel.sendTestNotification() },
             onCheckUpdate = { viewModel.checkForUpdates(silent = false) },
             onInstallUpdate = { viewModel.downloadAndInstallUpdate() },
             onDismiss = {
@@ -1336,23 +1338,30 @@ private fun SettingsDialog(
     connectionMessage: String?,
     updateState: UpdateState,
     onTest: (AppSettings) -> Unit,
+    onTestNotification: () -> Unit,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: () -> Unit,
     onDismiss: () -> Unit,
     onSave: (AppSettings) -> Unit
 ) {
+    val ctx = LocalContext.current
     var serverUrl by remember { mutableStateOf(current.serverUrl) }
     var authToken by remember { mutableStateOf(current.authToken) }
     var modelOverride by remember { mutableStateOf(current.modelOverride) }
     var autoSpeak by remember { mutableStateOf(current.autoSpeak) }
     var targetFps by remember { mutableStateOf(current.targetFps) }
+    var backgroundPush by remember { mutableStateOf(current.backgroundPushEnabled) }
+    val notifEnabled = YukiNotifier.hasNotificationPermission(ctx)
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = GrokSurface,
         title = { Text("后端与模型设置", color = GrokTextPrimary, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 OutlinedTextField(
                     value = serverUrl,
                     onValueChange = { serverUrl = it },
@@ -1381,6 +1390,41 @@ private fun SettingsDialog(
                 ) {
                     Text("文字聊天时也自动语音播报", color = GrokTextPrimary, fontSize = 14.sp)
                     Switch(checked = autoSpeak, onCheckedChange = { autoSpeak = it })
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("后台实时推送保活（锁屏秒收）", color = GrokTextPrimary, fontSize = 14.sp)
+                        Text(
+                            if (notifEnabled) "通知权限已开启 · 小米/澎湃建议同时开启自启动与悬浮通知"
+                            else "⚠️ 系统通知权限未开启，请点下方按钮去授权",
+                            color = if (notifEnabled) GrokTextSecondary else GrokDanger,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(checked = backgroundPush, onCheckedChange = { backgroundPush = it })
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onTestNotification,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                    ) {
+                        Text("发送测试通知", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { YukiNotifier.openSystemNotificationSettings(ctx) },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                    ) {
+                        Text("系统通知设置", fontSize = 12.sp)
+                    }
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("刷新率适配 (FPS)", color = GrokTextSecondary, fontSize = 12.sp)
@@ -1484,7 +1528,8 @@ private fun SettingsDialog(
                             authToken = authToken,
                             modelOverride = modelOverride,
                             autoSpeak = autoSpeak,
-                            targetFps = targetFps
+                            targetFps = targetFps,
+                            backgroundPushEnabled = backgroundPush
                         )
                     )
                 },

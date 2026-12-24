@@ -132,7 +132,14 @@ def start_detached_chat_turn(
     async def _run() -> None:
         current_key = initial_key
         published_start = False
+        worker = None
         try:
+            if from_dingtalk and conversation_id:
+                info = database.get_conversation(conversation_id)
+                if info and info.get("session_id") == "senmaas-ops":
+                    worker = database.update_conversation(conversation_id, bot_status="running")
+                    event_bus.publish("bot_updated", {"bot": worker})
+
             gen = stream_chat_turn(
                 database=database,
                 conversation_id=conversation_id,
@@ -208,12 +215,27 @@ def start_detached_chat_turn(
                 elif ev_name == "done":
                     saved_msg = payload.get("message")
                     if turn.conversation_id:
+                        reply_notif = None
+                        reply_txt = str((saved_msg or {}).get("content") or turn.content or "").strip()
+                        if reply_txt:
+                            try:
+                                conv_info = database.get_conversation(turn.conversation_id) or {}
+                                bot_title = str(conv_info.get("title") or "Yuki").strip() or "Yuki"
+                                reply_notif = database.add_notification(
+                                    title=f"{bot_title} 回复了你",
+                                    body=reply_txt[:240],
+                                    kind="reply",
+                                    conversation_id=turn.conversation_id,
+                                )
+                            except Exception:
+                                reply_notif = None
                         event_bus.publish(
                             "turn_done",
                             {
                                 "conversation_id": turn.conversation_id,
                                 "message_id": message_id,
                                 "message": saved_msg,
+                                "notification": reply_notif,
                             },
                         )
                 elif ev_name == "error":
@@ -273,6 +295,12 @@ def start_detached_chat_turn(
             _fanout(turn, None)
             if _ACTIVE_TURNS.get(current_key) is turn:
                 _ACTIVE_TURNS.pop(current_key, None)
+                if worker:
+                    from .subagents import get_subagent_status_snapshot
+                    session = get_subagent_status_snapshot(database, session_id="senmaas-ops").get("session") or {}
+                    if not session.get("active_task_id"):
+                        info = database.update_conversation(current_key, bot_status="idle")
+                        event_bus.publish("bot_updated", {"bot": info})
 
     turn.task = asyncio.create_task(_run())
     return turn, q
@@ -285,7 +313,14 @@ async def stream_detached_response(
     """Yield SSE frames to an HTTP client without cancelling `turn.task` on disconnect."""
     try:
         while True:
-            frame = await queue.get()
+            try:
+                frame = await asyncio.wait_for(queue.get(), timeout=12.0)
+            except asyncio.TimeoutError:
+                if turn.done:
+                    break
+                # Keep mobile Wi-Fi/5G & proxy connections alive during long tool/SSH calls
+                yield ": keepalive\n\n"
+                continue
             if frame is None:
                 break
             yield frame

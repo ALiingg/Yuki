@@ -101,7 +101,8 @@ data class AppSettings(
     val personaId: String = "grok",
     val enableSearch: Boolean = true,
     val autoSpeak: Boolean = false,
-    val targetFps: Int = 120
+    val targetFps: Int = 120,
+    val backgroundPushEnabled: Boolean = true
 )
 
 sealed interface StreamEvent {
@@ -120,7 +121,8 @@ sealed interface BackgroundEvent {
     data class TaskDone(
         val task: SubagentTaskItem,
         val message: MessageItem?,
-        val spokenSummary: String
+        val spokenSummary: String,
+        val notification: NotificationItem? = null
     ) : BackgroundEvent
     data class TaskFailed(val task: SubagentTaskItem, val error: String) : BackgroundEvent
     data class ProactiveMessage(
@@ -142,7 +144,8 @@ sealed interface BackgroundEvent {
     data class TurnDone(
         val conversationId: String,
         val messageId: String,
-        val message: MessageItem?
+        val message: MessageItem?,
+        val notification: NotificationItem? = null
     ) : BackgroundEvent
 }
 

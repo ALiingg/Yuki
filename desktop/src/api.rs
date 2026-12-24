@@ -338,6 +338,8 @@ impl YukiClient {
             .expect("reqwest client");
         let sse_http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(40))
+            .tcp_keepalive(Some(Duration::from_secs(20)))
             .build()
             .expect("reqwest sse client");
         Self { http, sse_http }

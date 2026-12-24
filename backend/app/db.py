@@ -470,10 +470,15 @@ class Database:
         }
 
     def list_notifications(
-        self, unread_only: bool = False, limit: int = 30
+        self, unread_only: bool = False, limit: int = 30, since: str | None = None
     ) -> list[dict[str, Any]]:
         with self.connect() as conn:
-            if unread_only:
+            if since and since.strip():
+                rows = conn.execute(
+                    "SELECT * FROM notifications WHERE created_at > ? ORDER BY created_at ASC LIMIT ?",
+                    (since.strip(), limit),
+                ).fetchall()
+            elif unread_only:
                 rows = conn.execute(
                     "SELECT * FROM notifications WHERE is_read = 0 ORDER BY created_at DESC LIMIT ?",
                     (limit,),

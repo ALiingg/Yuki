@@ -29,13 +29,28 @@ class MyGrokApi {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
+    // Dedicated SSE chat stream client: backend emits `: keepalive` every 12s,
+    // so 40s silence means a dead Wi-Fi/5G socket and triggers automatic recovery.
+    private val streamClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(40, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    // Background /api/events SSE client: backend emits `: keepalive` every 12s,
+    // so 35s readTimeout detects dead mobile sockets instead of hanging forever.
     private val eventClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -252,6 +267,38 @@ class MyGrokApi {
             }
         }
 
+    suspend fun listRecentNotifications(settings: AppSettings, limit: Int = 10): List<NotificationItem> =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/notifications?limit=$limit")
+                .withAuth(settings)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+                json.decodeFromString(body)
+            }
+        }
+
+    suspend fun listNotificationsSince(
+        settings: AppSettings,
+        since: String,
+        limit: Int = 20
+    ): List<NotificationItem> = withContext(Dispatchers.IO) {
+        val enc = java.net.URLEncoder.encode(since, "UTF-8")
+        val req = Request.Builder()
+            .url("${baseUrl(settings)}/api/notifications?since=$enc&limit=$limit")
+            .withAuth(settings)
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+            json.decodeFromString(body)
+        }
+    }
+
     suspend fun listActiveTurns(settings: AppSettings): List<ActiveTurnItem> =
         withContext(Dispatchers.IO) {
             val req = Request.Builder()
@@ -337,8 +384,13 @@ class MyGrokApi {
                                             json.decodeFromJsonElement(MessageItem.serializer(), it)
                                         }.getOrNull()
                                     }
+                                    val notif = obj["notification"]?.let {
+                                        runCatching {
+                                            json.decodeFromJsonElement(NotificationItem.serializer(), it)
+                                        }.getOrNull()
+                                    }
                                     val summary = obj["spoken_summary"]?.jsonPrimitive?.content.orEmpty()
-                                    if (task != null) emit(BackgroundEvent.TaskDone(task, msg, summary))
+                                    if (task != null) emit(BackgroundEvent.TaskDone(task, msg, summary, notif))
                                 }
                                 "task_failed" -> {
                                     val task = obj["task"]?.let {
@@ -395,8 +447,13 @@ class MyGrokApi {
                                             json.decodeFromJsonElement(MessageItem.serializer(), it)
                                         }.getOrNull()
                                     }
+                                    val notif = obj["notification"]?.let {
+                                        runCatching {
+                                            json.decodeFromJsonElement(NotificationItem.serializer(), it)
+                                        }.getOrNull()
+                                    }
                                     if (cid.isNotBlank()) {
-                                        emit(BackgroundEvent.TurnDone(cid, mid, msg))
+                                        emit(BackgroundEvent.TurnDone(cid, mid, msg, notif))
                                     }
                                 }
                             }
@@ -471,7 +528,7 @@ class MyGrokApi {
             .post(payload.toRequestBody(jsonMediaType))
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        streamClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 val errBody = resp.body?.string().orEmpty()
                 emit(StreamEvent.Error("服务器返回 HTTP ${resp.code}: $errBody"))

@@ -1,0 +1,18 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFF">
+    <!-- Crisp monochrome snowflake icon for Android status bar & heads-up notifications -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12,2 L12,22 M3.34,7 L20.66,17 M20.66,7 L3.34,17 M9.5,4.5 L12,7 L14.5,4.5 M9.5,19.5 L12,17 L14.5,19.5 M4.8,10.2 L7.8,9.5 L6.8,6.6 M19.2,13.8 L16.2,14.5 L17.2,17.4 M17.2,6.6 L16.2,9.5 L19.2,10.2 M6.8,17.4 L7.8,14.5 L4.8,13.8" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,10.2 A1.8,1.8 0 1,1 11.99,10.2 Z" />
+</vector>

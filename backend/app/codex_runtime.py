@@ -19,6 +19,7 @@ import secrets
 import shutil
 import subprocess
 import uuid
+from collections import deque
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
@@ -405,6 +406,21 @@ async def stream_codex_turn(
     req_seq = 0
     pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
     notif_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    stderr_ring: deque[str] = deque(maxlen=60)
+
+    async def stderr_reader_loop() -> None:
+        if not proc.stderr:
+            return
+        try:
+            while True:
+                raw = await proc.stderr.readline()
+                if not raw:
+                    break
+                line = _strip_ansi(raw.decode("utf-8", errors="replace")).strip()
+                if line:
+                    stderr_ring.append(line[:400])
+        except Exception:
+            pass
 
     async def send_json(obj: dict[str, Any]) -> None:
         line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
@@ -469,6 +485,7 @@ async def stream_codex_turn(
             await notif_queue.put(None)
 
     reader_task = asyncio.create_task(reader_loop())
+    stderr_task = asyncio.create_task(stderr_reader_loop())
     active_tid = (thread_id or "").strip()
     active_turn_id = ""
     deltas: list[str] = []
@@ -609,17 +626,12 @@ async def stream_codex_turn(
                 pass
         raise
     except Exception as exc:
-        stderr_hint = ""
-        if proc.stderr:
-            try:
-                err_bytes = await asyncio.wait_for(proc.stderr.read(2048), timeout=0.5)
-                stderr_hint = _strip_ansi(err_bytes.decode("utf-8", errors="replace")).strip()
-            except Exception:
-                pass
-        detail = f"{exc}" + (f" | {stderr_hint[:200]}" if stderr_hint else "")
+        stderr_hint = " | ".join(list(stderr_ring)[-4:])
+        detail = f"{exc}" + (f" | {stderr_hint[:240]}" if stderr_hint else "")
         yield {"type": "error", "message": f"Codex 运行异常：{detail}"}
     finally:
         reader_task.cancel()
+        stderr_task.cancel()
         if proc.returncode is None:
             try:
                 proc.terminate()

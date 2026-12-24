@@ -1220,11 +1220,23 @@ async def _run_subagent_worker(
                     message_id=takeover_msg_id,
                 )
 
+            task_notif = None
+            try:
+                task_notif = database.add_notification(
+                    title=f"{bot_label} 已完成：{title}",
+                    body=(spoken_body or f"后台任务「{title}」已完成")[:240],
+                    kind="task_done",
+                    conversation_id=conversation_id,
+                )
+            except Exception:
+                task_notif = None
+
             event_bus.publish(
                 "task_done",
                 {
                     "task": completed_task,
                     "message": saved_msg,
+                    "notification": task_notif,
                     "spoken_summary": f"刚才交给{bot_label}处理的{title}已经完成了。{spoken_body[:90]}",
                 },
             )
@@ -1256,6 +1268,15 @@ async def _run_subagent_worker(
                 progress_text=f"执行失败（{session_id}）：{exc}",
                 result=str(exc),
             )
+            try:
+                database.add_notification(
+                    title=f"后台任务失败：{title}",
+                    body=str(exc)[:220],
+                    kind="task_failed",
+                    conversation_id=conversation_id,
+                )
+            except Exception:
+                pass
             event_bus.publish("task_failed", {"task": failed_task, "error": str(exc)})
         finally:
             _RUNNING_TASKS.pop(task_id, None)
@@ -1480,7 +1501,7 @@ async def sse_event_stream() -> AsyncGenerator[str, None]:
         yield f"event: connected\ndata: {json.dumps({'ok': True})}\n\n"
         while True:
             try:
-                event_name, payload = await asyncio.wait_for(queue.get(), timeout=20.0)
+                event_name, payload = await asyncio.wait_for(queue.get(), timeout=12.0)
                 yield f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
             except asyncio.TimeoutError:
                 yield ": keepalive\n\n"

@@ -60,6 +60,13 @@ async def lifespan(_app: FastAPI):
     workspace.ensure_initialized()
     db.fail_orphaned_running_tasks()
     start_scheduler()
+    import subprocess, sys
+    bridge = Path('/app/project/workspace/senmaas-monitor/ding_alert.py')
+    folder = Path('/app/data/haru-ding')
+    if bridge.is_file() and (folder/'client.json').is_file() and (folder/'autostart').is_file():
+        with (folder/'run.log').open('a') as output:
+            subprocess.Popen([sys.executable, str(bridge)], cwd=bridge.parent,
+                             stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         yield
     finally:
@@ -812,9 +819,9 @@ async def trigger_schedule_now(sched_id: str) -> dict[str, Any]:
 
 @app.get("/api/notifications", dependencies=[Depends(verify_auth)])
 async def list_notifications(
-    unread_only: bool = False, limit: int = 30
+    unread_only: bool = False, limit: int = 30, since: str | None = None
 ) -> list[dict[str, Any]]:
-    return db.list_notifications(unread_only=unread_only, limit=limit)
+    return db.list_notifications(unread_only=unread_only, limit=limit, since=since)
 
 
 @app.post("/api/notifications/read", dependencies=[Depends(verify_auth)])

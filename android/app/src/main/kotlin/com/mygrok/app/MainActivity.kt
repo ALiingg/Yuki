@@ -1,6 +1,7 @@
 package com.mygrok.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -18,6 +19,7 @@ import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import com.mygrok.app.notify.YukiNotifier
 import com.mygrok.app.notify.YukiPollWorker
+import com.mygrok.app.notify.YukiPushService
 import com.mygrok.app.ui.ChatScreen
 import com.mygrok.app.ui.ChatViewModel
 import com.mygrok.app.ui.theme.MyGrokTheme
@@ -32,7 +34,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { _ -> }
+    ) { _ ->
+        YukiPushService.syncState(this)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -40,8 +44,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
-        YukiNotifier.ensureChannel(this)
+        YukiNotifier.ensureChannels(this)
         YukiPollWorker.schedule(this)
+        YukiPushService.syncState(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
@@ -49,6 +54,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+        handleNotificationIntent(intent)
 
         voiceController = ContinuousVoiceController(
             context = this,
@@ -90,6 +96,30 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     }
                 )
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        YukiNotifier.isAppInForeground = true
+        viewModel.onAppForegrounded()
+    }
+
+    override fun onPause() {
+        YukiNotifier.isAppInForeground = false
+        super.onPause()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNotificationIntent(intent)
+    }
+
+    private fun handleNotificationIntent(intent: Intent?) {
+        val convId = intent?.getStringExtra(YukiNotifier.EXTRA_CONVERSATION_ID).orEmpty()
+        if (convId.isNotBlank()) {
+            viewModel.selectConversationById(convId)
         }
     }
 
