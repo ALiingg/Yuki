@@ -1,5 +1,7 @@
 import json
+import math
 import os
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -7,6 +9,54 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.config import settings
+
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ASCII_TOK_RE = re.compile(r"[a-z0-9][a-z0-9_.\-/:]*")
+
+
+def _extract_search_tokens(text: str) -> list[str]:
+    """Extract mixed English/identifier tokens + CJK bigrams for accurate Chinese/English recall."""
+    low = (text or "").lower()
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def _add(tok: str) -> None:
+        if tok and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+
+    for m in _ASCII_TOK_RE.finditer(low):
+        w = m.group(0).strip("._-/:")
+        if len(w) >= 2:
+            _add(w)
+            # Also split dotted/slashed/hyphenated keys (e.g. senmaas.oss_archive -> senmaas, oss, archive)
+            for sub in re.split(r"[._\-/:]+", w):
+                if len(sub) >= 2:
+                    _add(sub)
+
+    for m in _CJK_RUN_RE.finditer(low):
+        run = m.group(0)
+        n = len(run)
+        if n == 1:
+            continue
+        if n <= 4:
+            _add(run)
+        for i in range(n - 1):
+            _add(run[i : i + 2])
+    return out
+
+
+def _build_fts_text(
+    title: str, content: str, tags: list[str], memory_key: str = "", category: str = ""
+) -> str:
+    combined = f"{title} {memory_key} {category} {' '.join(tags)} {content}"
+    toks = _extract_search_tokens(combined)
+    return " ".join(toks)
+
+
+def _normalize_memory_key(key: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9_.\-\u4e00-\u9fff]+", "_", (key or "").strip().lower())
+    return s.strip("_.")[:96]
 
 
 def _utc_now() -> str:
@@ -72,6 +122,9 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS memories (
                     id TEXT PRIMARY KEY,
+                    memory_key TEXT NOT NULL DEFAULT '',
+                    scope TEXT NOT NULL DEFAULT 'global',
+                    author_bot TEXT NOT NULL DEFAULT 'Yuki',
                     title TEXT NOT NULL DEFAULT '',
                     category TEXT NOT NULL DEFAULT 'fact',
                     content TEXT NOT NULL,
@@ -79,9 +132,25 @@ class Database:
                     importance INTEGER NOT NULL DEFAULT 3,
                     pinned INTEGER NOT NULL DEFAULT 0,
                     source TEXT NOT NULL DEFAULT 'manual',
+                    access_count INTEGER NOT NULL DEFAULT 0,
+                    last_accessed_at TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS team_events (
+                    id TEXT PRIMARY KEY,
+                    bot_name TEXT NOT NULL DEFAULT 'Yuki',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    project_id TEXT NOT NULL DEFAULT 'general',
+                    kind TEXT NOT NULL DEFAULT 'chat',
+                    summary TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_team_events_created
+                    ON team_events(created_at DESC);
 
                 CREATE TABLE IF NOT EXISTS reminders (
                     id TEXT PRIMARY KEY,
@@ -181,15 +250,55 @@ class Database:
                 for row in conn.execute("PRAGMA table_info(memories)").fetchall()
             }
             migrations = [
+                ("memory_key", "ALTER TABLE memories ADD COLUMN memory_key TEXT NOT NULL DEFAULT ''"),
+                ("scope", "ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'"),
+                ("author_bot", "ALTER TABLE memories ADD COLUMN author_bot TEXT NOT NULL DEFAULT 'Yuki'"),
                 ("title", "ALTER TABLE memories ADD COLUMN title TEXT NOT NULL DEFAULT ''"),
                 ("tags", "ALTER TABLE memories ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'"),
                 ("importance", "ALTER TABLE memories ADD COLUMN importance INTEGER NOT NULL DEFAULT 3"),
                 ("pinned", "ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"),
                 ("source", "ALTER TABLE memories ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'"),
+                ("access_count", "ALTER TABLE memories ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0"),
+                ("last_accessed_at", "ALTER TABLE memories ADD COLUMN last_accessed_at TEXT NOT NULL DEFAULT ''"),
             ]
             for col_name, ddl in migrations:
                 if col_name not in existing_cols:
                     conn.execute(ddl)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_key_scope ON memories(memory_key, scope)"
+            )
+            # SQLite FTS5 virtual table for fast CJK-bigram + English BM25 memory recall
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                        memory_id UNINDEXED,
+                        search_text
+                    );
+                    """
+                )
+                mem_cnt = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+                fts_cnt = conn.execute("SELECT COUNT(*) FROM memories_fts").fetchone()[0]
+                if mem_cnt != fts_cnt:
+                    conn.execute("DELETE FROM memories_fts")
+                    for mr in conn.execute("SELECT * FROM memories").fetchall():
+                        dm = self._deserialize_memory(mr)
+                        conn.execute(
+                            "INSERT INTO memories_fts (memory_id, search_text) VALUES (?, ?)",
+                            (
+                                dm["id"],
+                                _build_fts_text(
+                                    dm["title"],
+                                    dm["content"],
+                                    dm["tags"],
+                                    dm.get("memory_key", ""),
+                                    dm.get("category", ""),
+                                ),
+                            ),
+                        )
+            except Exception:
+                # Graceful fallback if FTS5 extension is unavailable in a minimal SQLite build
+                pass
 
             task_cols = {
                 row["name"]
@@ -724,7 +833,31 @@ class Database:
             d["tags"] = []
         d["pinned"] = bool(d.get("pinned", 0))
         d["importance"] = int(d.get("importance", 3))
+        d["memory_key"] = str(d.get("memory_key") or "")
+        d["scope"] = str(d.get("scope") or "global")
+        d["author_bot"] = str(d.get("author_bot") or "Yuki")
+        d["access_count"] = int(d.get("access_count") or 0)
+        d["last_accessed_at"] = str(d.get("last_accessed_at") or "")
         return d
+
+    def _sync_memory_fts(self, conn: sqlite3.Connection, mem: dict[str, Any]) -> None:
+        try:
+            conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (mem["id"],))
+            conn.execute(
+                "INSERT INTO memories_fts (memory_id, search_text) VALUES (?, ?)",
+                (
+                    mem["id"],
+                    _build_fts_text(
+                        mem["title"],
+                        mem["content"],
+                        mem["tags"],
+                        mem.get("memory_key", ""),
+                        mem.get("category", ""),
+                    ),
+                ),
+            )
+        except Exception:
+            pass
 
     def add_memory(
         self,
@@ -735,30 +868,65 @@ class Database:
         importance: int = 3,
         pinned: bool = False,
         source: str = "manual",
+        memory_key: str = "",
+        scope: str = "global",
+        author_bot: str = "Yuki",
     ) -> dict[str, Any]:
         clean = content.strip()
-        clean_title = title.strip() or clean[:24]
+        clean_title = title.strip() or clean[:28]
         clean_tags = [t.strip() for t in (tags or []) if t.strip()]
+        clean_key = _normalize_memory_key(memory_key)
+        clean_scope = (scope or "global").strip() or "global"
+        clean_author = (author_bot or "Yuki").strip() or "Yuki"
         imp = max(1, min(5, int(importance)))
         pin_int = 1 if pinned else 0
         now = _utc_now()
         with self.connect() as conn:
-            existing = conn.execute(
-                "SELECT * FROM memories WHERE content = ?", (clean,)
-            ).fetchone()
+            existing = None
+            # 1. Mem0-style key-based upsert: overwrite stale value for the same memory_key
+            if clean_key:
+                existing = conn.execute(
+                    "SELECT * FROM memories WHERE memory_key = ? AND scope = ? LIMIT 1",
+                    (clean_key, clean_scope),
+                ).fetchone()
+                if not existing:
+                    existing = conn.execute(
+                        "SELECT * FROM memories WHERE memory_key = ? LIMIT 1",
+                        (clean_key,),
+                    ).fetchone()
+            # 2. Same normalized title + category + scope upsert (prevents duplicate facts with tweaked wording)
+            if not existing and len(clean_title) >= 4:
+                existing = conn.execute(
+                    "SELECT * FROM memories WHERE LOWER(title) = LOWER(?) AND category = ? AND scope = ? LIMIT 1",
+                    (clean_title, category, clean_scope),
+                ).fetchone()
+            # 3. Exact content dedup
+            if not existing:
+                existing = conn.execute(
+                    "SELECT * FROM memories WHERE content = ? LIMIT 1", (clean,)
+                ).fetchone()
+
             if existing:
+                merged_key = clean_key or (existing["memory_key"] or "")
+                merged_pin = 1 if (pin_int or existing["pinned"]) else 0
                 conn.execute(
                     """
                     UPDATE memories
-                    SET title = ?, category = ?, tags = ?, importance = ?, pinned = ?, updated_at = ?
+                    SET memory_key = ?, scope = ?, author_bot = ?, title = ?, content = ?,
+                        category = ?, tags = ?, importance = ?, pinned = ?, source = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (
+                        merged_key,
+                        clean_scope,
+                        clean_author,
                         clean_title,
+                        clean,
                         category,
                         json.dumps(clean_tags, ensure_ascii=False),
-                        imp,
-                        pin_int,
+                        max(imp, int(existing["importance"] or 3)),
+                        merged_pin,
+                        source,
                         now,
                         existing["id"],
                     ),
@@ -766,16 +934,22 @@ class Database:
                 row = conn.execute(
                     "SELECT * FROM memories WHERE id = ?", (existing["id"],)
                 ).fetchone()
-                return self._deserialize_memory(row)
+                mem = self._deserialize_memory(row)
+                self._sync_memory_fts(conn, mem)
+                return mem
 
             mid = uuid.uuid4().hex
             conn.execute(
                 """
-                INSERT INTO memories (id, title, category, content, tags, importance, pinned, source, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO memories
+                (id, memory_key, scope, author_bot, title, category, content, tags, importance, pinned, source, access_count, last_accessed_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?)
                 """,
                 (
                     mid,
+                    clean_key,
+                    clean_scope,
+                    clean_author,
                     clean_title,
                     category,
                     clean,
@@ -788,7 +962,9 @@ class Database:
                 ),
             )
             row = conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
-            return self._deserialize_memory(row)
+            mem = self._deserialize_memory(row)
+            self._sync_memory_fts(conn, mem)
+            return mem
 
     def update_memory(
         self,
@@ -799,6 +975,9 @@ class Database:
         tags: list[str] | None = None,
         importance: int | None = None,
         pinned: bool | None = None,
+        memory_key: str | None = None,
+        scope: str | None = None,
+        author_bot: str | None = None,
     ) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
@@ -812,13 +991,20 @@ class Database:
             new_tags = [t.strip() for t in tags if t.strip()] if tags is not None else cur["tags"]
             new_imp = max(1, min(5, int(importance))) if importance is not None else cur["importance"]
             new_pin = 1 if (pinned if pinned is not None else cur["pinned"]) else 0
+            new_key = _normalize_memory_key(memory_key) if memory_key is not None else cur["memory_key"]
+            new_scope = (scope.strip() or "global") if scope is not None else cur["scope"]
+            new_author = (author_bot.strip() or cur["author_bot"]) if author_bot is not None else cur["author_bot"]
             conn.execute(
                 """
                 UPDATE memories
-                SET title = ?, content = ?, category = ?, tags = ?, importance = ?, pinned = ?, updated_at = ?
+                SET memory_key = ?, scope = ?, author_bot = ?, title = ?, content = ?,
+                    category = ?, tags = ?, importance = ?, pinned = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
+                    new_key,
+                    new_scope,
+                    new_author,
                     new_title,
                     new_content,
                     new_cat,
@@ -830,10 +1016,16 @@ class Database:
                 ),
             )
             updated = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
-            return self._deserialize_memory(updated)
+            mem = self._deserialize_memory(updated)
+            self._sync_memory_fts(conn, mem)
+            return mem
 
     def list_memories(
-        self, limit: int = 200, category: str | None = None, query: str | None = None
+        self,
+        limit: int = 200,
+        category: str | None = None,
+        query: str | None = None,
+        scope: str | None = None,
     ) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
@@ -843,44 +1035,256 @@ class Database:
             items = [self._deserialize_memory(r) for r in rows]
         if category and category != "all":
             items = [m for m in items if m["category"] == category]
+        if scope and scope != "all":
+            items = [m for m in items if m["scope"] == scope]
         if query and query.strip():
             q = query.strip().lower()
-            items = [
-                m
-                for m in items
-                if q in m["title"].lower()
-                or q in m["content"].lower()
-                or q in " ".join(m["tags"]).lower()
-                or q in m["category"].lower()
-            ]
+            q_toks = _extract_search_tokens(q)
+            def _matches(m: dict[str, Any]) -> bool:
+                hay = f"{m['title']} {m['memory_key']} {m['scope']} {m['content']} {' '.join(m['tags'])} {m['category']}".lower()
+                if q in hay:
+                    return True
+                return bool(q_toks) and any(t in hay for t in q_toks)
+            items = [m for m in items if _matches(m)]
         return items
 
-    def search_memories(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        all_rows = self.list_memories(limit=300)
-        pinned_rows = [r for r in all_rows if r["pinned"]]
-        unpinned = [r for r in all_rows if not r["pinned"]]
+    def get_core_memories(self, limit: int = 8) -> list[dict[str, Any]]:
+        """Deterministic pinned global core memories (ordered by created_at ASC so static prefix stays cache-stable)."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM memories
+                WHERE pinned = 1 AND scope = 'global'
+                ORDER BY created_at ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._deserialize_memory(r) for r in rows]
 
-        tokens = [t.strip().lower() for t in query.split() if len(t.strip()) >= 2]
-        if not tokens:
-            return (pinned_rows + unpinned)[:limit]
+    def search_memories(
+        self,
+        query: str,
+        limit: int = 12,
+        scope_project: str | None = None,
+        bot_session: str | None = None,
+        include_pinned: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Hybrid CJK-Bigram + English + SQLite FTS5 BM25 + recency/importance/scope memory recall."""
+        all_rows = self.list_memories(limit=400)
+        if not all_rows:
+            return []
 
-        scored: list[tuple[int, dict[str, Any]]] = []
-        for row in unpinned:
-            hay = f"{row['title']} {row['category']} {' '.join(row['tags'])} {row['content']}".lower()
-            score = sum(2 if tok in row["title"].lower() else 1 for tok in tokens if tok in hay)
-            if score > 0:
-                scored.append((score + row["importance"], row))
+        # Scope visibility filter: Master (scope_project=None & bot_session=None) sees ALL scopes.
+        # Workers see global + their active project + their own bot scope.
+        if scope_project or bot_session:
+            allowed_scopes = {"global"}
+            if scope_project:
+                allowed_scopes.add(f"project:{scope_project}")
+            if bot_session:
+                allowed_scopes.add(f"bot:{bot_session}")
+            visible = [r for r in all_rows if r["scope"] in allowed_scopes]
+        else:
+            visible = all_rows
+
+        pinned_rows = [r for r in visible if r["pinned"]][:6] if include_pinned else []
+        pinned_ids = {r["id"] for r in pinned_rows}
+        pool = [r for r in visible if r["id"] not in pinned_ids]
+        recall_budget = max(6, limit - len(pinned_rows))
+
+        q_clean = (query or "").strip().lower()
+        q_tokens = _extract_search_tokens(q_clean)
+        if not q_tokens:
+            return (pinned_rows + pool[:recall_budget])[: max(limit, len(pinned_rows) + 4)]
+
+        # 1. SQLite FTS5 BM25 scores (sub-ms, handles Chinese bigrams + English tokens)
+        fts_scores: dict[str, float] = {}
+        try:
+            fts_terms = [t.replace('"', "") for t in q_tokens[:24] if len(t) >= 2]
+            if fts_terms:
+                fts_expr = " OR ".join(f'"{t}"' for t in fts_terms)
+                with self.connect() as conn:
+                    rows = conn.execute(
+                        "SELECT memory_id, bm25(memories_fts) AS rank FROM memories_fts WHERE memories_fts MATCH ? ORDER BY rank LIMIT 40",
+                        (fts_expr,),
+                    ).fetchall()
+                    for r in rows:
+                        # SQLite bm25() is negative (more negative = better match)
+                        fts_scores[r["memory_id"]] = max(0.0, -float(r["rank"] or 0.0))
+        except Exception:
+            pass
+
+        now_ts = datetime.now(timezone.utc).timestamp()
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for row in pool:
+            title_low = row["title"].lower()
+            key_low = row["memory_key"].lower()
+            tags_low = " ".join(row["tags"]).lower()
+            content_low = row["content"].lower()
+            hay = f"{title_low} {key_low} {row['category'].lower()} {tags_low} {content_low}"
+
+            lex = 0.0
+            for tok in q_tokens:
+                if tok in title_low or tok in key_low:
+                    lex += 2.6
+                elif tok in tags_low:
+                    lex += 2.0
+                elif tok in content_low:
+                    lex += 1.0
+            if len(q_clean) >= 3 and q_clean in hay:
+                lex += 4.0
+
+            bm25_boost = min(8.0, fts_scores.get(row["id"], 0.0) * 1.2)
+            if lex <= 0.0 and bm25_boost <= 0.0:
+                continue
+
+            # Recency + importance + project-scope boost
+            recency_boost = 0.0
+            try:
+                upd_ts = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).timestamp()
+                age_days = max(0.0, (now_ts - upd_ts) / 86400.0)
+                recency_boost = 1.2 * math.exp(-age_days / 14.0)
+            except Exception:
+                pass
+            scope_boost = 1.4 if (scope_project and row["scope"] == f"project:{scope_project}") else 0.0
+            imp_boost = float(row["importance"]) * 0.45
+            total_score = lex + bm25_boost + recency_boost + scope_boost + imp_boost
+            scored.append((total_score, row))
+
         scored.sort(key=lambda x: (x[0], x[1]["updated_at"]), reverse=True)
+        recalled = [r for _, r in scored[:recall_budget]]
+        if len(recalled) < min(4, recall_budget):
+            recalled_ids = {r["id"] for r in recalled}
+            for r in pool:
+                if r["id"] not in recalled_ids:
+                    recalled.append(r)
+                    recalled_ids.add(r["id"])
+                if len(recalled) >= min(4, recall_budget):
+                    break
 
-        recalled = [r for _, r in scored]
-        if not recalled:
-            recalled = unpinned[: max(0, limit - len(pinned_rows))]
-        return (pinned_rows + recalled)[:limit]
+        final_list = pinned_rows + recalled
+        # Lightweight access tracking for recalled memories
+        try:
+            now_iso = _utc_now()
+            with self.connect() as conn:
+                for m in recalled[:8]:
+                    conn.execute(
+                        "UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?",
+                        (now_iso, m["id"]),
+                    )
+        except Exception:
+            pass
+        return final_list
 
     def delete_memory(self, memory_id: str) -> bool:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            try:
+                conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (memory_id,))
+            except Exception:
+                pass
             return cur.rowcount > 0
+
+    def delete_memory_by_key(self, memory_key: str, scope: str | None = None) -> int:
+        clean_key = _normalize_memory_key(memory_key)
+        if not clean_key:
+            return 0
+        with self.connect() as conn:
+            if scope:
+                rows = conn.execute(
+                    "SELECT id FROM memories WHERE memory_key = ? AND scope = ?",
+                    (clean_key, scope.strip()),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id FROM memories WHERE memory_key = ?", (clean_key,)
+                ).fetchall()
+            ids = [r["id"] for r in rows]
+            if not ids:
+                return 0
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(f"DELETE FROM memories WHERE id IN ({placeholders})", ids)
+            try:
+                conn.execute(f"DELETE FROM memories_fts WHERE memory_id IN ({placeholders})", ids)
+            except Exception:
+                pass
+            return len(ids)
+
+    # --- Shared Cross-Bot Episodic Feed (team_events) ---
+
+    def add_team_event(
+        self,
+        bot_name: str,
+        summary: str,
+        project_id: str = "general",
+        session_id: str = "",
+        conversation_id: str = "",
+        kind: str = "chat",
+    ) -> dict[str, Any]:
+        clean = re.sub(r"\s+", " ", (summary or "").strip())[:320]
+        if not clean:
+            return {}
+        eid = uuid.uuid4().hex
+        now = _utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO team_events (id, bot_name, session_id, conversation_id, project_id, kind, summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eid,
+                    (bot_name or "Yuki").strip() or "Yuki",
+                    (session_id or "").strip(),
+                    (conversation_id or "").strip(),
+                    (project_id or "general").strip() or "general",
+                    (kind or "chat").strip() or "chat",
+                    clean,
+                    now,
+                ),
+            )
+            # Keep table bounded to latest 300 episodic entries
+            conn.execute(
+                """
+                DELETE FROM team_events WHERE id NOT IN (
+                    SELECT id FROM team_events ORDER BY created_at DESC LIMIT 300
+                )
+                """
+            )
+        return {
+            "id": eid,
+            "bot_name": (bot_name or "Yuki").strip() or "Yuki",
+            "session_id": (session_id or "").strip(),
+            "conversation_id": (conversation_id or "").strip(),
+            "project_id": (project_id or "general").strip() or "general",
+            "kind": (kind or "chat").strip() or "chat",
+            "summary": clean,
+            "created_at": now,
+        }
+
+    def list_team_events(
+        self,
+        limit: int = 12,
+        project_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if project_id and project_id != "general":
+                # Combine project-specific events + recent global/master events so bots have full awareness
+                rows = conn.execute(
+                    """
+                    SELECT * FROM team_events
+                    WHERE project_id = ? OR project_id = 'general' OR bot_name = 'Yuki'
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (project_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM team_events ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [dict(r) for r in rows]
 
     # --- Reminders ---
 

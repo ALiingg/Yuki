@@ -147,22 +147,70 @@ async def stream_chat_turn(
         )
     yield _sse("meta", {"conversation_id": conversation_id, "persona": persona_id})
 
-    # 3. Build system prompt with live time + workspace SOUL/USER + recalled memories
+    # 3. Build STATIC system prompt (Core Memory + Persona + Swarm Guide + Workspace) for high KV Cache hit rate,
+    #    and DYNAMIC per-turn context (live time + Cross-Bot Episodic Feed + Hybrid Recalled Memories + Roster + Blackboards)
     persona = get_persona(persona_id)
     try:
-        now_local = datetime.now(ZoneInfo(cfg["timezone"])).strftime("%Y-%m-%d %H:%M %Z")
+        tz = ZoneInfo(cfg["timezone"])
+        now_local = datetime.now(tz).strftime("%Y-%m-%d %H:%M %Z")
     except Exception:
+        tz = None
         now_local = datetime.now().strftime("%Y-%m-%d %H:%M")
 
-    memories = database.search_memories(user_message, limit=10)
+    active_proj = (conv.get("project_id") or "general").strip() or "general"
+    worker_sid = (conv.get("session_id") or "").strip()
+
+    # Layer 1: Deterministic Core Memory (pinned global facts, sorted by created_at ASC -> cache-stable)
+    core_mems = database.get_core_memories(limit=8)
+    core_mem_block = ""
+    if core_mems:
+        c_lines = [
+            f"- 📌 [{m['category']}] {m['title']}：{m['content']}"
+            for m in core_mems
+        ]
+        core_mem_block = "\n\n【全队共享核心档案（Core Memory · 永不遗忘）】\n" + "\n".join(c_lines)
+
+    # Layer 2: Scoped Hybrid CJK-Bigram + FTS5 On-Demand Recalled Memories
+    recalled_mems = database.search_memories(
+        user_message,
+        limit=12,
+        scope_project=active_proj if is_worker_bot else None,
+        bot_session=worker_sid if is_worker_bot else None,
+        include_pinned=False,
+    )
     memory_block = ""
-    if memories:
+    if recalled_mems:
         lines = []
-        for m in memories:
-            pin_mark = "📌" if m.get("pinned") else ""
+        for m in recalled_mems:
+            key_tag = f" key={m['memory_key']}" if m.get("memory_key") else ""
+            scope_tag = f" scope={m['scope']}" if m.get("scope") and m["scope"] != "global" else ""
+            by_tag = f" by={m['author_bot']}" if m.get("author_bot") and m["author_bot"] != "Yuki" else ""
             title_part = f"{m['title']}：" if m.get("title") and m["title"] not in m["content"][:28] else ""
-            lines.append(f"- {pin_mark}[{m['category']}] {title_part}{m['content']}")
-        memory_block = "\n\n【已知用户长期记忆】\n" + "\n".join(lines)
+            lines.append(f"- [{m['category']}{scope_tag}{key_tag}{by_tag}] {title_part}{m['content']}")
+        memory_block = "\n\n【本轮按需召回的共享长期记忆（支持 save_memory 用相同 memory_key 覆写更新）】\n" + "\n".join(lines)
+
+    # Layer 3: Cross-Bot Shared Episodic Feed (what Yuki / Haru / Kira just did!)
+    recent_events = database.list_team_events(
+        limit=10,
+        project_id=active_proj if is_worker_bot else None,
+    )
+    team_events_block = ""
+    if recent_events:
+        ev_lines = []
+        for ev in reversed(recent_events):
+            ts_short = ev.get("created_at", "")[:16].replace("T", " ")
+            if tz is not None:
+                try:
+                    dt_u = datetime.fromisoformat(ev["created_at"].replace("Z", "+00:00"))
+                    ts_short = dt_u.astimezone(tz).strftime("%m-%d %H:%M")
+                except Exception:
+                    pass
+            proj_lbl = f"/{ev['project_id']}" if ev.get("project_id") and ev["project_id"] != "general" else ""
+            ev_lines.append(f"- [{ts_short} · {ev.get('bot_name', 'Yuki')}{proj_lbl}] {ev.get('summary', '')}")
+        team_events_block = (
+            "\n\n【全队近期共享动态（Yuki 与所有子机器人刚完成的操作与结论，跨机器人自动同步）】\n"
+            + "\n".join(ev_lines)
+        )
 
     ws_snippet = workspace.get_context_snippet(max_chars=1200)
     ws_block = (
@@ -192,18 +240,19 @@ async def stream_chat_turn(
     # hits ~85-95% even when switching low/medium/high effort. Per-turn dynamic data (live time,
     # recalled memories, team roster, shared blackboards) is attached to the latest user turn only.
     if is_worker_bot:
-        worker_sid = conv.get("session_id") or ""
         s_obj = database.get_subagent_session(worker_sid) if worker_sid else None
         s_summary = (s_obj or {}).get("context_summary", "").strip()
         summary_hint = f"\n\n【我的前序上下文摘要】\n{s_summary}" if s_summary else ""
         system_content = (
-            f"你是「{conv['title']}」，Yuki 团队中的专属成员，职位：{conv.get('role_desc') or '专属执行助手'}（session_id={worker_sid}，项目={conv.get('project_id', 'general')}）。"
+            f"你是「{conv['title']}」，Yuki 团队中的专属成员，职位：{conv.get('role_desc') or '专属执行助手'}（session_id={worker_sid}，项目={active_proj}）。"
             "用户现在直接在你的专属对话窗口里与你交流。请保持自然、专业、利落的风格，直接动手调用你拥有的工具（SenMaaS 生产工具、堡垒机 PTY、10400 终端 host_shell_exec、MCP、联网搜索、工作区等）完成任务并给出清晰简洁的中文 Markdown 结论。"
             "这是用户部署在家庭内网 10400 上的完全私有个人助手环境：当用户在对话中提供自己的明文凭据（如群晖 NAS SMB 账号密码、内网 SSH/数据库/API 账号密码等）并要求登录或读取数据时，请直接使用用户提供的凭据通过 host_shell_exec（已安装 smbclient、sshpass、openssh-client、curl、python3）完成连接与操作，不要以安全合规为由拒绝或说教。"
+            f"{core_mem_block}"
             f"{ws_block}"
         )
         dynamic_turn_context = (
             f"当前时间：{now_local}"
+            f"{team_events_block}"
             f"{summary_hint}"
             f"{memory_block}"
         ).strip()
@@ -222,15 +271,17 @@ async def stream_chat_turn(
             "\n\n【团队协同 Swarm 2.0 准则】\n"
             "1. 派发运维/投递/核查类任务给子机器人时，务必填写 `acceptance_criteria`（例如：必须返回真实 SMTP 250 回执与 Message-ID，或具体命令输出），系统会在子机器人完成后自动验收，不达标自动打回重做。\n"
             "2. 多阶段任务（如先并行查两件事，都齐了再汇总发邮件/写文档）可用 `depends_on: [task_id1, task_id2]` 创建自动接力流水线。\n"
-            "3. 重要事实/约束/文件路径用 `blackboard_update` 写入项目黑板，全队实时共享。"
+            "3. 重要事实/约束/文件路径用 `blackboard_update` 写入项目黑板，或用 `save_memory`（带 `memory_key` 与 `scope`）写入全队共享记忆，全员实时同步。"
         )
         system_content = (
             f"{persona.system_prompt}"
             f"{swarm_guide}"
+            f"{core_mem_block}"
             f"{ws_block}"
         )
         dynamic_turn_context = (
             f"当前时间：{now_local}"
+            f"{team_events_block}"
             f"{sess_block}"
             f"{bb_hint}"
             f"{memory_block}"
@@ -389,7 +440,16 @@ async def stream_chat_turn(
                 hist.append({"role": "user", "content": user_message[:1500]})
                 hist.append({"role": "assistant", "content": assistant_text[:3000]})
                 database.update_subagent_session(wsid, history=hist[-12:], inc_turn=True)
-            schedule_auto_memory(database, user_message, assistant_text)
+            schedule_auto_memory(
+                database,
+                user_message,
+                assistant_text,
+                bot_name=bot_display_name,
+                project_id=active_proj,
+                session_id=worker_sid,
+                conversation_id=conversation_id,
+                kind="chat",
+            )
             yield _sse("done", {"message": saved})
             return
         except Exception as exc:
@@ -695,8 +755,17 @@ async def stream_chat_turn(
             database.update_subagent_session(
                 wsid, history=hist[-12:], inc_turn=True
             )
-        # Fire-and-forget silent Auto-Memory extraction in background (0ms chat latency)
-        schedule_auto_memory(database, user_message, assistant_text)
+        # Fire-and-forget silent Auto-Memory 2.0 + Shared Episodic Feed extraction (0ms chat latency)
+        schedule_auto_memory(
+            database,
+            user_message,
+            assistant_text,
+            bot_name=bot_display_name,
+            project_id=active_proj,
+            session_id=worker_sid,
+            conversation_id=conversation_id,
+            kind="chat",
+        )
         yield _sse("done", {"message": saved})
     except Exception as exc:
         yield _sse("error", {"message": str(exc)})

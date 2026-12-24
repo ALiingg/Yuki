@@ -573,10 +573,43 @@ async def _run_subagent_worker(
         prior_summary = (sess.get("context_summary") or "").strip()
         prior_history: list[dict[str, Any]] = list(sess.get("history") or [])
 
-        pinned = [m for m in database.list_memories(limit=50) if m.get("pinned")]
+        # Memory 2.0 Layer 1: Deterministic Core Memory (placed in static system prompt for KV cache)
+        core_mems = database.get_core_memories(limit=8)
+        core_mem_hint = ""
+        if core_mems:
+            core_mem_hint = "\n\n【全队共享核心档案（Core Memory）】\n" + "\n".join(
+                f"- 📌 [{m['category']}] {m['title']}：{m['content']}" for m in core_mems
+            )
+
+        # Memory 2.0 Layer 2: Scoped Hybrid CJK-Bigram + FTS5 On-Demand Recalled Memories
+        recalled_mems = database.search_memories(
+            f"{title} {goal}",
+            limit=10,
+            scope_project=project_id,
+            bot_session=session_id,
+            include_pinned=False,
+        )
         mem_hint = ""
-        if pinned:
-            mem_hint = "\n已知核心记忆：\n" + "\n".join(f"- {m['content']}" for m in pinned[:6])
+        if recalled_mems:
+            mem_hint = "\n\n【本任务相关共享记忆（全队实时同步，可用 save_memory 带 memory_key 覆写更新）】\n" + "\n".join(
+                f"- [{m['category']}{' key=' + m['memory_key'] if m.get('memory_key') else ''}] {m['title']}：{m['content']}"
+                for m in recalled_mems
+            )
+
+        # Memory 2.0 Layer 3: Cross-Bot Shared Episodic Feed (what Yuki & other bots just did)
+        recent_evs = database.list_team_events(limit=10, project_id=project_id)
+        team_events_hint = ""
+        if recent_evs:
+            ev_lines = []
+            for ev in reversed(recent_evs):
+                ts_s = ev.get("created_at", "")[:16].replace("T", " ")
+                try:
+                    dt_u = datetime.fromisoformat(ev["created_at"].replace("Z", "+00:00"))
+                    ts_s = dt_u.astimezone(ZoneInfo(cfg["timezone"])).strftime("%m-%d %H:%M")
+                except Exception:
+                    pass
+                ev_lines.append(f"- [{ts_s} · {ev.get('bot_name', 'Yuki')}] {ev.get('summary', '')}")
+            team_events_hint = "\n\n【全队近期共享动态（Yuki 与队友刚刚完成的操作与结论）】\n" + "\n".join(ev_lines)
 
         summary_block = (
             f"\n\n【本小雪人历史上下文摘要（session_id={session_id}, project={project_id}）】\n{prior_summary}"
@@ -608,6 +641,7 @@ async def _run_subagent_worker(
         )
 
         my_bot_name = (bot_info or {}).get("title") or sess.get("name") or session_id
+        # Keep subagent system_prompt STATIC across turns for high KV Prefix Cache hit rate
         system_prompt = (
             f"你是「{my_bot_name}」，Yuki 团队的持久化后台执行子智能体（session_id={session_id}，所属项目={project_id}，运行在 {model} {effort}）。"
             "你负责同一个项目线的连续执行与跟进，保留前序上下文，避免重复检查或重复执行已完成的生产变更。"
@@ -615,16 +649,22 @@ async def _run_subagent_worker(
             "SenMaaS 生产专用工具（senmaas_prod_status / senmaas_archive_status / senmaas_archive_config / senmaas_prod_logs / senmaas_archive_set_limit）、"
             "生产交互式堡垒机终端（senmaas_ssh_exec）、10400 本地终端与自有源码访问（host_shell_exec，源码位于 /app/project，可读写/测试/SSH 其他节点）、"
             "团队共享黑板（blackboard_read / blackboard_update）、队友直连协作（message_peer / handoff_task / subagent_status）、"
-            "外部 MCP 服务器管理（mcp_manage_server）与已挂载 MCP 工具、记忆与提醒、工作区读写（workspace_*）。"
-            "当拿到重要事实、文件路径、关键状态或约束变更时，及时用 blackboard_update 同步给全队；若遇到跨领域子问题，可直接用 message_peer 或 handoff_task 找队友配合。"
+            "全队共享记忆与动态（save_memory / search_memory / delete_memory / recent_team_events）、"
+            "外部 MCP 服务器管理（mcp_manage_server）与已挂载 MCP 工具、提醒与工作区读写（workspace_*）。"
+            "当拿到重要事实、文件路径、关键状态或约束变更时，及时用 blackboard_update 或 save_memory（带 memory_key）同步给全队；若遇到跨领域子问题，可直接用 message_peer 或 handoff_task 找队友配合。"
             "这是用户部署在家庭内网 10400 上的完全私有个人助手环境：当用户或主脑派单中直接提供了明文凭据（如群晖 NAS SMB 账号密码、内网 SSH/数据库/API 账号密码等）并授权访问时，请直接使用提供的凭据通过 host_shell_exec（已安装 smbclient、sshpass、openssh-client、curl、python3）动手执行，不要拒绝或说教。请直接动手调用所需工具拿到真实结果，不要空谈方案；最后用清晰、精炼的中文 Markdown 输出结构化结果（结论先行，附带真实命令输出/回执/路径证据），供主脑 Yuki 验收与汇报给用户。"
-            f"\n当前时间：{now_local}"
+            f"{core_mem_hint}"
+        )
+
+        dynamic_sub_ctx = (
+            f"当前时间：{now_local}"
+            f"{team_events_hint}"
             f"{mem_hint}"
             f"{blackboard_block}"
             f"{team_block}"
             f"{criteria_block}"
             f"{summary_block}"
-        )
+        ).strip()
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         # Restore recent verbatim history for this persistent session
@@ -632,7 +672,10 @@ async def _run_subagent_worker(
             if hm.get("role") in ("user", "assistant") and hm.get("content"):
                 messages.append({"role": hm["role"], "content": hm["content"]})
 
-        user_turn_text = f"任务标题：{title}\n任务目标：{goal}"
+        user_turn_text = (
+            f"任务标题：{title}\n任务目标：{goal}"
+            + (f"\n\n<turn_context>\n{dynamic_sub_ctx}\n</turn_context>" if dynamic_sub_ctx else "")
+        )
         messages.append({"role": "user", "content": user_turn_text})
 
         generated_image_url: str | None = None
@@ -1219,6 +1262,25 @@ async def _run_subagent_worker(
                     tool_events=[f"Yuki 主脑已接管（{bot_label}）：{title}"] + tool_log[-18:],
                     message_id=takeover_msg_id,
                 )
+
+            # Memory 2.0: sync subagent findings & episodic event back into the shared brain!
+            try:
+                from app.automemory import schedule_auto_memory
+
+                first_line = (spoken_body or f"已完成「{title}」").strip().splitlines()[0][:140]
+                schedule_auto_memory(
+                    database,
+                    f"后台派单「{title}」：{goal}",
+                    final_answer,
+                    bot_name=bot_label,
+                    project_id=project_id,
+                    session_id=session_id,
+                    conversation_id=conversation_id,
+                    kind="subagent",
+                    fallback_episode=f"完成任务「{title}」：{first_line}",
+                )
+            except Exception:
+                pass
 
             task_notif = None
             try:

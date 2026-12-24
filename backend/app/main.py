@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
@@ -55,11 +56,35 @@ from app.workspace import workspace
 ADMIN_HTML_PATH = Path(__file__).parent / "static" / "admin.html"
 
 
+async def _nightly_memory_consolidator_loop() -> None:
+    """Run Memory 2.0 consolidation once daily around 04:15 Toronto time."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from app.automemory import consolidate_memories
+
+    last_run_day = ""
+    while True:
+        try:
+            await asyncio.sleep(1800)  # Check every 30 minutes
+            cfg = db.effective_config()
+            tz = ZoneInfo(cfg.get("timezone") or settings.timezone)
+            now_local = datetime.now(tz)
+            day_str = now_local.strftime("%Y-%m-%d")
+            if now_local.hour == 4 and last_run_day != day_str:
+                last_run_day = day_str
+                await consolidate_memories(db)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     workspace.ensure_initialized()
     db.fail_orphaned_running_tasks()
     start_scheduler()
+    consolidator_task = asyncio.create_task(_nightly_memory_consolidator_loop())
     import subprocess, sys
     bridge = Path('/app/project/workspace/senmaas-monitor/ding_alert.py')
     folder = Path('/app/data/haru-ding')
@@ -70,6 +95,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        consolidator_task.cancel()
         stop_scheduler()
 
 
@@ -133,6 +159,8 @@ class CreateMemoryReq(BaseModel):
     tags: list[str] = Field(default_factory=list)
     importance: int = 3
     pinned: bool = False
+    memory_key: str = ""
+    scope: str = "global"
 
 
 class UpdateMemoryReq(BaseModel):
@@ -142,6 +170,8 @@ class UpdateMemoryReq(BaseModel):
     tags: list[str] | None = None
     importance: int | None = None
     pinned: bool | None = None
+    memory_key: str | None = None
+    scope: str | None = None
 
 
 class CreateReminderReq(BaseModel):
@@ -705,6 +735,8 @@ async def create_memory(req: CreateMemoryReq) -> dict[str, Any]:
         importance=req.importance,
         pinned=req.pinned,
         source="manual",
+        memory_key=req.memory_key,
+        scope=req.scope,
     )
 
 
@@ -718,6 +750,8 @@ async def update_memory(memory_id: str, req: UpdateMemoryReq) -> dict[str, Any]:
         tags=req.tags,
         importance=req.importance,
         pinned=req.pinned,
+        memory_key=req.memory_key,
+        scope=req.scope,
     )
     if not updated:
         raise HTTPException(status_code=404, detail="Memory not found")
@@ -729,6 +763,20 @@ async def delete_memory(memory_id: str) -> dict[str, bool]:
     if not db.delete_memory(memory_id):
         raise HTTPException(status_code=404, detail="Memory not found")
     return {"deleted": True}
+
+
+@app.post("/api/memories/consolidate", dependencies=[Depends(verify_auth)])
+async def trigger_memory_consolidation() -> dict[str, Any]:
+    from app.automemory import consolidate_memories
+
+    return await consolidate_memories(db)
+
+
+@app.get("/api/team-events", dependencies=[Depends(verify_auth)])
+async def list_team_events_api(
+    project_id: str | None = None, limit: int = 20
+) -> list[dict[str, Any]]:
+    return db.list_team_events(limit=max(1, min(60, limit)), project_id=project_id)
 
 
 # --- Proactive Heartbeat, Recurring Schedules & Notifications ---

@@ -45,6 +45,8 @@ EXPOSED_TOOL_NAMES = {
     "handoff_task",
     "save_memory",
     "search_memory",
+    "delete_memory",
+    "recent_team_events",
     "create_reminder",
     "create_schedule",
     "generate_image",

@@ -262,12 +262,21 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "save_memory",
-            "description": "将用户的长期偏好、个人信息、常用项目背景或重要约定保存到长期记忆库。",
+            "description": "将长期偏好、个人信息、项目配置、运维结论或重要约定保存到全队共享长期记忆库。传入相同 memory_key 时会自动覆盖更新旧记忆，避免新旧冲突。",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "memory_key": {
+                        "type": "string",
+                        "description": "稳定点分键（如 senmaas.oss_archive.rate_limit 或 user.travel.quebec），同 key 自动覆写旧值",
+                    },
+                    "scope": {
+                        "type": "string",
+                        "description": "作用域：global（全员可见，默认）或 project:<项目名>（项目内共享）",
+                        "default": "global",
+                    },
                     "title": {"type": "string", "description": "简短标题（如：沟通语言偏好）"},
-                    "content": {"type": "string", "description": "清晰简洁的记忆内容"},
+                    "content": {"type": "string", "description": "清晰简洁的最新记忆内容"},
                     "category": {
                         "type": "string",
                         "enum": ["preference", "profile", "project", "fact"],
@@ -285,7 +294,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "pinned": {
                         "type": "boolean",
-                        "description": "是否置顶（置顶记忆每次对话都会自动注入）",
+                        "description": "是否置顶为全队核心档案（Core Memory）",
                         "default": False,
                     },
                 },
@@ -297,13 +306,43 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_memory",
-            "description": "按关键词检索用户的长期记忆库。",
+            "description": "使用中英混合全文索引（CJK Bigram + FTS5）检索全队共享长期记忆库。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "要检索的关键词"},
+                    "query": {"type": "string", "description": "要检索的中文或英文关键词"},
+                    "scope_project": {"type": "string", "description": "可选：优先聚焦的项目 ID"},
+                    "limit": {"type": "integer", "description": "返回条数上限（默认 12）", "default": 12},
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_memory",
+            "description": "删除一条已过时或错误的长期记忆（可传 memory_id 或 memory_key）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "memory_id": {"type": "string", "description": "要删除的记忆 ID"},
+                    "memory_key": {"type": "string", "description": "或要删除的 memory_key"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recent_team_events",
+            "description": "查看 Yuki、Haru、Kira 等所有机器人最近完成的共享动态与结论（跨机器人同步事件流）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string", "description": "可选：按项目过滤"},
+                    "limit": {"type": "integer", "description": "返回条数（默认 15）", "default": 15},
+                },
             },
         },
     },
@@ -934,12 +973,36 @@ async def execute_tool(
             importance=args.get("importance", 3),
             pinned=bool(args.get("pinned", False)),
             source=source,
+            memory_key=str(args.get("memory_key") or ""),
+            scope=str(args.get("scope") or "global"),
+            author_bot=sender_name or "Yuki",
         )
         return json.dumps({"saved": True, "memory": mem}, ensure_ascii=False), None
 
     if name == "search_memory":
-        rows = database.search_memories(args.get("query", ""))
+        rows = database.search_memories(
+            args.get("query", ""),
+            limit=int(args.get("limit") or 12),
+            scope_project=args.get("scope_project") or None,
+        )
         return json.dumps({"memories": rows}, ensure_ascii=False), None
+
+    if name == "delete_memory":
+        mid = str(args.get("memory_id") or "").strip()
+        mkey = str(args.get("memory_key") or "").strip()
+        deleted = 0
+        if mid:
+            deleted = 1 if database.delete_memory(mid) else 0
+        elif mkey:
+            deleted = database.delete_memory_by_key(mkey)
+        return json.dumps({"deleted": deleted}, ensure_ascii=False), None
+
+    if name == "recent_team_events":
+        evs = database.list_team_events(
+            limit=max(1, min(40, int(args.get("limit") or 15))),
+            project_id=args.get("project_id") or None,
+        )
+        return json.dumps({"events": evs}, ensure_ascii=False), None
 
     if name == "workspace_list":
         try:
