@@ -21,9 +21,11 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -98,11 +100,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -226,8 +230,21 @@ fun ChatScreen(
     LaunchedEffect(state.currentConversationId, state.messages.size, state.messages.lastOrNull()?.id) {
         if (state.messages.isNotEmpty()) {
             val lastIdx = listState.layoutInfo.totalItemsCount - 1
-            listState.scrollToItem(if (lastIdx >= 0) lastIdx else state.messages.size)
+            listState.scrollToItem(if (lastIdx >= 0) lastIdx else state.messages.size, Int.MAX_VALUE)
         }
+    }
+
+    // Keep latest messages pinned right above the rising soft keyboard whenever the input box opens
+    val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
+    var prevImeBottomPx by remember { mutableIntStateOf(0) }
+    LaunchedEffect(imeBottomPx) {
+        if (imeBottomPx > prevImeBottomPx && state.messages.isNotEmpty()) {
+            val lastIdx = listState.layoutInfo.totalItemsCount - 1
+            if (lastIdx >= 0) {
+                listState.scrollToItem(lastIdx, Int.MAX_VALUE)
+            }
+        }
+        prevImeBottomPx = imeBottomPx
     }
 
     // Follow streaming growth cleanly without cancelling animations every token
@@ -683,6 +700,16 @@ fun ChatScreen(
                     },
                     onClearImage = { viewModel.clearAttachedImage() },
                     onToggleVoice = { toggleVoiceMode() },
+                    onInputFocused = {
+                        if (state.messages.isNotEmpty()) {
+                            scope.launch {
+                                val lastIdx = listState.layoutInfo.totalItemsCount - 1
+                                if (lastIdx >= 0) {
+                                    listState.animateScrollToItem(lastIdx, Int.MAX_VALUE)
+                                }
+                            }
+                        }
+                    },
                     onSend = { viewModel.sendMessage() },
                     onStop = { viewModel.stopStreaming() }
                 )
@@ -1140,6 +1167,7 @@ private fun FloatingPillComposer(
     onPickImage: () -> Unit,
     onClearImage: () -> Unit,
     onToggleVoice: () -> Unit,
+    onInputFocused: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit
 ) {
@@ -1273,7 +1301,11 @@ private fun FloatingPillComposer(
                             focusedTextColor = GrokTextPrimary,
                             unfocusedTextColor = GrokTextPrimary
                         ),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .onFocusChanged { focusState ->
+                                if (focusState.isFocused) onInputFocused()
+                            }
                     )
 
                     IconButton(

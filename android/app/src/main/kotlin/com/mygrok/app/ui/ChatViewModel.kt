@@ -143,6 +143,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
      * and reconciles active turns + completed messages so the UI never stays frozen.
      */
     fun onAppForegrounded() {
+        _uiState.update { s ->
+            val err = s.errorBanner.orEmpty()
+            if (err.startsWith("连接波动") || err.startsWith("请求中断")) {
+                s.copy(errorBanner = null)
+            } else {
+                s
+            }
+        }
         startBackgroundEventListener()
         viewModelScope.launch {
             reconcileActiveTurnsAndCurrentChat(forceReloadMessages = true)
@@ -1335,7 +1343,22 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             false
                         }
                     }.getOrDefault(false)
-                    if (!recovered) {
+                    val errMsg = err.message.orEmpty()
+                    val isBgOrTransientAbort = !YukiNotifier.isAppInForeground ||
+                        errMsg.contains("Software caused connection abort", ignoreCase = true) ||
+                        errMsg.contains("Connection reset", ignoreCase = true) ||
+                        errMsg.contains("Broken pipe", ignoreCase = true)
+                    if (!recovered && isBgOrTransientAbort) {
+                        // Mobile OS briefly suspended the socket on screen-off / Wi-Fi switch:
+                        // retry quietly instead of showing a scary red error banner!
+                        delay(1500L)
+                        runCatching {
+                            reconcileActiveTurnsAndCurrentChat(
+                                targetConvId = streamKey.takeIf { it != "__pending__" },
+                                forceReloadMessages = true
+                            )
+                        }
+                    } else if (!recovered) {
                         if (isViewing) {
                             _uiState.update { s ->
                                 val base = if (partial.isNotEmpty()) {
