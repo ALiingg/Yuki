@@ -1,0 +1,119 @@
+package com.mygrok.app.data
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class PersonaItem(
+    val id: String,
+    val name: String,
+    val tagline: String
+)
+
+@Serializable
+data class ConversationItem(
+    val id: String,
+    val title: String,
+    val persona: String = "grok",
+    @SerialName("created_at") val createdAt: String = "",
+    @SerialName("updated_at") val updatedAt: String = "",
+    @SerialName("last_message") val lastMessage: String? = null
+)
+
+@Serializable
+data class MessageItem(
+    val id: String,
+    @SerialName("conversation_id") val conversationId: String = "",
+    val role: String,
+    val content: String,
+    @SerialName("image_url") val imageUrl: String? = null,
+    @SerialName("tool_events") val toolEvents: List<String> = emptyList(),
+    @SerialName("created_at") val createdAt: String = ""
+)
+
+@Serializable
+data class MemoryItem(
+    val id: String,
+    val category: String = "fact",
+    val content: String,
+    @SerialName("created_at") val createdAt: String = "",
+    @SerialName("updated_at") val updatedAt: String = ""
+)
+
+@Serializable
+data class ReminderItem(
+    val id: String,
+    val title: String,
+    val note: String = "",
+    @SerialName("trigger_at") val triggerAt: String = "",
+    val status: String = "pending",
+    @SerialName("created_at") val createdAt: String = ""
+)
+
+@Serializable
+data class SubagentTaskItem(
+    val id: String,
+    @SerialName("conversation_id") val conversationId: String = "",
+    val title: String,
+    val goal: String = "",
+    val status: String = "running",
+    @SerialName("progress_text") val progressText: String = "",
+    val result: String = "",
+    @SerialName("image_url") val imageUrl: String? = null,
+    @SerialName("created_at") val createdAt: String = "",
+    @SerialName("updated_at") val updatedAt: String = ""
+)
+
+@Serializable
+data class NotificationItem(
+    val id: String,
+    @SerialName("conversation_id") val conversationId: String = "",
+    val title: String,
+    val body: String,
+    val kind: String = "heartbeat",
+    @SerialName("is_read") val isRead: Boolean = false,
+    @SerialName("created_at") val createdAt: String = ""
+)
+
+@Serializable
+data class HealthResponse(
+    val status: String = "ok",
+    @SerialName("default_model") val defaultModel: String = "",
+    @SerialName("auth_enabled") val authEnabled: Boolean = false,
+    @SerialName("search_backend") val searchBackend: String = ""
+)
+
+data class AppSettings(
+    val serverUrl: String = "http://192.168.1.50:8000",
+    val authToken: String = "",
+    val modelOverride: String = "",
+    val personaId: String = "grok",
+    val enableSearch: Boolean = true,
+    val autoSpeak: Boolean = false
+)
+
+sealed interface StreamEvent {
+    data class Meta(val conversationId: String, val persona: String) : StreamEvent
+    data class Status(val text: String) : StreamEvent
+    data class Delta(val text: String) : StreamEvent
+    data class Image(val url: String, val prompt: String) : StreamEvent
+    data class TaskStarted(val task: SubagentTaskItem) : StreamEvent
+    data class Done(val message: MessageItem?) : StreamEvent
+    data class Error(val message: String) : StreamEvent
+}
+
+sealed interface BackgroundEvent {
+    data class TaskCreated(val task: SubagentTaskItem) : BackgroundEvent
+    data class TaskUpdate(val task: SubagentTaskItem) : BackgroundEvent
+    data class TaskDone(
+        val task: SubagentTaskItem,
+        val message: MessageItem?,
+        val spokenSummary: String
+    ) : BackgroundEvent
+    data class TaskFailed(val task: SubagentTaskItem, val error: String) : BackgroundEvent
+    data class ProactiveMessage(
+        val notification: NotificationItem,
+        val message: MessageItem?,
+        val spokenSummary: String
+    ) : BackgroundEvent
+}

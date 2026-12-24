@@ -1,0 +1,700 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DesktopConfig {
+    pub server_url: String,
+    pub auth_token: String,
+    pub persona_id: String,
+    pub enable_search: bool,
+    pub dark_mode: Option<bool>,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            server_url: "http://192.168.1.50:8000".to_string(),
+            auth_token: String::new(),
+            persona_id: "grok".to_string(),
+            enable_search: true,
+            dark_mode: None,
+        }
+    }
+}
+
+impl DesktopConfig {
+    fn config_path() -> PathBuf {
+        let base = std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        base.join("Yuki").join("desktop.json")
+    }
+
+    pub fn load() -> Self {
+        let p = Self::config_path();
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
+                return cfg;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let p = Self::config_path();
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(p, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct HealthResp {
+    pub status: String,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
+    #[serde(default)]
+    pub search_backend: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PersonaItem {
+    pub id: String,
+    pub name: String,
+    pub tagline: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ConversationItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub persona: String,
+    #[serde(default)]
+    pub last_message: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MessageItem {
+    pub id: String,
+    #[serde(default)]
+    pub conversation_id: String,
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub tool_events: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MemoryItem {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub category: String,
+    pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub importance: i32,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WorkspaceFileItem {
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WorkspaceFileContent {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SubagentTaskItem {
+    pub id: String,
+    #[serde(default)]
+    pub conversation_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub progress_text: String,
+    #[serde(default)]
+    pub result: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RuntimeConfigResp {
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub vision_model: String,
+    #[serde(default)]
+    pub image_model: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
+    #[serde(default)]
+    pub searxng_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum ChatStreamEvent {
+    Meta { conversation_id: String },
+    Status(String),
+    Delta(String),
+    Image { url: String },
+    TaskStarted(SubagentTaskItem),
+    Done(Option<MessageItem>),
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum BgEvent {
+    TaskCreated(SubagentTaskItem),
+    TaskUpdate(SubagentTaskItem),
+    TaskDone {
+        task: SubagentTaskItem,
+        message: Option<MessageItem>,
+    },
+    TaskFailed(SubagentTaskItem),
+    ProactiveMessage {
+        title: String,
+        body: String,
+        conversation_id: String,
+        message: Option<MessageItem>,
+    },
+}
+
+#[derive(Clone)]
+pub struct YukiClient {
+    http: Client,
+    sse_http: Client,
+}
+
+impl YukiClient {
+    pub fn new() -> Self {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("reqwest client");
+        let sse_http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .expect("reqwest sse client");
+        Self { http, sse_http }
+    }
+
+    fn url(cfg: &DesktopConfig, path: &str) -> String {
+        let base = cfg.server_url.trim().trim_end_matches('/');
+        let base = if base.is_empty() {
+            "http://192.168.1.50:8000"
+        } else {
+            base
+        };
+        format!("{base}{path}")
+    }
+
+    fn apply_auth(req: reqwest::RequestBuilder, cfg: &DesktopConfig) -> reqwest::RequestBuilder {
+        if cfg.auth_token.trim().is_empty() {
+            req
+        } else {
+            req.bearer_auth(cfg.auth_token.trim())
+        }
+    }
+
+    pub async fn health(&self, cfg: &DesktopConfig) -> Result<HealthResp> {
+        let resp = self
+            .http
+            .get(Self::url(cfg, "/health"))
+            .send()
+            .await
+            .context("无法连接 Yuki 后端")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}", resp.status()));
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn list_personas(&self, cfg: &DesktopConfig) -> Result<Vec<PersonaItem>> {
+        let resp = Self::apply_auth(self.http.get(Self::url(cfg, "/api/personas")), cfg)
+            .send()
+            .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn list_conversations(&self, cfg: &DesktopConfig) -> Result<Vec<ConversationItem>> {
+        let resp = Self::apply_auth(self.http.get(Self::url(cfg, "/api/conversations")), cfg)
+            .send()
+            .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn delete_conversation(&self, cfg: &DesktopConfig, id: &str) -> Result<()> {
+        Self::apply_auth(
+            self.http
+                .delete(Self::url(cfg, &format!("/api/conversations/{id}"))),
+            cfg,
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn list_messages(
+        &self,
+        cfg: &DesktopConfig,
+        conv_id: &str,
+    ) -> Result<Vec<MessageItem>> {
+        let resp = Self::apply_auth(
+            self.http
+                .get(Self::url(cfg, &format!("/api/conversations/{conv_id}/messages"))),
+            cfg,
+        )
+        .send()
+        .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn list_workspace_files(
+        &self,
+        cfg: &DesktopConfig,
+    ) -> Result<Vec<WorkspaceFileItem>> {
+        let resp = Self::apply_auth(self.http.get(Self::url(cfg, "/api/workspace/files")), cfg)
+            .send()
+            .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn read_workspace_file(
+        &self,
+        cfg: &DesktopConfig,
+        path: &str,
+    ) -> Result<WorkspaceFileContent> {
+        let resp = Self::apply_auth(
+            self.http
+                .get(Self::url(cfg, "/api/workspace/file"))
+                .query(&[("path", path)]),
+            cfg,
+        )
+        .send()
+        .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn write_workspace_file(
+        &self,
+        cfg: &DesktopConfig,
+        path: &str,
+        content: &str,
+    ) -> Result<()> {
+        let body = serde_json::json!({ "path": path, "content": content, "append": false });
+        Self::apply_auth(
+            self.http
+                .put(Self::url(cfg, "/api/workspace/file"))
+                .json(&body),
+            cfg,
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn delete_workspace_file(&self, cfg: &DesktopConfig, path: &str) -> Result<()> {
+        Self::apply_auth(
+            self.http
+                .delete(Self::url(cfg, "/api/workspace/file"))
+                .query(&[("path", path)]),
+            cfg,
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn list_memories(
+        &self,
+        cfg: &DesktopConfig,
+        query: &str,
+    ) -> Result<Vec<MemoryItem>> {
+        let mut req = Self::apply_auth(self.http.get(Self::url(cfg, "/api/memories")), cfg);
+        if !query.trim().is_empty() {
+            req = req.query(&[("q", query.trim())]);
+        }
+        Ok(req.send().await?.error_for_status()?.json().await?)
+    }
+
+    pub async fn add_memory(
+        &self,
+        cfg: &DesktopConfig,
+        title: &str,
+        content: &str,
+        category: &str,
+        pinned: bool,
+    ) -> Result<MemoryItem> {
+        let body = serde_json::json!({
+            "title": title,
+            "content": content,
+            "category": category,
+            "pinned": pinned,
+            "importance": if pinned { 5 } else { 3 }
+        });
+        let resp = Self::apply_auth(
+            self.http.post(Self::url(cfg, "/api/memories")).json(&body),
+            cfg,
+        )
+        .send()
+        .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn toggle_pin_memory(
+        &self,
+        cfg: &DesktopConfig,
+        id: &str,
+        pinned: bool,
+    ) -> Result<()> {
+        let body = serde_json::json!({ "pinned": pinned });
+        Self::apply_auth(
+            self.http
+                .put(Self::url(cfg, &format!("/api/memories/{id}")))
+                .json(&body),
+            cfg,
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn delete_memory(&self, cfg: &DesktopConfig, id: &str) -> Result<()> {
+        Self::apply_auth(
+            self.http
+                .delete(Self::url(cfg, &format!("/api/memories/{id}"))),
+            cfg,
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn list_tasks(&self, cfg: &DesktopConfig) -> Result<Vec<SubagentTaskItem>> {
+        let resp = Self::apply_auth(self.http.get(Self::url(cfg, "/api/tasks")), cfg)
+            .send()
+            .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn dispatch_task(
+        &self,
+        cfg: &DesktopConfig,
+        title: &str,
+        goal: &str,
+    ) -> Result<SubagentTaskItem> {
+        let body = serde_json::json!({ "title": title, "goal": goal });
+        let resp = Self::apply_auth(
+            self.http.post(Self::url(cfg, "/api/tasks")).json(&body),
+            cfg,
+        )
+        .send()
+        .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn delete_task(&self, cfg: &DesktopConfig, id: &str) -> Result<()> {
+        Self::apply_auth(
+            self.http.delete(Self::url(cfg, &format!("/api/tasks/{id}"))),
+            cfg,
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn get_runtime_settings(&self, cfg: &DesktopConfig) -> Result<RuntimeConfigResp> {
+        let resp = Self::apply_auth(self.http.get(Self::url(cfg, "/api/admin/settings")), cfg)
+            .send()
+            .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn update_runtime_settings(
+        &self,
+        cfg: &DesktopConfig,
+        default_model: &str,
+        reasoning_effort: &str,
+    ) -> Result<RuntimeConfigResp> {
+        let body = serde_json::json!({
+            "default_model": default_model,
+            "reasoning_effort": reasoning_effort
+        });
+        let resp = Self::apply_auth(
+            self.http
+                .put(Self::url(cfg, "/api/admin/settings"))
+                .json(&body),
+            cfg,
+        )
+        .send()
+        .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn trigger_proactive(&self, cfg: &DesktopConfig) -> Result<()> {
+        Self::apply_auth(self.http.post(Self::url(cfg, "/api/proactive/trigger")), cfg)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn fetch_image_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let resp = self.http.get(url).send().await?.error_for_status()?;
+        Ok(resp.bytes().await?.to_vec())
+    }
+
+    pub async fn stream_chat(
+        &self,
+        cfg: &DesktopConfig,
+        conversation_id: Option<String>,
+        message: String,
+        image_base64: Option<String>,
+        tx: async_channel::Sender<ChatStreamEvent>,
+    ) {
+        let mut payload = serde_json::json!({
+            "conversation_id": conversation_id,
+            "message": message,
+            "persona": cfg.persona_id,
+            "enable_search": cfg.enable_search
+        });
+        if let Some(img) = image_base64 {
+            payload["image_base64"] = serde_json::Value::String(img);
+        }
+
+        let resp = match Self::apply_auth(
+            self.sse_http
+                .post(Self::url(cfg, "/api/chat/stream"))
+                .header("Accept", "text/event-stream")
+                .json(&payload),
+            cfg,
+        )
+        .send()
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(ChatStreamEvent::Error(e.to_string())).await;
+                return;
+            }
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let _ = tx
+                .send(ChatStreamEvent::Error(format!("HTTP {status}: {text}")))
+                .await;
+            return;
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut buf = String::new();
+        let mut cur_event = String::new();
+
+        while let Some(chunk) = stream.next().await {
+            let Ok(bytes) = chunk else { break };
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].trim_end_matches('\r').to_string();
+                buf.drain(..=pos);
+                if let Some(ev) = line.strip_prefix("event:") {
+                    cur_event = ev.trim().to_string();
+                } else if let Some(raw) = line.strip_prefix("data:") {
+                    let raw = raw.trim();
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+                        match cur_event.as_str() {
+                            "meta" => {
+                                if let Some(cid) = v.get("conversation_id").and_then(|x| x.as_str()) {
+                                    let _ = tx
+                                        .send(ChatStreamEvent::Meta {
+                                            conversation_id: cid.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                            "status" => {
+                                if let Some(t) = v.get("text").and_then(|x| x.as_str()) {
+                                    let _ = tx.send(ChatStreamEvent::Status(t.to_string())).await;
+                                }
+                            }
+                            "delta" => {
+                                if let Some(t) = v.get("text").and_then(|x| x.as_str()) {
+                                    let _ = tx.send(ChatStreamEvent::Delta(t.to_string())).await;
+                                }
+                            }
+                            "image" => {
+                                if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
+                                    let _ = tx.send(ChatStreamEvent::Image { url: u.to_string() }).await;
+                                }
+                            }
+                            "task_started" => {
+                                if let Some(task) = v
+                                    .get("task")
+                                    .and_then(|t| serde_json::from_value::<SubagentTaskItem>(t.clone()).ok())
+                                {
+                                    let _ = tx.send(ChatStreamEvent::TaskStarted(task)).await;
+                                }
+                            }
+                            "done" => {
+                                let msg = v
+                                    .get("message")
+                                    .and_then(|m| serde_json::from_value::<MessageItem>(m.clone()).ok());
+                                let _ = tx.send(ChatStreamEvent::Done(msg)).await;
+                            }
+                            "error" => {
+                                let m = v
+                                    .get("message")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("流式错误");
+                                let _ = tx.send(ChatStreamEvent::Error(m.to_string())).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn subscribe_events(
+        &self,
+        cfg: &DesktopConfig,
+        tx: async_channel::Sender<BgEvent>,
+    ) {
+        let Ok(resp) = Self::apply_auth(
+            self.sse_http
+                .get(Self::url(cfg, "/api/events"))
+                .header("Accept", "text/event-stream"),
+            cfg,
+        )
+        .send()
+        .await
+        else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        let mut stream = resp.bytes_stream();
+        let mut buf = String::new();
+        let mut cur_event = String::new();
+
+        while let Some(chunk) = stream.next().await {
+            let Ok(bytes) = chunk else { break };
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].trim_end_matches('\r').to_string();
+                buf.drain(..=pos);
+                if let Some(ev) = line.strip_prefix("event:") {
+                    cur_event = ev.trim().to_string();
+                } else if let Some(raw) = line.strip_prefix("data:") {
+                    let raw = raw.trim();
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+                        let task_opt = v
+                            .get("task")
+                            .and_then(|t| serde_json::from_value::<SubagentTaskItem>(t.clone()).ok());
+                        match cur_event.as_str() {
+                            "task_created" => {
+                                if let Some(t) = task_opt {
+                                    let _ = tx.send(BgEvent::TaskCreated(t)).await;
+                                }
+                            }
+                            "task_update" => {
+                                if let Some(t) = task_opt {
+                                    let _ = tx.send(BgEvent::TaskUpdate(t)).await;
+                                }
+                            }
+                            "task_done" => {
+                                if let Some(t) = task_opt {
+                                    let msg = v.get("message").and_then(|m| {
+                                        serde_json::from_value::<MessageItem>(m.clone()).ok()
+                                    });
+                                    let _ = tx.send(BgEvent::TaskDone { task: t, message: msg }).await;
+                                }
+                            }
+                            "task_failed" => {
+                                if let Some(t) = task_opt {
+                                    let _ = tx.send(BgEvent::TaskFailed(t)).await;
+                                }
+                            }
+                            "proactive_message" => {
+                                if let Some(n) = v.get("notification") {
+                                    let title = n
+                                        .get("title")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("Yuki 主动找你啦")
+                                        .to_string();
+                                    let body = n
+                                        .get("body")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let cid = n
+                                        .get("conversation_id")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let msg = v.get("message").and_then(|m| {
+                                        serde_json::from_value::<MessageItem>(m.clone()).ok()
+                                    });
+                                    let _ = tx
+                                        .send(BgEvent::ProactiveMessage {
+                                            title,
+                                            body,
+                                            conversation_id: cid,
+                                            message: msg,
+                                        })
+                                        .await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,35 @@
+services:
+  backend:
+    build: ./backend
+    container_name: yuki-backend
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      - DATABASE_PATH=/app/data/mygrok.db
+      - WORKSPACE_PATH=/app/workspace
+      - SEARXNG_URL=http://searxng:8080
+      - SENMAAS_CRED_DIR=/app/senmaas-cred
+      - SENMAAS_MONITOR_DIR=/app/senmaas-cred
+    ports:
+      - "8000:8000"
+    volumes:
+      - mygrok_data:/app/data
+      - ./workspace:/app/workspace
+      - ./senmaas-cred:/app/senmaas-cred
+      - ./ssh:/root/.ssh:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - searxng
+
+  searxng:
+    image: searxng/searxng:latest
+    container_name: yuki-searxng
+    restart: unless-stopped
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      - SEARXNG_BASE_URL=http://searxng:8080/
+
+volumes:
+  mygrok_data:

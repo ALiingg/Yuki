@@ -1,0 +1,35 @@
+# Secrets & local runtime configs (NEVER commit)
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+keystore.properties
+senmaas-cred/
+ssh/
+
+# Python / Backend
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+backend/data/
+*.db
+*.sqlite*
+
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.iml
+.idea/
+
+# Rust / Desktop
+desktop/target/
+
+# Release artifacts & misc
+dist/
+releases/
+.DS_Store
+Thumbs.db

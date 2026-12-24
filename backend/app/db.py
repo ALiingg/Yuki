@@ -1,0 +1,910 @@
+import json
+import os
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any
+
+from app.config import settings
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _ensure_parent_dir(db_path: str) -> None:
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
+class Database:
+    def __init__(self, db_path: str | None = None) -> None:
+        self.db_path = db_path or settings.database_path
+        _ensure_parent_dir(self.db_path)
+        self.init_schema()
+
+    @contextmanager
+    def connect(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    def init_schema(self) -> None:
+        with self.connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    persona TEXT NOT NULL DEFAULT 'grok',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    image_url TEXT,
+                    tool_events TEXT,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_conv_created
+                    ON messages(conversation_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS memories (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT 'fact',
+                    content TEXT NOT NULL,
+                    tags TEXT NOT NULL DEFAULT '[]',
+                    importance INTEGER NOT NULL DEFAULT 3,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT 'manual',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    trigger_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS subagent_tasks (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    goal TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    progress_text TEXT NOT NULL DEFAULT '已启动子智能体…',
+                    result TEXT NOT NULL DEFAULT '',
+                    image_url TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS runtime_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS schedules (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'cron',
+                    expr TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    use_search INTEGER NOT NULL DEFAULT 0,
+                    last_run_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS notifications (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'heartbeat',
+                    is_read INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_notifications_created
+                    ON notifications(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS mcp_servers (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    auth_header TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    tools_cache TEXT NOT NULL DEFAULT '[]',
+                    last_sync_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            self._seed_default_schedules(conn)
+            # Safe migrations for existing SQLite databases on 10400
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(memories)").fetchall()
+            }
+            migrations = [
+                ("title", "ALTER TABLE memories ADD COLUMN title TEXT NOT NULL DEFAULT ''"),
+                ("tags", "ALTER TABLE memories ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'"),
+                ("importance", "ALTER TABLE memories ADD COLUMN importance INTEGER NOT NULL DEFAULT 3"),
+                ("pinned", "ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"),
+                ("source", "ALTER TABLE memories ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'"),
+            ]
+            for col_name, ddl in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(ddl)
+
+    # --- Runtime Settings (Persisted Admin Console Overrides) ---
+
+    def get_runtime_settings(self) -> dict[str, str]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT key, value FROM runtime_settings").fetchall()
+            return {r["key"]: r["value"] for r in rows}
+
+    def set_runtime_settings(self, updates: dict[str, str]) -> dict[str, str]:
+        now = _utc_now()
+        with self.connect() as conn:
+            for k, v in updates.items():
+                conn.execute(
+                    """
+                    INSERT INTO runtime_settings (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                    """,
+                    (k, str(v), now),
+                )
+        return self.get_runtime_settings()
+
+    def effective_config(self) -> dict[str, str]:
+        ov = self.get_runtime_settings()
+        return {
+            "default_model": ov.get("default_model") or settings.default_model,
+            "vision_model": ov.get("vision_model") or settings.vision_model or ov.get("default_model") or settings.default_model,
+            "image_model": ov.get("image_model") or settings.image_model,
+            "reasoning_effort": ov.get("reasoning_effort", settings.reasoning_effort),
+            "searxng_url": ov.get("searxng_url") if "searxng_url" in ov else settings.searxng_url,
+            "ntfy_url": ov.get("ntfy_url") if "ntfy_url" in ov else settings.ntfy_url,
+            "ntfy_topic": ov.get("ntfy_topic") if "ntfy_topic" in ov else settings.ntfy_topic,
+            "timezone": ov.get("timezone") or settings.timezone,
+            "proactive_enabled": ov.get("proactive_enabled", "true"),
+            "proactive_base_minutes": ov.get("proactive_base_minutes", "30"),
+            "proactive_jitter_minutes": ov.get("proactive_jitter_minutes", "12"),
+            "proactive_quiet_start": ov.get("proactive_quiet_start", "23:30"),
+            "proactive_quiet_end": ov.get("proactive_quiet_end", "08:00"),
+            "auto_memory_enabled": ov.get("auto_memory_enabled", "true"),
+        }
+
+    def _seed_default_schedules(self, conn: sqlite3.Connection) -> None:
+        count = conn.execute("SELECT COUNT(*) FROM schedules").fetchone()[0]
+        if count > 0:
+            return
+        now = _utc_now()
+        defaults = [
+            (
+                "sched-morning-toronto",
+                "早安多伦多 · 暖心气象",
+                "cron",
+                "30 8 * * *",
+                "请查一下多伦多今天的实时天气与体感温度，用 Yuki 温柔治愈雪女的口吻说早安，顺便贴心提醒穿衣或带伞，简短暖心 2~4 句。",
+                1,
+                1,
+            ),
+            (
+                "sched-noon-checkin",
+                "午间小憩 · 提醒吃饭",
+                "cron",
+                "30 12 * * *",
+                "现在是多伦多中午，用 Yuki 温柔带点小俏皮的语气关心用户中午吃什么、别一直盯着屏幕，结合最近聊过的话题自然发 2~3 句。",
+                1,
+                0,
+            ),
+            (
+                "sched-evening-breeze",
+                "傍晚收工 · 暖灯相伴",
+                "cron",
+                "0 18 * * *",
+                "现在是多伦多傍晚，用 Yuki 温柔治愈的语气问候辛苦了一天，提醒放松和晚间保暖，简短亲切 2~3 句。",
+                1,
+                0,
+            ),
+            (
+                "sched-goodnight",
+                "睡前晚安 · 温柔陪伴",
+                "cron",
+                "45 22 * * *",
+                "现在是多伦多晚上快十一点啦，用 Yuki 轻柔治愈的语气陪用户说声晚安、提醒早点休息别熬夜，2~3 句即可。",
+                1,
+                0,
+            ),
+        ]
+        for sid, name, kind, expr, prompt, enabled, use_search in defaults:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO schedules (id, name, kind, expr, prompt, enabled, use_search, last_run_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (sid, name, kind, expr, prompt, enabled, use_search, now),
+            )
+
+    # --- Recurring Schedules ---
+
+    def list_schedules(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM schedules ORDER BY created_at ASC"
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["enabled"] = bool(d["enabled"])
+                d["use_search"] = bool(d["use_search"])
+                out.append(d)
+            return out
+
+    def get_schedule(self, sched_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM schedules WHERE id = ?", (sched_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["enabled"] = bool(d["enabled"])
+            d["use_search"] = bool(d["use_search"])
+            return d
+
+    def create_schedule(
+        self,
+        name: str,
+        expr: str,
+        prompt: str,
+        kind: str = "cron",
+        enabled: bool = True,
+        use_search: bool = False,
+    ) -> dict[str, Any]:
+        sid = uuid.uuid4().hex
+        now = _utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO schedules (id, name, kind, expr, prompt, enabled, use_search, last_run_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    sid,
+                    name.strip(),
+                    kind.strip() or "cron",
+                    expr.strip(),
+                    prompt.strip(),
+                    1 if enabled else 0,
+                    1 if use_search else 0,
+                    now,
+                ),
+            )
+        return self.get_schedule(sid)  # type: ignore[return-value]
+
+    def update_schedule(
+        self,
+        sched_id: str,
+        name: str | None = None,
+        kind: str | None = None,
+        expr: str | None = None,
+        prompt: str | None = None,
+        enabled: bool | None = None,
+        use_search: bool | None = None,
+        last_run_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        cur = self.get_schedule(sched_id)
+        if not cur:
+            return None
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE schedules
+                SET name = ?, kind = ?, expr = ?, prompt = ?, enabled = ?, use_search = ?, last_run_at = ?
+                WHERE id = ?
+                """,
+                (
+                    name.strip() if name is not None else cur["name"],
+                    kind.strip() if kind is not None else cur["kind"],
+                    expr.strip() if expr is not None else cur["expr"],
+                    prompt.strip() if prompt is not None else cur["prompt"],
+                    1 if (enabled if enabled is not None else cur["enabled"]) else 0,
+                    1 if (use_search if use_search is not None else cur["use_search"]) else 0,
+                    last_run_at if last_run_at is not None else cur["last_run_at"],
+                    sched_id,
+                ),
+            )
+        return self.get_schedule(sched_id)
+
+    def delete_schedule(self, sched_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM schedules WHERE id = ?", (sched_id,))
+            return cur.rowcount > 0
+
+    # --- Proactive Notifications ---
+
+    def add_notification(
+        self,
+        title: str,
+        body: str,
+        kind: str = "heartbeat",
+        conversation_id: str = "",
+    ) -> dict[str, Any]:
+        nid = uuid.uuid4().hex
+        now = _utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO notifications (id, conversation_id, title, body, kind, is_read, created_at)
+                VALUES (?, ?, ?, ?, ?, 0, ?)
+                """,
+                (nid, conversation_id, title.strip(), body.strip(), kind, now),
+            )
+        return {
+            "id": nid,
+            "conversation_id": conversation_id,
+            "title": title.strip(),
+            "body": body.strip(),
+            "kind": kind,
+            "is_read": False,
+            "created_at": now,
+        }
+
+    def list_notifications(
+        self, unread_only: bool = False, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if unread_only:
+                rows = conn.execute(
+                    "SELECT * FROM notifications WHERE is_read = 0 ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM notifications ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["is_read"] = bool(d["is_read"])
+                out.append(d)
+            return out
+
+    def mark_notifications_read(self, ids: list[str] | None = None) -> int:
+        with self.connect() as conn:
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                cur = conn.execute(
+                    f"UPDATE notifications SET is_read = 1 WHERE id IN ({placeholders})",
+                    ids,
+                )
+            else:
+                cur = conn.execute("UPDATE notifications SET is_read = 1 WHERE is_read = 0")
+            return cur.rowcount
+
+    # --- Conversations ---
+
+    def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.title, c.persona, c.created_at, c.updated_at,
+                       (SELECT m.content FROM messages m
+                        WHERE m.conversation_id = c.id
+                        ORDER BY m.created_at DESC LIMIT 1) AS last_message
+                FROM conversations c
+                ORDER BY c.updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_conversation(self, conv_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM conversations WHERE id = ?", (conv_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def create_conversation(
+        self, title: str = "新对话", persona: str = "grok", conv_id: str | None = None
+    ) -> dict[str, Any]:
+        cid = conv_id or uuid.uuid4().hex
+        now = _utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO conversations (id, title, persona, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (cid, title, persona, now, now),
+            )
+        return {
+            "id": cid,
+            "title": title,
+            "persona": persona,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def update_conversation(
+        self, conv_id: str, title: str | None = None, persona: str | None = None
+    ) -> None:
+        now = _utc_now()
+        with self.connect() as conn:
+            if title is not None and persona is not None:
+                conn.execute(
+                    "UPDATE conversations SET title = ?, persona = ?, updated_at = ? WHERE id = ?",
+                    (title, persona, now, conv_id),
+                )
+            elif title is not None:
+                conn.execute(
+                    "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                    (title, now, conv_id),
+                )
+            elif persona is not None:
+                conn.execute(
+                    "UPDATE conversations SET persona = ?, updated_at = ? WHERE id = ?",
+                    (persona, now, conv_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                    (now, conv_id),
+                )
+
+    def delete_conversation(self, conv_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+            return cur.rowcount > 0
+
+    # --- Messages ---
+
+    def add_message(
+        self,
+        conversation_id: str,
+        role: str,
+        content: str,
+        image_url: str | None = None,
+        tool_events: list[str] | None = None,
+    ) -> dict[str, Any]:
+        mid = uuid.uuid4().hex
+        now = _utc_now()
+        tool_json = json.dumps(tool_events, ensure_ascii=False) if tool_events else None
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO messages (id, conversation_id, role, content, image_url, tool_events, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (mid, conversation_id, role, content, image_url, tool_json, now),
+            )
+            conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (now, conversation_id),
+            )
+        return {
+            "id": mid,
+            "conversation_id": conversation_id,
+            "role": role,
+            "content": content,
+            "image_url": image_url,
+            "tool_events": tool_events or [],
+            "created_at": now,
+        }
+
+    def list_messages(self, conversation_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT * FROM messages
+                    WHERE conversation_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                ) sub
+                ORDER BY created_at ASC
+                """,
+                (conversation_id, limit),
+            ).fetchall()
+            result = []
+            for r in rows:
+                d = dict(r)
+                d["tool_events"] = json.loads(d["tool_events"]) if d["tool_events"] else []
+                result.append(d)
+            return result
+
+    # --- Memories (Upgraded: title, tags, importance, pinned, source) ---
+
+    def _deserialize_memory(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["tags"] = json.loads(d.get("tags") or "[]")
+        except Exception:
+            d["tags"] = []
+        d["pinned"] = bool(d.get("pinned", 0))
+        d["importance"] = int(d.get("importance", 3))
+        return d
+
+    def add_memory(
+        self,
+        content: str,
+        category: str = "fact",
+        title: str = "",
+        tags: list[str] | None = None,
+        importance: int = 3,
+        pinned: bool = False,
+        source: str = "manual",
+    ) -> dict[str, Any]:
+        clean = content.strip()
+        clean_title = title.strip() or clean[:24]
+        clean_tags = [t.strip() for t in (tags or []) if t.strip()]
+        imp = max(1, min(5, int(importance)))
+        pin_int = 1 if pinned else 0
+        now = _utc_now()
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM memories WHERE content = ?", (clean,)
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE memories
+                    SET title = ?, category = ?, tags = ?, importance = ?, pinned = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        clean_title,
+                        category,
+                        json.dumps(clean_tags, ensure_ascii=False),
+                        imp,
+                        pin_int,
+                        now,
+                        existing["id"],
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM memories WHERE id = ?", (existing["id"],)
+                ).fetchone()
+                return self._deserialize_memory(row)
+
+            mid = uuid.uuid4().hex
+            conn.execute(
+                """
+                INSERT INTO memories (id, title, category, content, tags, importance, pinned, source, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    clean_title,
+                    category,
+                    clean,
+                    json.dumps(clean_tags, ensure_ascii=False),
+                    imp,
+                    pin_int,
+                    source,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
+            return self._deserialize_memory(row)
+
+    def update_memory(
+        self,
+        memory_id: str,
+        title: str | None = None,
+        content: str | None = None,
+        category: str | None = None,
+        tags: list[str] | None = None,
+        importance: int | None = None,
+        pinned: bool | None = None,
+    ) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+            if not row:
+                return None
+            cur = self._deserialize_memory(row)
+            now = _utc_now()
+            new_title = title.strip() if title is not None else cur["title"]
+            new_content = content.strip() if content is not None else cur["content"]
+            new_cat = category if category is not None else cur["category"]
+            new_tags = [t.strip() for t in tags if t.strip()] if tags is not None else cur["tags"]
+            new_imp = max(1, min(5, int(importance))) if importance is not None else cur["importance"]
+            new_pin = 1 if (pinned if pinned is not None else cur["pinned"]) else 0
+            conn.execute(
+                """
+                UPDATE memories
+                SET title = ?, content = ?, category = ?, tags = ?, importance = ?, pinned = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_title,
+                    new_content,
+                    new_cat,
+                    json.dumps(new_tags, ensure_ascii=False),
+                    new_imp,
+                    new_pin,
+                    now,
+                    memory_id,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+            return self._deserialize_memory(updated)
+
+    def list_memories(
+        self, limit: int = 200, category: str | None = None, query: str | None = None
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM memories ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            items = [self._deserialize_memory(r) for r in rows]
+        if category and category != "all":
+            items = [m for m in items if m["category"] == category]
+        if query and query.strip():
+            q = query.strip().lower()
+            items = [
+                m
+                for m in items
+                if q in m["title"].lower()
+                or q in m["content"].lower()
+                or q in " ".join(m["tags"]).lower()
+                or q in m["category"].lower()
+            ]
+        return items
+
+    def search_memories(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        all_rows = self.list_memories(limit=300)
+        pinned_rows = [r for r in all_rows if r["pinned"]]
+        unpinned = [r for r in all_rows if not r["pinned"]]
+
+        tokens = [t.strip().lower() for t in query.split() if len(t.strip()) >= 2]
+        if not tokens:
+            return (pinned_rows + unpinned)[:limit]
+
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for row in unpinned:
+            hay = f"{row['title']} {row['category']} {' '.join(row['tags'])} {row['content']}".lower()
+            score = sum(2 if tok in row["title"].lower() else 1 for tok in tokens if tok in hay)
+            if score > 0:
+                scored.append((score + row["importance"], row))
+        scored.sort(key=lambda x: (x[0], x[1]["updated_at"]), reverse=True)
+
+        recalled = [r for _, r in scored]
+        if not recalled:
+            recalled = unpinned[: max(0, limit - len(pinned_rows))]
+        return (pinned_rows + recalled)[:limit]
+
+    def delete_memory(self, memory_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            return cur.rowcount > 0
+
+    # --- Reminders ---
+
+    def add_reminder(self, title: str, trigger_at: str, note: str = "") -> dict[str, Any]:
+        rid = uuid.uuid4().hex
+        now = _utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO reminders (id, title, note, trigger_at, status, created_at)
+                VALUES (?, ?, ?, ?, 'pending', ?)
+                """,
+                (rid, title.strip(), note.strip(), trigger_at.strip(), now),
+            )
+        return {
+            "id": rid,
+            "title": title.strip(),
+            "note": note.strip(),
+            "trigger_at": trigger_at.strip(),
+            "status": "pending",
+            "created_at": now,
+        }
+
+    def list_reminders(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM reminders WHERE status = ? ORDER BY trigger_at ASC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM reminders ORDER BY created_at DESC LIMIT 100"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_reminder_triggered(self, reminder_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE reminders SET status = 'triggered' WHERE id = ?",
+                (reminder_id,),
+            )
+
+    def delete_reminder(self, reminder_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
+            return cur.rowcount > 0
+
+    # --- Background Subagent Tasks ---
+
+    def create_subagent_task(
+        self, conversation_id: str, title: str, goal: str
+    ) -> dict[str, Any]:
+        tid = uuid.uuid4().hex
+        now = _utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO subagent_tasks (id, conversation_id, title, goal, status, progress_text, result, image_url, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'running', '已派发给后台子智能体…', '', NULL, ?, ?)
+                """,
+                (tid, conversation_id, title.strip(), goal.strip(), now, now),
+            )
+        return self.get_subagent_task(tid)  # type: ignore[return-value]
+
+    def get_subagent_task(self, task_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM subagent_tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def update_subagent_task(
+        self,
+        task_id: str,
+        status: str | None = None,
+        progress_text: str | None = None,
+        result: str | None = None,
+        image_url: str | None = None,
+    ) -> dict[str, Any] | None:
+        existing = self.get_subagent_task(task_id)
+        if not existing:
+            return None
+        now = _utc_now()
+        new_status = status if status is not None else existing["status"]
+        new_progress = progress_text if progress_text is not None else existing["progress_text"]
+        new_result = result if result is not None else existing["result"]
+        new_img = image_url if image_url is not None else existing["image_url"]
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE subagent_tasks
+                SET status = ?, progress_text = ?, result = ?, image_url = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_status, new_progress, new_result, new_img, now, task_id),
+            )
+        return self.get_subagent_task(task_id)
+
+    def list_subagent_tasks(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM subagent_tasks ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_subagent_task(self, task_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM subagent_tasks WHERE id = ?", (task_id,))
+            return cur.rowcount > 0
+
+    # --- MCP Servers ---
+
+    def _deserialize_mcp(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["enabled"] = bool(d["enabled"])
+        try:
+            d["tools_cache"] = json.loads(d.get("tools_cache") or "[]")
+        except Exception:
+            d["tools_cache"] = []
+        return d
+
+    def list_mcp_servers(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM mcp_servers ORDER BY created_at ASC").fetchall()
+            return [self._deserialize_mcp(r) for r in rows]
+
+    def get_mcp_server(self, server_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (server_id,)).fetchone()
+            return self._deserialize_mcp(row) if row else None
+
+    def create_mcp_server(
+        self, name: str, url: str, auth_header: str = "", enabled: bool = True
+    ) -> dict[str, Any]:
+        sid = uuid.uuid4().hex
+        now = _utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO mcp_servers (id, name, url, auth_header, enabled, tools_cache, last_sync_at, created_at)
+                VALUES (?, ?, ?, ?, ?, '[]', NULL, ?)
+                """,
+                (sid, name.strip(), url.strip(), auth_header.strip(), 1 if enabled else 0, now),
+            )
+        return self.get_mcp_server(sid)  # type: ignore[return-value]
+
+    def update_mcp_server(
+        self,
+        server_id: str,
+        name: str | None = None,
+        url: str | None = None,
+        auth_header: str | None = None,
+        enabled: bool | None = None,
+        tools_cache: list[dict[str, Any]] | None = None,
+        last_sync_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        cur = self.get_mcp_server(server_id)
+        if not cur:
+            return None
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE mcp_servers
+                SET name = ?, url = ?, auth_header = ?, enabled = ?, tools_cache = ?, last_sync_at = ?
+                WHERE id = ?
+                """,
+                (
+                    name.strip() if name is not None else cur["name"],
+                    url.strip() if url is not None else cur["url"],
+                    auth_header.strip() if auth_header is not None else cur["auth_header"],
+                    1 if (enabled if enabled is not None else cur["enabled"]) else 0,
+                    json.dumps(
+                        tools_cache if tools_cache is not None else cur["tools_cache"],
+                        ensure_ascii=False,
+                    ),
+                    last_sync_at if last_sync_at is not None else cur["last_sync_at"],
+                    server_id,
+                ),
+            )
+        return self.get_mcp_server(server_id)
+
+    def delete_mcp_server(self, server_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM mcp_servers WHERE id = ?", (server_id,))
+            return cur.rowcount > 0
+
+    def stats(self) -> dict[str, int]:
+        with self.connect() as conn:
+            return {
+                "conversations": conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0],
+                "messages": conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
+                "memories": conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0],
+                "pinned_memories": conn.execute("SELECT COUNT(*) FROM memories WHERE pinned = 1").fetchone()[0],
+                "reminders_pending": conn.execute("SELECT COUNT(*) FROM reminders WHERE status = 'pending'").fetchone()[0],
+                "tasks_running": conn.execute("SELECT COUNT(*) FROM subagent_tasks WHERE status = 'running'").fetchone()[0],
+                "tasks_total": conn.execute("SELECT COUNT(*) FROM subagent_tasks").fetchone()[0],
+            }
+
+
+db = Database()

@@ -1,0 +1,684 @@
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
+from openai import AsyncOpenAI
+from pydantic import BaseModel, Field
+
+from app.agent import stream_chat_turn
+from app.config import settings
+from app.db import db
+from app.infra import full_infra_health_report, get_docker_logs, list_docker_containers
+from app.mcp_bridge import sync_mcp_server_tools
+from app.personas import PERSONAS
+from app.senmaas_cred import get_senmaas_cred_status, renew_senmaas_cred
+from app.proactive import (
+    get_next_heartbeat_at,
+    is_in_quiet_hours,
+    run_heartbeat_tick,
+    schedule_next_random_heartbeat,
+)
+from app.scheduler import (
+    execute_schedule_by_id,
+    reload_schedule_jobs,
+    start_scheduler,
+    stop_scheduler,
+)
+from app.subagents import launch_subagent_task, sse_event_stream
+from app.workspace import workspace
+
+ADMIN_HTML_PATH = Path(__file__).parent / "static" / "admin.html"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    workspace.ensure_initialized()
+    start_scheduler()
+    try:
+        yield
+    finally:
+        stop_scheduler()
+
+
+app = FastAPI(title="Yuki Personal Assistant API", version="0.2.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def verify_auth(authorization: str | None = Header(default=None)) -> None:
+    if not settings.app_auth_token:
+        return
+    expected = f"Bearer {settings.app_auth_token}"
+    if authorization != expected:
+        raise HTTPException(status_code=401, detail="Invalid or missing auth token")
+
+
+# --- Schemas ---
+
+
+class CreateConversationReq(BaseModel):
+    title: str = "新对话"
+    persona: str = "grok"
+
+
+class ChatStreamReq(BaseModel):
+    conversation_id: str | None = None
+    message: str = Field(..., min_length=1)
+    persona: str = "grok"
+    image_base64: str | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
+    enable_search: bool = True
+
+
+class CreateMemoryReq(BaseModel):
+    content: str = Field(..., min_length=1)
+    category: str = "fact"
+    title: str = ""
+    tags: list[str] = Field(default_factory=list)
+    importance: int = 3
+    pinned: bool = False
+
+
+class UpdateMemoryReq(BaseModel):
+    title: str | None = None
+    content: str | None = None
+    category: str | None = None
+    tags: list[str] | None = None
+    importance: int | None = None
+    pinned: bool | None = None
+
+
+class CreateReminderReq(BaseModel):
+    title: str = Field(..., min_length=1)
+    trigger_at: str = Field(..., min_length=1)
+    note: str = ""
+
+
+class DispatchTaskReq(BaseModel):
+    title: str = Field(..., min_length=1)
+    goal: str = Field(..., min_length=1)
+    conversation_id: str = ""
+
+
+class WorkspaceWriteReq(BaseModel):
+    path: str = Field(..., min_length=1)
+    content: str = ""
+    append: bool = False
+
+
+class RuntimeSettingsReq(BaseModel):
+    default_model: str | None = None
+    vision_model: str | None = None
+    image_model: str | None = None
+    reasoning_effort: str | None = None
+    searxng_url: str | None = None
+    ntfy_url: str | None = None
+    ntfy_topic: str | None = None
+    timezone: str | None = None
+    proactive_enabled: str | None = None
+    proactive_base_minutes: str | None = None
+    proactive_jitter_minutes: str | None = None
+    proactive_quiet_start: str | None = None
+    proactive_quiet_end: str | None = None
+    auto_memory_enabled: str | None = None
+
+
+class CreateMcpServerReq(BaseModel):
+    name: str = Field(..., min_length=1)
+    url: str = Field(..., min_length=1)
+    auth_header: str = ""
+    enabled: bool = True
+
+
+class UpdateMcpServerReq(BaseModel):
+    name: str | None = None
+    url: str | None = None
+    auth_header: str | None = None
+    enabled: bool | None = None
+
+
+class SenmaasRenewReq(BaseModel):
+    target: str = "ssh"
+    check: bool = False
+    verify: bool = False
+    force: bool = False
+    target_ip: str | None = None
+    db_target: str | None = None
+
+
+class CreateScheduleReq(BaseModel):
+    name: str = Field(..., min_length=1)
+    kind: str = "cron"
+    expr: str = Field(..., min_length=1)
+    prompt: str = Field(..., min_length=1)
+    enabled: bool = True
+    use_search: bool = False
+
+
+class UpdateScheduleReq(BaseModel):
+    name: str | None = None
+    kind: str | None = None
+    expr: str | None = None
+    prompt: str | None = None
+    enabled: bool | None = None
+    use_search: bool | None = None
+
+
+class MarkReadReq(BaseModel):
+    ids: list[str] | None = None
+
+
+class SpeechReq(BaseModel):
+    text: str = Field(..., min_length=1)
+    voice: str | None = None
+
+
+# --- Web Admin Console Routes ---
+
+
+@app.get("/", include_in_schema=False)
+async def root_redirect():
+    return RedirectResponse(url="/admin")
+
+
+@app.get("/admin", response_class=HTMLResponse, include_in_schema=False)
+async def admin_console():
+    if not ADMIN_HTML_PATH.exists():
+        raise HTTPException(status_code=404, detail="Admin UI not found")
+    return HTMLResponse(ADMIN_HTML_PATH.read_text(encoding="utf-8"))
+
+
+# --- Health & Admin Overview ---
+
+
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    cfg = db.effective_config()
+    return {
+        "status": "ok",
+        "default_model": cfg["default_model"],
+        "reasoning_effort": cfg["reasoning_effort"],
+        "auth_enabled": bool(settings.app_auth_token),
+        "search_backend": (
+            "searxng"
+            if cfg["searxng_url"]
+            else ("tavily" if settings.tavily_api_key else "duckduckgo")
+        ),
+    }
+
+
+@app.get("/api/admin/overview", dependencies=[Depends(verify_auth)])
+async def admin_overview() -> dict[str, Any]:
+    cfg = db.effective_config()
+    files = workspace.list_files()
+    return {
+        "stats": {**db.stats(), "workspace_files": len(files)},
+        "config": {
+            **cfg,
+            "openai_base_url": settings.openai_base_url,
+            "auth_enabled": bool(settings.app_auth_token),
+            "workspace_root": str(workspace.root),
+        },
+        "personas": [
+            {"id": p.id, "name": p.name, "tagline": p.tagline, "system_prompt": p.system_prompt}
+            for p in PERSONAS.values()
+        ],
+    }
+
+
+@app.get("/api/admin/settings", dependencies=[Depends(verify_auth)])
+async def get_admin_settings() -> dict[str, Any]:
+    return db.effective_config()
+
+
+@app.put("/api/admin/settings", dependencies=[Depends(verify_auth)])
+async def update_admin_settings(req: RuntimeSettingsReq) -> dict[str, Any]:
+    updates = {k: v for k, v in req.model_dump().items() if v is not None}
+    if updates:
+        db.set_runtime_settings(updates)
+        if any(k.startswith("proactive_") or k == "timezone" for k in updates):
+            schedule_next_random_heartbeat(db.effective_config())
+            reload_schedule_jobs()
+    return db.effective_config()
+
+
+@app.get("/api/admin/models", dependencies=[Depends(verify_auth)])
+async def list_upstream_models() -> dict[str, Any]:
+    client = AsyncOpenAI(
+        api_key=settings.openai_api_key or "not-set",
+        base_url=settings.openai_base_url,
+    )
+    try:
+        resp = await client.models.list()
+        ids = sorted([m.id for m in resp.data if getattr(m, "id", None)])
+        return {"models": ids}
+    except Exception as exc:
+        return {"models": [], "error": str(exc)}
+
+
+# --- Workspace API ---
+
+
+@app.get("/api/workspace/files", dependencies=[Depends(verify_auth)])
+async def list_workspace_files(subdir: str = "") -> list[dict[str, Any]]:
+    try:
+        return workspace.list_files(subdir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/workspace/file", dependencies=[Depends(verify_auth)])
+async def read_workspace_file(path: str = Query(..., min_length=1)) -> dict[str, Any]:
+    try:
+        return workspace.read_file(path, max_chars=200000)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.put("/api/workspace/file", dependencies=[Depends(verify_auth)])
+async def write_workspace_file(req: WorkspaceWriteReq) -> dict[str, Any]:
+    try:
+        return workspace.write_file(req.path, req.content, append=req.append)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/workspace/file", dependencies=[Depends(verify_auth)])
+async def delete_workspace_file(path: str = Query(..., min_length=1)) -> dict[str, bool]:
+    try:
+        deleted = workspace.delete_file(path)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="File not found")
+        return {"deleted": True}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --- Personas & Conversations ---
+
+
+@app.get("/api/personas", dependencies=[Depends(verify_auth)])
+async def list_personas() -> list[dict[str, str]]:
+    return [
+        {"id": p.id, "name": p.name, "tagline": p.tagline}
+        for p in PERSONAS.values()
+    ]
+
+
+@app.get("/api/conversations", dependencies=[Depends(verify_auth)])
+async def list_conversations() -> list[dict[str, Any]]:
+    return db.list_conversations()
+
+
+@app.post("/api/conversations", dependencies=[Depends(verify_auth)])
+async def create_conversation(req: CreateConversationReq) -> dict[str, Any]:
+    return db.create_conversation(title=req.title, persona=req.persona)
+
+
+@app.delete("/api/conversations/{conv_id}", dependencies=[Depends(verify_auth)])
+async def delete_conversation(conv_id: str) -> dict[str, bool]:
+    deleted = db.delete_conversation(conv_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return {"deleted": True}
+
+
+@app.get("/api/conversations/{conv_id}/messages", dependencies=[Depends(verify_auth)])
+async def get_messages(conv_id: str) -> list[dict[str, Any]]:
+    if not db.get_conversation(conv_id):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return db.list_messages(conv_id)
+
+
+@app.post("/api/chat/stream", dependencies=[Depends(verify_auth)])
+async def chat_stream(req: ChatStreamReq) -> StreamingResponse:
+    generator = stream_chat_turn(
+        database=db,
+        conversation_id=req.conversation_id,
+        user_message=req.message,
+        persona_id=req.persona,
+        image_base64=req.image_base64,
+        model_override=req.model,
+        enable_search=req.enable_search,
+        reasoning_effort_override=req.reasoning_effort,
+    )
+    return StreamingResponse(
+        generator,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# --- Upgraded Memory System ---
+
+
+@app.get("/api/memories", dependencies=[Depends(verify_auth)])
+async def list_memories(
+    q: str | None = None, category: str | None = None
+) -> list[dict[str, Any]]:
+    return db.list_memories(category=category, query=q)
+
+
+@app.post("/api/memories", dependencies=[Depends(verify_auth)])
+async def create_memory(req: CreateMemoryReq) -> dict[str, Any]:
+    return db.add_memory(
+        content=req.content,
+        category=req.category,
+        title=req.title,
+        tags=req.tags,
+        importance=req.importance,
+        pinned=req.pinned,
+        source="manual",
+    )
+
+
+@app.put("/api/memories/{memory_id}", dependencies=[Depends(verify_auth)])
+async def update_memory(memory_id: str, req: UpdateMemoryReq) -> dict[str, Any]:
+    updated = db.update_memory(
+        memory_id=memory_id,
+        title=req.title,
+        content=req.content,
+        category=req.category,
+        tags=req.tags,
+        importance=req.importance,
+        pinned=req.pinned,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return updated
+
+
+@app.delete("/api/memories/{memory_id}", dependencies=[Depends(verify_auth)])
+async def delete_memory(memory_id: str) -> dict[str, bool]:
+    if not db.delete_memory(memory_id):
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return {"deleted": True}
+
+
+# --- Proactive Heartbeat, Recurring Schedules & Notifications ---
+
+
+@app.get("/api/proactive/status", dependencies=[Depends(verify_auth)])
+async def proactive_status() -> dict[str, Any]:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    cfg = db.effective_config()
+    try:
+        tz = ZoneInfo(cfg.get("timezone") or settings.timezone)
+    except Exception:
+        tz = ZoneInfo("America/Toronto")
+    now_local = datetime.now(tz)
+    next_at = get_next_heartbeat_at(cfg)
+    return {
+        "enabled": cfg.get("proactive_enabled", "true").lower() in ("true", "1", "yes"),
+        "base_minutes": int(cfg.get("proactive_base_minutes", "30")),
+        "jitter_minutes": int(cfg.get("proactive_jitter_minutes", "12")),
+        "quiet_start": cfg.get("proactive_quiet_start", "23:30"),
+        "quiet_end": cfg.get("proactive_quiet_end", "08:00"),
+        "timezone": cfg.get("timezone", "America/Toronto"),
+        "in_quiet_hours": is_in_quiet_hours(cfg, now_local),
+        "now_local": now_local.isoformat(),
+        "next_heartbeat_at": next_at.isoformat(),
+    }
+
+
+@app.post("/api/proactive/trigger", dependencies=[Depends(verify_auth)])
+async def trigger_proactive_now() -> dict[str, Any]:
+    res = await run_heartbeat_tick(db, force=True)
+    return {"ok": True, **(res or {})}
+
+
+@app.get("/api/schedules", dependencies=[Depends(verify_auth)])
+async def list_schedules() -> list[dict[str, Any]]:
+    return db.list_schedules()
+
+
+@app.post("/api/schedules", dependencies=[Depends(verify_auth)])
+async def create_schedule(req: CreateScheduleReq) -> dict[str, Any]:
+    sched = db.create_schedule(
+        name=req.name,
+        kind=req.kind,
+        expr=req.expr,
+        prompt=req.prompt,
+        enabled=req.enabled,
+        use_search=req.use_search,
+    )
+    reload_schedule_jobs()
+    return sched
+
+
+@app.put("/api/schedules/{sched_id}", dependencies=[Depends(verify_auth)])
+async def update_schedule(sched_id: str, req: UpdateScheduleReq) -> dict[str, Any]:
+    updated = db.update_schedule(
+        sched_id=sched_id,
+        name=req.name,
+        kind=req.kind,
+        expr=req.expr,
+        prompt=req.prompt,
+        enabled=req.enabled,
+        use_search=req.use_search,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    reload_schedule_jobs()
+    return updated
+
+
+@app.delete("/api/schedules/{sched_id}", dependencies=[Depends(verify_auth)])
+async def delete_schedule(sched_id: str) -> dict[str, bool]:
+    if not db.delete_schedule(sched_id):
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    reload_schedule_jobs()
+    return {"deleted": True}
+
+
+@app.post("/api/schedules/{sched_id}/trigger", dependencies=[Depends(verify_auth)])
+async def trigger_schedule_now(sched_id: str) -> dict[str, Any]:
+    res = await execute_schedule_by_id(sched_id)
+    if res is None:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    return {"ok": True, **res}
+
+
+@app.get("/api/notifications", dependencies=[Depends(verify_auth)])
+async def list_notifications(
+    unread_only: bool = False, limit: int = 30
+) -> list[dict[str, Any]]:
+    return db.list_notifications(unread_only=unread_only, limit=limit)
+
+
+@app.post("/api/notifications/read", dependencies=[Depends(verify_auth)])
+async def mark_notifications_read(req: MarkReadReq | None = None) -> dict[str, int]:
+    ids = req.ids if req else None
+    count = db.mark_notifications_read(ids=ids)
+    return {"marked": count}
+
+
+# --- Infrastructure Inspection & MCP Servers ---
+
+
+@app.get("/api/infra/health", dependencies=[Depends(verify_auth)])
+async def infra_health() -> dict[str, Any]:
+    return await full_infra_health_report()
+
+
+@app.get("/api/infra/docker", dependencies=[Depends(verify_auth)])
+async def infra_docker() -> dict[str, Any]:
+    return await list_docker_containers()
+
+
+@app.get("/api/infra/docker/{container_name}/logs", dependencies=[Depends(verify_auth)])
+async def infra_docker_logs(container_name: str, tail: int = 40) -> dict[str, Any]:
+    return await get_docker_logs(container_name, tail=tail)
+
+
+@app.get("/api/senmaas/cred/status", dependencies=[Depends(verify_auth)])
+async def senmaas_cred_status_api() -> dict[str, Any]:
+    return get_senmaas_cred_status()
+
+
+@app.post("/api/senmaas/cred/renew", dependencies=[Depends(verify_auth)])
+async def senmaas_cred_renew_api(req: SenmaasRenewReq) -> dict[str, Any]:
+    return await renew_senmaas_cred(
+        target=req.target,
+        check=req.check,
+        verify=req.verify,
+        force=req.force,
+        target_ip=req.target_ip,
+        db_target=req.db_target,
+    )
+
+
+@app.get("/api/mcp/servers", dependencies=[Depends(verify_auth)])
+async def list_mcp_servers() -> list[dict[str, Any]]:
+    servers = db.list_mcp_servers()
+    # Mask auth header in list response
+    for s in servers:
+        s["has_auth"] = bool(s.get("auth_header"))
+        s["auth_header"] = ""
+    return servers
+
+
+@app.post("/api/mcp/servers", dependencies=[Depends(verify_auth)])
+async def create_mcp_server(req: CreateMcpServerReq) -> dict[str, Any]:
+    srv = db.create_mcp_server(
+        name=req.name, url=req.url, auth_header=req.auth_header, enabled=req.enabled
+    )
+    srv["has_auth"] = bool(srv.get("auth_header"))
+    srv["auth_header"] = ""
+    return srv
+
+
+@app.put("/api/mcp/servers/{server_id}", dependencies=[Depends(verify_auth)])
+async def update_mcp_server(server_id: str, req: UpdateMcpServerReq) -> dict[str, Any]:
+    srv = db.update_mcp_server(
+        server_id=server_id,
+        name=req.name,
+        url=req.url,
+        auth_header=req.auth_header,
+        enabled=req.enabled,
+    )
+    if not srv:
+        raise HTTPException(status_code=404, detail="MCP server not found")
+    srv["has_auth"] = bool(srv.get("auth_header"))
+    srv["auth_header"] = ""
+    return srv
+
+
+@app.post("/api/mcp/servers/{server_id}/sync", dependencies=[Depends(verify_auth)])
+async def sync_mcp_server(server_id: str) -> dict[str, Any]:
+    try:
+        res = await sync_mcp_server_tools(db, server_id)
+        if res.get("server"):
+            res["server"]["has_auth"] = bool(res["server"].get("auth_header"))
+            res["server"]["auth_header"] = ""
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/mcp/servers/{server_id}", dependencies=[Depends(verify_auth)])
+async def delete_mcp_server(server_id: str) -> dict[str, bool]:
+    if not db.delete_mcp_server(server_id):
+        raise HTTPException(status_code=404, detail="MCP server not found")
+    return {"deleted": True}
+
+
+# --- Reminders & Subagent Tasks ---
+
+
+@app.get("/api/reminders", dependencies=[Depends(verify_auth)])
+async def list_reminders() -> list[dict[str, Any]]:
+    return db.list_reminders()
+
+
+@app.post("/api/reminders", dependencies=[Depends(verify_auth)])
+async def create_reminder(req: CreateReminderReq) -> dict[str, Any]:
+    return db.add_reminder(title=req.title, trigger_at=req.trigger_at, note=req.note)
+
+
+@app.delete("/api/reminders/{reminder_id}", dependencies=[Depends(verify_auth)])
+async def delete_reminder(reminder_id: str) -> dict[str, bool]:
+    if not db.delete_reminder(reminder_id):
+        raise HTTPException(status_code=404, detail="Reminder not found")
+    return {"deleted": True}
+
+
+@app.get("/api/tasks", dependencies=[Depends(verify_auth)])
+async def list_tasks() -> list[dict[str, Any]]:
+    return db.list_subagent_tasks()
+
+
+@app.post("/api/tasks", dependencies=[Depends(verify_auth)])
+async def dispatch_task(req: DispatchTaskReq) -> dict[str, Any]:
+    return launch_subagent_task(
+        database=db,
+        conversation_id=req.conversation_id,
+        title=req.title,
+        goal=req.goal,
+    )
+
+
+@app.delete("/api/tasks/{task_id}", dependencies=[Depends(verify_auth)])
+async def delete_task(task_id: str) -> dict[str, bool]:
+    if not db.delete_subagent_task(task_id):
+        raise HTTPException(status_code=404, detail="Task not found")
+    return {"deleted": True}
+
+
+@app.get("/api/events", dependencies=[Depends(verify_auth)])
+async def subscribe_events() -> StreamingResponse:
+    return StreamingResponse(
+        sse_event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/audio/transcribe", dependencies=[Depends(verify_auth)])
+async def transcribe_audio(file: UploadFile = File(...)) -> dict[str, str]:
+    client = AsyncOpenAI(
+        api_key=settings.openai_api_key or "not-set",
+        base_url=settings.openai_base_url,
+    )
+    data = await file.read()
+    resp = await client.audio.transcriptions.create(
+        model=settings.stt_model,
+        file=(file.filename or "audio.m4a", data),
+    )
+    return {"text": resp.text}
+
+
+@app.post("/api/audio/speech", dependencies=[Depends(verify_auth)])
+async def synthesize_speech(req: SpeechReq) -> Response:
+    client = AsyncOpenAI(
+        api_key=settings.openai_api_key or "not-set",
+        base_url=settings.openai_base_url,
+    )
+    resp = await client.audio.speech.create(
+        model=settings.tts_model,
+        voice=req.voice or settings.tts_voice,
+        input=req.text,
+    )
+    return Response(content=resp.content, media_type="audio/mpeg")

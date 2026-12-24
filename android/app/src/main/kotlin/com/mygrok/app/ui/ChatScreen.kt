@@ -1,0 +1,1292 @@
+package com.mygrok.app.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import coil.compose.AsyncImage
+import com.mygrok.app.data.AppSettings
+import com.mygrok.app.data.MemoryItem
+import com.mygrok.app.data.MessageItem
+import com.mygrok.app.data.ReminderItem
+import com.mygrok.app.data.SubagentTaskItem
+import com.mygrok.app.ui.components.GrokVoiceLivePanel
+import com.mygrok.app.ui.components.MarkdownText
+import com.mygrok.app.ui.components.ShimmerStatusPill
+import com.mygrok.app.ui.components.SubagentLiveIsland
+import com.mygrok.app.ui.components.YukiBreathingOrb
+import com.mygrok.app.ui.theme.GrokAccent
+import com.mygrok.app.ui.theme.GrokBlack
+import com.mygrok.app.ui.theme.GrokBorder
+import com.mygrok.app.ui.theme.GrokDanger
+import com.mygrok.app.ui.theme.GrokSuccess
+import com.mygrok.app.ui.theme.GrokSurface
+import com.mygrok.app.ui.theme.GrokSurfaceElevated
+import com.mygrok.app.ui.theme.GrokTextPrimary
+import com.mygrok.app.ui.theme.GrokTextSecondary
+import com.mygrok.app.ui.theme.GrokUserBubble
+import com.mygrok.app.update.AppUpdater
+import com.mygrok.app.update.UpdateState
+import com.mygrok.app.voice.ContinuousVoiceController
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChatScreen(
+    viewModel: ChatViewModel,
+    voiceController: ContinuousVoiceController,
+    onSpeakText: (String) -> Unit,
+    onStopSpeaking: () -> Unit
+) {
+    val state by viewModel.uiState.collectAsState()
+    val voiceState by voiceController.state.collectAsState()
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+
+    var showSettings by remember { mutableStateOf(false) }
+    var showHubSheet by remember { mutableStateOf(false) }
+    var hubInitialTab by remember { mutableIntStateOf(0) }
+    var showPersonaMenu by remember { mutableStateOf(false) }
+
+    val runningTasks = remember(state.subagentTasks) {
+        state.subagentTasks.filter { it.status == "running" }
+    }
+
+    val isNearBottom by remember {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val total = layout.totalItemsCount
+            if (total == 0) true
+            else {
+                val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
+                lastVisible >= total - 2
+            }
+        }
+    }
+
+    LaunchedEffect(voiceState.isActive) {
+        viewModel.voiceModeActive = voiceState.isActive
+    }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) viewModel.attachImage(uri)
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            voiceController.startVoiceMode()
+        }
+    }
+
+    fun toggleVoiceMode() {
+        if (voiceState.isActive) {
+            voiceController.stopVoiceMode()
+        } else {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                voiceController.startVoiceMode()
+            } else {
+                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
+
+    // Smoothly snap to the bottom anchor when new messages arrive (never fights user scrolling up)
+    LaunchedEffect(state.messages.size) {
+        if (state.messages.isNotEmpty()) {
+            listState.scrollToItem(state.messages.size)
+        }
+    }
+
+    // Follow streaming growth cleanly without cancelling animations every token
+    LaunchedEffect(state.isStreaming) {
+        if (state.isStreaming) {
+            viewModel.streamingText.collect { text ->
+                if (text.isNotEmpty() && isNearBottom) {
+                    val lastIdx = listState.layoutInfo.totalItemsCount - 1
+                    if (lastIdx >= 0) {
+                        listState.scrollToItem(lastIdx)
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(state.pendingSpokenText) {
+        val text = state.pendingSpokenText
+        if (!text.isNullOrBlank()) {
+            onSpeakText(text)
+            viewModel.consumePendingSpokenText()
+        }
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerContainerColor = GrokSurface,
+                drawerContentColor = GrokTextPrimary,
+                modifier = Modifier.width(300.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Yuki",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = GrokTextPrimary
+                    )
+                    Button(
+                        onClick = {
+                            focusManager.clearFocus()
+                            viewModel.startNewConversation()
+                            scope.launch { drawerState.close() }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = GrokAccent,
+                            contentColor = GrokBlack
+                        ),
+                        shape = RoundedCornerShape(20.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("新对话", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                HorizontalDivider(color = GrokBorder)
+                if (state.conversations.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("暂无历史对话", color = GrokTextSecondary, fontSize = 13.sp)
+                    }
+                } else {
+                    LazyColumn(modifier = Modifier.weight(1f)) {
+                        items(state.conversations, key = { it.id }) { conv ->
+                            val selected = conv.id == state.currentConversationId
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(if (selected) GrokSurfaceElevated else Color.Transparent)
+                                    .clickable {
+                                        focusManager.clearFocus()
+                                        viewModel.selectConversation(conv)
+                                        scope.launch { drawerState.close() }
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = conv.title,
+                                        color = GrokTextPrimary,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontSize = 14.sp
+                                    )
+                                    if (!conv.lastMessage.isNullOrBlank()) {
+                                        Text(
+                                            text = conv.lastMessage,
+                                            color = GrokTextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { viewModel.deleteConversation(conv.id) },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = "删除",
+                                        tint = GrokTextSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ) {
+        Scaffold(
+            containerColor = GrokBlack,
+            topBar = {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = GrokBlack,
+                        titleContentColor = GrokTextPrimary
+                    ),
+                    navigationIcon = {
+                        IconButton(onClick = {
+                            focusManager.clearFocus()
+                            scope.launch { drawerState.open() }
+                        }) {
+                            Icon(Icons.Default.Menu, contentDescription = "菜单", tint = GrokTextPrimary)
+                        }
+                    },
+                    title = {
+                        val activePersona = state.personas.firstOrNull { it.id == state.settings.personaId }
+                            ?: state.personas.first()
+                        Box {
+                            Surface(
+                                shape = RoundedCornerShape(22.dp),
+                                color = GrokSurfaceElevated,
+                                modifier = Modifier
+                                    .border(1.dp, GrokBorder, RoundedCornerShape(22.dp))
+                                    .clickable { showPersonaMenu = true }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = GrokAccent,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = activePersona.name,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = GrokTextPrimary
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showPersonaMenu,
+                                onDismissRequest = { showPersonaMenu = false },
+                                containerColor = GrokSurfaceElevated
+                            ) {
+                                state.personas.forEach { p ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(p.name, color = GrokTextPrimary, fontWeight = FontWeight.SemiBold)
+                                                Text(p.tagline, color = GrokTextSecondary, fontSize = 12.sp)
+                                            }
+                                        },
+                                        onClick = {
+                                            viewModel.selectPersona(p.id)
+                                            showPersonaMenu = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = {
+                            hubInitialTab = 0
+                            viewModel.loadMemoriesAndReminders()
+                            showHubSheet = true
+                        }) {
+                            Icon(
+                                Icons.Default.Bolt,
+                                contentDescription = "后台子智能体",
+                                tint = if (runningTasks.isNotEmpty()) GrokAccent else GrokTextPrimary
+                            )
+                        }
+                        IconButton(onClick = {
+                            hubInitialTab = 1
+                            viewModel.loadMemoriesAndReminders()
+                            showHubSheet = true
+                        }) {
+                            Icon(Icons.Default.Psychology, contentDescription = "记忆与提醒", tint = GrokTextPrimary)
+                        }
+                        IconButton(onClick = { showSettings = true }) {
+                            Icon(Icons.Default.Settings, contentDescription = "设置", tint = GrokTextPrimary)
+                        }
+                    }
+                )
+            }
+        ) { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(GrokBlack)
+                    .padding(padding)
+                    .imePadding()
+                    .navigationBarsPadding()
+            ) {
+                SubagentLiveIsland(
+                    runningTasks = runningTasks,
+                    completionToast = state.subagentToast,
+                    onOpenTasks = {
+                        hubInitialTab = 0
+                        viewModel.loadMemoriesAndReminders()
+                        showHubSheet = true
+                    },
+                    onDismissToast = { viewModel.dismissSubagentToast() }
+                )
+
+                val upState = state.updateState
+                val showUpdateBanner = !state.updateDismissed && (
+                    upState is UpdateState.Available ||
+                    upState is UpdateState.Downloading ||
+                    upState is UpdateState.ReadyToInstall
+                )
+                AnimatedVisibility(
+                    visible = showUpdateBanner,
+                    enter = fadeIn() + slideInVertically { -it },
+                    exit = fadeOut()
+                ) {
+                    val label = when (upState) {
+                        is UpdateState.Available -> "发现新版本 v${upState.info.versionName}，点击自动更新"
+                        is UpdateState.Downloading -> "正在下载 v${upState.info.versionName}（${upState.progress}%）…"
+                        is UpdateState.ReadyToInstall -> "v${upState.info.versionName} 已就绪，点击立即安装"
+                        else -> ""
+                    }
+                    Surface(
+                        color = GrokAccent.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                            .border(1.dp, GrokAccent.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "❄ $label",
+                                color = GrokTextPrimary,
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (upState !is UpdateState.Downloading) {
+                                TextButton(
+                                    onClick = { viewModel.downloadAndInstallUpdate() },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = if (upState is UpdateState.ReadyToInstall) "立即安装" else "立即更新",
+                                        color = GrokAccent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { viewModel.dismissUpdateBanner() },
+                                    modifier = Modifier.size(24.dp)
+                                ) {
+                                    Icon(Icons.Default.Close, contentDescription = "关闭", tint = GrokTextSecondary, modifier = Modifier.size(14.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = state.errorBanner != null,
+                    enter = fadeIn() + slideInVertically { -it },
+                    exit = fadeOut()
+                ) {
+                    Surface(
+                        color = GrokDanger.copy(alpha = 0.16f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = state.errorBanner.orEmpty(),
+                                color = Color(0xFFFCA5A5),
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { viewModel.clearError() }, modifier = Modifier.size(24.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "关闭", tint = Color(0xFFFCA5A5), modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+
+                if (state.messages.isEmpty()) {
+                    EmptyWelcomeView(
+                        modifier = Modifier.weight(1f),
+                        isVoiceActive = voiceState.isActive,
+                        onQuickPrompt = { viewModel.sendMessage(it) },
+                        onStartVoice = { toggleVoiceMode() }
+                    )
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        items(state.messages, key = { it.id }) { msg ->
+                            val isActiveStream = state.isStreaming && msg.id == state.streamingMessageId
+                            MessageBubble(
+                                message = msg,
+                                isActiveStream = isActiveStream,
+                                streamingTextFlow = if (isActiveStream) viewModel.streamingText else null,
+                                liveStatus = if (isActiveStream) state.liveStatus else null,
+                                onCopy = { text -> clipboard.setText(AnnotatedString(text)) },
+                                onSpeak = { text -> onSpeakText(text) }
+                            )
+                        }
+                        item(key = "bottom_anchor") {
+                            Spacer(Modifier.height(14.dp))
+                        }
+                    }
+                }
+
+                GrokVoiceLivePanel(
+                    voiceState = voiceState,
+                    onInterrupt = onStopSpeaking,
+                    onClose = { voiceController.stopVoiceMode() }
+                )
+
+                FloatingPillComposer(
+                    inputText = state.inputText,
+                    attachedImageUri = state.attachedImageUri,
+                    enableSearch = state.settings.enableSearch,
+                    isStreaming = state.isStreaming,
+                    isVoiceActive = voiceState.isActive,
+                    onInputChange = { viewModel.updateInput(it) },
+                    onPickImage = {
+                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    onClearImage = { viewModel.clearAttachedImage() },
+                    onToggleVoice = { toggleVoiceMode() },
+                    onToggleSearch = { viewModel.toggleSearch() },
+                    onSend = { viewModel.sendMessage() },
+                    onStop = { viewModel.stopStreaming() }
+                )
+            }
+        }
+    }
+
+    if (showSettings) {
+        SettingsDialog(
+            current = state.settings,
+            connectionMessage = state.connectionMessage,
+            updateState = state.updateState,
+            onTest = { viewModel.testConnection(it) },
+            onCheckUpdate = { viewModel.checkForUpdates(silent = false) },
+            onInstallUpdate = { viewModel.downloadAndInstallUpdate() },
+            onDismiss = {
+                viewModel.clearConnectionMessage()
+                showSettings = false
+            },
+            onSave = {
+                viewModel.saveSettings(it)
+                showSettings = false
+            }
+        )
+    }
+
+    if (showHubSheet) {
+        YukiHubSheet(
+            initialTab = hubInitialTab,
+            tasks = state.subagentTasks,
+            memories = state.memories,
+            reminders = state.reminders,
+            onDismiss = { showHubSheet = false },
+            onDeleteTask = { viewModel.deleteTask(it) },
+            onAddMemory = { viewModel.addMemory(it) },
+            onDeleteMemory = { viewModel.deleteMemory(it) },
+            onDeleteReminder = { viewModel.deleteReminder(it) }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EmptyWelcomeView(
+    modifier: Modifier = Modifier,
+    isVoiceActive: Boolean,
+    onQuickPrompt: (String) -> Unit,
+    onStartVoice: () -> Unit
+) {
+    val suggestions = listOf(
+        "帮我后台调研一下今天最火的 AI 开源项目，咱先聊别的",
+        "让子智能体画一张赛博朋克雪夜黑猫，画好了喊我",
+        "记住：我平时主要用中文沟通，喜欢直给结论",
+        "帮我设一个明天早上 9 点检查服务器的提醒"
+    )
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        YukiBreathingOrb()
+        Spacer(Modifier.height(14.dp))
+        Text(
+            text = "Yuki",
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.Bold,
+            color = GrokTextPrimary,
+            letterSpacing = 1.sp
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "持续倾听 · 后台子智能体并发执行 · 绝不打断对话",
+            color = GrokTextSecondary,
+            fontSize = 13.sp
+        )
+        Spacer(Modifier.height(18.dp))
+        Button(
+            onClick = onStartVoice,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (isVoiceActive) GrokSurfaceElevated else GrokAccent,
+                contentColor = if (isVoiceActive) GrokTextPrimary else GrokBlack
+            ),
+            shape = RoundedCornerShape(24.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
+        ) {
+            Icon(Icons.Default.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (isVoiceActive) "退出持续语音" else "开启持续语音对话",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp
+            )
+        }
+        Spacer(Modifier.height(22.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            suggestions.forEach { prompt ->
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = GrokSurface,
+                    modifier = Modifier
+                        .border(1.dp, GrokBorder, RoundedCornerShape(16.dp))
+                        .clickable { onQuickPrompt(prompt) }
+                ) {
+                    Text(
+                        text = prompt,
+                        color = GrokTextPrimary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MessageBubble(
+    message: MessageItem,
+    isActiveStream: Boolean,
+    streamingTextFlow: StateFlow<String>?,
+    liveStatus: String?,
+    onCopy: (String) -> Unit,
+    onSpeak: (String) -> Unit
+) {
+    val isUser = message.role == "user"
+    val streamed = if (streamingTextFlow != null) {
+        streamingTextFlow.collectAsState().value
+    } else {
+        ""
+    }
+    val displayContent = if (isActiveStream && streamed.isNotEmpty()) streamed else message.content
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
+    ) {
+        if (!isUser && (message.toolEvents.isNotEmpty() || liveStatus != null)) {
+            val statusToShow = liveStatus ?: message.toolEvents.lastOrNull()
+            if (!statusToShow.isNullOrBlank()) {
+                ShimmerStatusPill(text = statusToShow, isLive = liveStatus != null)
+            }
+        }
+
+        if (displayContent.isBlank() && message.imageUrl.isNullOrBlank()) {
+            return
+        }
+
+        if (isUser) {
+            val bubbleShape = RoundedCornerShape(
+                topStart = 20.dp,
+                topEnd = 20.dp,
+                bottomStart = 20.dp,
+                bottomEnd = 6.dp
+            )
+            Surface(
+                shape = bubbleShape,
+                color = GrokUserBubble,
+                modifier = Modifier
+                    .widthIn(max = 310.dp)
+                    .border(1.dp, GrokBorder, bubbleShape)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp)) {
+                    if (!message.imageUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = message.imageUrl,
+                            contentDescription = "图片",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(200.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                        )
+                        if (displayContent.isNotBlank()) Spacer(Modifier.height(10.dp))
+                    }
+                    if (displayContent.isNotBlank()) {
+                        Text(
+                            text = displayContent,
+                            color = GrokTextPrimary,
+                            fontSize = 15.sp,
+                            lineHeight = 23.sp
+                        )
+                    }
+                }
+            }
+        } else {
+            // Grok / ChatGPT borderless reading stream directly on midnight canvas
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            ) {
+                if (!message.imageUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = message.imageUrl,
+                        contentDescription = "图片",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(220.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .border(1.dp, GrokBorder, RoundedCornerShape(16.dp))
+                    )
+                    if (displayContent.isNotBlank()) Spacer(Modifier.height(12.dp))
+                }
+
+                if (displayContent.isNotBlank()) {
+                    MarkdownText(markdown = displayContent)
+                }
+
+                if (displayContent.isNotBlank() && !isActiveStream) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        IconButton(onClick = { onCopy(displayContent) }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = "复制", tint = GrokTextSecondary, modifier = Modifier.size(15.dp))
+                        }
+                        IconButton(onClick = { onSpeak(displayContent) }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "朗读", tint = GrokTextSecondary, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FloatingPillComposer(
+    inputText: String,
+    attachedImageUri: android.net.Uri?,
+    enableSearch: Boolean,
+    isStreaming: Boolean,
+    isVoiceActive: Boolean,
+    onInputChange: (String) -> Unit,
+    onPickImage: () -> Unit,
+    onClearImage: () -> Unit,
+    onToggleVoice: () -> Unit,
+    onToggleSearch: () -> Unit,
+    onSend: () -> Unit,
+    onStop: () -> Unit
+) {
+    val voiceBg by animateColorAsState(
+        targetValue = if (isVoiceActive) GrokAccent else GrokSurfaceElevated,
+        label = "voice_bg"
+    )
+    val voiceTint by animateColorAsState(
+        targetValue = if (isVoiceActive) GrokBlack else GrokTextPrimary,
+        label = "voice_tint"
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Surface(
+            color = GrokSurface,
+            shape = RoundedCornerShape(26.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, GrokBorder, RoundedCornerShape(26.dp))
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                if (attachedImageUri != null) {
+                    Box(modifier = Modifier.padding(bottom = 8.dp)) {
+                        AsyncImage(
+                            model = attachedImageUri,
+                            contentDescription = "已选图片",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(64.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .border(1.dp, GrokBorder, RoundedCornerShape(12.dp))
+                        )
+                        IconButton(
+                            onClick = onClearImage,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(GrokBlack.copy(alpha = 0.8f))
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "移除", tint = GrokTextPrimary, modifier = Modifier.size(14.dp))
+                        }
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = inputText,
+                        onValueChange = onInputChange,
+                        placeholder = { Text("问 Yuki 任何事…", color = GrokTextSecondary, fontSize = 14.sp) },
+                        maxLines = 4,
+                        shape = RoundedCornerShape(20.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color.Transparent,
+                            unfocusedBorderColor = Color.Transparent,
+                            focusedContainerColor = Color.Transparent,
+                            unfocusedContainerColor = Color.Transparent,
+                            focusedTextColor = GrokTextPrimary,
+                            unfocusedTextColor = GrokTextPrimary
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    IconButton(
+                        onClick = onToggleVoice,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(voiceBg)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = "持续语音",
+                            tint = voiceTint,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = if (isStreaming) onStop else onSend,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(if (isStreaming) GrokDanger else Color.White)
+                    ) {
+                        Icon(
+                            imageVector = if (isStreaming) Icons.Default.Stop else Icons.AutoMirrored.Filled.Send,
+                            contentDescription = if (isStreaming) "停止" else "发送",
+                            tint = GrokBlack,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 2.dp)
+                ) {
+                    FilterChip(
+                        selected = enableSearch,
+                        onClick = onToggleSearch,
+                        shape = RoundedCornerShape(16.dp),
+                        label = { Text("联网", fontSize = 12.sp) },
+                        leadingIcon = {
+                            Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(14.dp))
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = GrokAccent.copy(alpha = 0.2f),
+                            selectedLabelColor = GrokAccent,
+                            selectedLeadingIconColor = GrokAccent,
+                            containerColor = GrokSurfaceElevated,
+                            labelColor = GrokTextSecondary
+                        )
+                    )
+                    IconButton(onClick = onPickImage, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.Image, contentDescription = "发图", tint = GrokTextSecondary, modifier = Modifier.size(19.dp))
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        text = if (isVoiceActive) "持续倾听中" else "支持后台子智能体",
+                        color = if (isVoiceActive) GrokAccent else GrokTextSecondary.copy(alpha = 0.7f),
+                        fontSize = 11.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsDialog(
+    current: AppSettings,
+    connectionMessage: String?,
+    updateState: UpdateState,
+    onTest: (AppSettings) -> Unit,
+    onCheckUpdate: () -> Unit,
+    onInstallUpdate: () -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (AppSettings) -> Unit
+) {
+    var serverUrl by remember { mutableStateOf(current.serverUrl) }
+    var authToken by remember { mutableStateOf(current.authToken) }
+    var modelOverride by remember { mutableStateOf(current.modelOverride) }
+    var autoSpeak by remember { mutableStateOf(current.autoSpeak) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = GrokSurface,
+        title = { Text("后端与模型设置", color = GrokTextPrimary, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = { Text("后端地址 (如 http://192.168.1.50:8000)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = authToken,
+                    onValueChange = { authToken = it },
+                    label = { Text("APP_AUTH_TOKEN（可选）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = modelOverride,
+                    onValueChange = { modelOverride = it },
+                    label = { Text("指定模型名（留空用后端默认）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("文字聊天时也自动语音播报", color = GrokTextPrimary, fontSize = 14.sp)
+                    Switch(checked = autoSpeak, onCheckedChange = { autoSpeak = it })
+                }
+                OutlinedButton(
+                    onClick = {
+                        onTest(
+                            current.copy(
+                                serverUrl = serverUrl,
+                                authToken = authToken,
+                                modelOverride = modelOverride,
+                                autoSpeak = autoSpeak
+                            )
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("测试后端连接")
+                }
+                if (!connectionMessage.isNullOrBlank()) {
+                    Text(connectionMessage, color = GrokAccent, fontSize = 12.sp)
+                }
+                HorizontalDivider(color = GrokBorder)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Yuki v${AppUpdater.currentVersion()}", color = GrokTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        val hint = when (updateState) {
+                            is UpdateState.Idle -> "GitHub 自动更新已启用"
+                            is UpdateState.Checking -> "正在检查 GitHub 最新版本…"
+                            is UpdateState.UpToDate -> "已是最新版本 (v${updateState.currentVersion})"
+                            is UpdateState.Available -> "发现新版本 v${updateState.info.versionName}"
+                            is UpdateState.Downloading -> "正在下载 (${updateState.progress}%)…"
+                            is UpdateState.ReadyToInstall -> "安装包已下载，点击安装"
+                            is UpdateState.Error -> updateState.message
+                        }
+                        Text(hint, color = GrokTextSecondary, fontSize = 11.sp)
+                    }
+                    when (updateState) {
+                        is UpdateState.Available, is UpdateState.ReadyToInstall -> {
+                            Button(
+                                onClick = onInstallUpdate,
+                                colors = ButtonDefaults.buttonColors(containerColor = GrokAccent, contentColor = GrokBlack),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
+                                Text(if (updateState is UpdateState.ReadyToInstall) "立即安装" else "立即更新", fontSize = 12.sp)
+                            }
+                        }
+                        is UpdateState.Checking, is UpdateState.Downloading -> {
+                            OutlinedButton(onClick = {}, enabled = false) {
+                                Text("处理中…", fontSize = 12.sp)
+                            }
+                        }
+                        else -> {
+                            OutlinedButton(onClick = onCheckUpdate) {
+                                Text("检查更新", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSave(
+                        current.copy(
+                            serverUrl = serverUrl,
+                            authToken = authToken,
+                            modelOverride = modelOverride,
+                            autoSpeak = autoSpeak
+                        )
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = GrokAccent, contentColor = GrokBlack)
+            ) {
+                Text("保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", color = GrokTextSecondary) }
+        }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun YukiHubSheet(
+    initialTab: Int,
+    tasks: List<SubagentTaskItem>,
+    memories: List<MemoryItem>,
+    reminders: List<ReminderItem>,
+    onDismiss: () -> Unit,
+    onDeleteTask: (String) -> Unit,
+    onAddMemory: (String) -> Unit,
+    onDeleteMemory: (String) -> Unit,
+    onDeleteReminder: (String) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var tabIndex by remember { mutableIntStateOf(initialTab) }
+    var newMemText by remember { mutableStateOf("") }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = GrokSurface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            TabRow(
+                selectedTabIndex = tabIndex,
+                containerColor = GrokSurface,
+                contentColor = GrokAccent
+            ) {
+                Tab(selected = tabIndex == 0, onClick = { tabIndex = 0 }, text = { Text("子智能体 (${tasks.size})", fontSize = 12.sp) })
+                Tab(selected = tabIndex == 1, onClick = { tabIndex = 1 }, text = { Text("长期记忆 (${memories.size})", fontSize = 12.sp) })
+                Tab(selected = tabIndex == 2, onClick = { tabIndex = 2 }, text = { Text("定时提醒 (${reminders.size})", fontSize = 12.sp) })
+            }
+            Spacer(Modifier.height(12.dp))
+
+            when (tabIndex) {
+                0 -> {
+                    if (tasks.isEmpty()) {
+                        Text(
+                            "暂无后台子智能体任务。聊天时让 Yuki 去“深度调研 / 查资料 / 画图”，它会自动派给后台跑，完全不打断你聊天。",
+                            color = GrokTextSecondary,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(vertical = 18.dp)
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.height(340.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(tasks, key = { it.id }) { task ->
+                                val statusColor = when (task.status) {
+                                    "running" -> GrokAccent
+                                    "done" -> GrokSuccess
+                                    else -> GrokDanger
+                                }
+                                Surface(
+                                    color = GrokSurfaceElevated,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, statusColor.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .padding(top = 5.dp)
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(statusColor)
+                                        )
+                                        Spacer(Modifier.width(10.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(task.title, color = GrokTextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                            Text(task.progressText, color = statusColor, fontSize = 12.sp)
+                                            if (task.result.isNotBlank()) {
+                                                Spacer(Modifier.height(6.dp))
+                                                MarkdownText(markdown = task.result)
+                                            }
+                                        }
+                                        IconButton(onClick = { onDeleteTask(task.id) }, modifier = Modifier.size(30.dp)) {
+                                            Icon(Icons.Default.Delete, contentDescription = "删除", tint = GrokTextSecondary, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                1 -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = newMemText,
+                            onValueChange = { newMemText = it },
+                            placeholder = { Text("手动添加一条记忆…", fontSize = 13.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                if (newMemText.isNotBlank()) {
+                                    onAddMemory(newMemText)
+                                    newMemText = ""
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = GrokAccent, contentColor = GrokBlack)
+                        ) {
+                            Text("添加")
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    if (memories.isEmpty()) {
+                        Text("还没有保存长期记忆，聊天时说“记住…”也会自动写入。", color = GrokTextSecondary, fontSize = 13.sp, modifier = Modifier.padding(vertical = 16.dp))
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.height(300.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(memories, key = { it.id }) { mem ->
+                                Surface(
+                                    color = GrokSurfaceElevated,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("[${mem.category}]", color = GrokAccent, fontSize = 11.sp)
+                                            Text(mem.content, color = GrokTextPrimary, fontSize = 14.sp)
+                                        }
+                                        IconButton(onClick = { onDeleteMemory(mem.id) }) {
+                                            Icon(Icons.Default.Delete, contentDescription = "删除", tint = GrokTextSecondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    if (reminders.isEmpty()) {
+                        Text("暂无定时提醒，聊天时直接说“明天9点提醒我…”即可创建。", color = GrokTextSecondary, fontSize = 13.sp, modifier = Modifier.padding(vertical = 16.dp))
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.height(300.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(reminders, key = { it.id }) { rem ->
+                                Surface(
+                                    color = GrokSurfaceElevated,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Default.Notifications, contentDescription = null, tint = GrokAccent, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(10.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(rem.title, color = GrokTextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                            Text("${rem.triggerAt} · ${rem.status}", color = GrokTextSecondary, fontSize = 12.sp)
+                                        }
+                                        IconButton(onClick = { onDeleteReminder(rem.id) }) {
+                                            Icon(Icons.Default.Delete, contentDescription = "删除", tint = GrokTextSecondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}

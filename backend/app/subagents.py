@@ -1,0 +1,293 @@
+import asyncio
+import json
+import logging
+import re
+from collections.abc import AsyncGenerator
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from openai import AsyncOpenAI, BadRequestError
+
+from app.config import settings
+from app.db import Database
+from app.tools import execute_tool, get_tool_definitions
+from app.workspace import workspace
+
+logger = logging.getLogger("mygrok.subagents")
+
+
+class EventBus:
+    """In-memory pub/sub broadcasting background subagent events over SSE."""
+
+    def __init__(self) -> None:
+        self._subscribers: set[asyncio.Queue[tuple[str, dict[str, Any]]]] = set()
+
+    def subscribe(self) -> asyncio.Queue[tuple[str, dict[str, Any]]]:
+        q: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue(maxsize=100)
+        self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[tuple[str, dict[str, Any]]]) -> None:
+        self._subscribers.discard(q)
+
+    def publish(self, event_name: str, payload: dict[str, Any]) -> None:
+        for q in list(self._subscribers):
+            try:
+                q.put_nowait((event_name, payload))
+            except asyncio.QueueFull:
+                pass
+
+
+event_bus = EventBus()
+
+
+def _format_subagent_step(tool_name: str, args_json: str) -> str:
+    try:
+        args = json.loads(args_json) if args_json else {}
+    except json.JSONDecodeError:
+        args = {}
+    if tool_name == "web_search":
+        return f"子智能体正在搜索：{args.get('query', '')}"
+    if tool_name == "fetch_webpage":
+        return "子智能体正在阅读网页…"
+    if tool_name == "generate_image":
+        return "子智能体正在绘制图片…"
+    if tool_name == "save_memory":
+        return "子智能体正在整理记忆…"
+    if tool_name == "workspace_write":
+        return f"子智能体正在写入工作区：{args.get('path', '')}"
+    if tool_name == "workspace_read":
+        return f"子智能体正在读取工作区：{args.get('path', '')}"
+    if tool_name == "infra_host_health":
+        return "子智能体正在巡检 10400 与线上服务…"
+    if tool_name == "infra_docker_status":
+        return "子智能体正在检查 Docker 容器…"
+    if tool_name == "infra_docker_logs":
+        return f"子智能体正在查看日志：{args.get('container_name', '')}"
+    if tool_name == "senmaas_cred_status":
+        return "子智能体正在检查 SenMaaS 凭证状态…"
+    if tool_name == "senmaas_cred_renew":
+        return f"子智能体正在续期 SenMaaS 凭证（{args.get('target', 'ssh')}）…"
+    if tool_name.startswith("mcp__"):
+        return f"子智能体正在调用 MCP：{tool_name}"
+    if tool_name == "create_reminder":
+        return f"子智能体正在创建提醒：{args.get('title', '')}"
+    return f"子智能体正在执行：{tool_name}"
+
+
+def _safe_report_slug(title: str) -> str:
+    cleaned = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", title.strip()).strip("-")
+    return (cleaned or "report")[:36]
+
+
+async def _run_subagent_worker(
+    database: Database,
+    task_id: str,
+    conversation_id: str,
+    title: str,
+    goal: str,
+    model_override: str | None = None,
+) -> None:
+    cfg = database.effective_config()
+    oai = AsyncOpenAI(
+        api_key=settings.openai_api_key or "not-set",
+        base_url=settings.openai_base_url,
+    )
+    model = model_override or cfg["default_model"]
+    effort = (cfg.get("reasoning_effort") or "").strip().lower()
+    tools = get_tool_definitions(
+        enable_search=True, include_delegate=False, database=database
+    )
+
+    try:
+        now_dt = datetime.now(ZoneInfo(cfg["timezone"]))
+        now_local = now_dt.strftime("%Y-%m-%d %H:%M %Z")
+        date_prefix = now_dt.strftime("%Y-%m-%d")
+    except Exception:
+        now_dt = datetime.now()
+        now_local = now_dt.strftime("%Y-%m-%d %H:%M")
+        date_prefix = now_dt.strftime("%Y-%m-%d")
+
+    pinned = [m for m in database.list_memories(limit=50) if m.get("pinned")]
+    mem_hint = ""
+    if pinned:
+        mem_hint = "\n已知核心记忆：\n" + "\n".join(f"- {m['content']}" for m in pinned[:6])
+
+    system_prompt = (
+        "你是 Yuki 派出的后台执行子智能体，负责独立、彻底地完成用户委托的后台任务。"
+        "你拥有联网搜索、网页抓取、生图、记忆保存、提醒创建以及 Yuki 专属工作区读写工具（workspace_*）。"
+        "请直接执行所需工具，最后用清晰、精炼的中文 Markdown 输出结构化结果（结论先行），供 Yuki 主动汇报给用户。"
+        f"\n当前时间：{now_local}"
+        f"{mem_hint}"
+    )
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": f"任务标题：{title}\n任务目标：{goal}"},
+    ]
+
+    generated_image_url: str | None = None
+    tool_log: list[str] = []
+
+    try:
+        final_answer = ""
+        for _ in range(6):
+            req_kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": "auto",
+                "stream": False,
+            }
+            if effort and effort not in ("none", "off", "disabled"):
+                try:
+                    resp = await oai.chat.completions.create(
+                        **req_kwargs, reasoning_effort=effort
+                    )
+                except BadRequestError:
+                    resp = await oai.chat.completions.create(**req_kwargs)
+            else:
+                resp = await oai.chat.completions.create(**req_kwargs)
+
+            msg = resp.choices[0].message
+            tool_calls = msg.tool_calls or []
+
+            if not tool_calls:
+                final_answer = (msg.content or "").strip()
+                break
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": msg.content or None,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments or "{}",
+                            },
+                        }
+                        for tc in tool_calls
+                    ],
+                }
+            )
+
+            for tc in tool_calls:
+                step_text = _format_subagent_step(tc.function.name, tc.function.arguments or "{}")
+                tool_log.append(step_text)
+                updated = database.update_subagent_task(task_id, progress_text=step_text)
+                if updated:
+                    event_bus.publish("task_update", {"task": updated})
+
+                result_str, ui_event = await execute_tool(
+                    name=tc.function.name,
+                    arguments_json=tc.function.arguments or "{}",
+                    database=database,
+                    openai_client=oai,
+                    source="subagent",
+                )
+                if ui_event and ui_event.get("type") == "image" and ui_event.get("url"):
+                    generated_image_url = ui_event["url"]
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": result_str,
+                    }
+                )
+
+        if not final_answer and generated_image_url:
+            final_answer = f"「{title}」图片已生成完成。"
+        if not final_answer:
+            final_answer = f"「{title}」后台任务已执行完成。"
+
+        # Auto-archive report to Yuki's workspace/reports/
+        try:
+            report_path = f"reports/{date_prefix}-{_safe_report_slug(title)}.md"
+            workspace.write_file(
+                report_path,
+                f"# {title}\n\n- 时间：{now_local}\n- 任务目标：{goal}\n\n---\n\n{final_answer}\n",
+            )
+        except Exception as exc:
+            logger.warning("Failed to archive subagent report to workspace: %s", exc)
+
+        completed_task = database.update_subagent_task(
+            task_id,
+            status="done",
+            progress_text="已完成（已归档至工作区）",
+            result=final_answer,
+            image_url=generated_image_url,
+        )
+
+        report_content = f"【后台子智能体已完成 · {title}】\n\n{final_answer}"
+        saved_msg = None
+        if conversation_id and database.get_conversation(conversation_id):
+            saved_msg = database.add_message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=report_content,
+                image_url=generated_image_url,
+                tool_events=[f"子智能体完成：{title}"] + tool_log[-2:],
+            )
+
+        event_bus.publish(
+            "task_done",
+            {
+                "task": completed_task,
+                "message": saved_msg,
+                "spoken_summary": f"刚才交给后台处理的{title}已经完成了。{final_answer[:90]}",
+            },
+        )
+    except Exception as exc:
+        logger.exception("Subagent task %s failed", task_id)
+        failed_task = database.update_subagent_task(
+            task_id,
+            status="failed",
+            progress_text=f"执行失败：{exc}",
+            result=str(exc),
+        )
+        event_bus.publish("task_failed", {"task": failed_task, "error": str(exc)})
+
+
+def launch_subagent_task(
+    database: Database,
+    conversation_id: str,
+    title: str,
+    goal: str,
+    model_override: str | None = None,
+) -> dict[str, Any]:
+    task = database.create_subagent_task(
+        conversation_id=conversation_id,
+        title=title,
+        goal=goal,
+    )
+    event_bus.publish("task_created", {"task": task})
+    asyncio.create_task(
+        _run_subagent_worker(
+            database=database,
+            task_id=task["id"],
+            conversation_id=conversation_id,
+            title=title,
+            goal=goal,
+            model_override=model_override,
+        )
+    )
+    return task
+
+
+async def sse_event_stream() -> AsyncGenerator[str, None]:
+    queue = event_bus.subscribe()
+    try:
+        yield f"event: connected\ndata: {json.dumps({'ok': True})}\n\n"
+        while True:
+            try:
+                event_name, payload = await asyncio.wait_for(queue.get(), timeout=20.0)
+                yield f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            except asyncio.TimeoutError:
+                yield ": keepalive\n\n"
+    finally:
+        event_bus.unsubscribe(queue)

@@ -1,0 +1,411 @@
+package com.mygrok.app.data
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class MyGrokApi {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    private val eventClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private fun baseUrl(settings: AppSettings): String =
+        settings.serverUrl.trim().trimEnd('/').ifEmpty { "http://192.168.1.50:8000" }
+
+    private fun Request.Builder.withAuth(settings: AppSettings): Request.Builder {
+        if (settings.authToken.isNotBlank()) {
+            header("Authorization", "Bearer ${settings.authToken.trim()}")
+        }
+        return this
+    }
+
+    suspend fun health(settings: AppSettings): HealthResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("${baseUrl(settings)}/health")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+            json.decodeFromString<HealthResponse>(body)
+        }
+    }
+
+    suspend fun listPersonas(settings: AppSettings): List<PersonaItem> = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("${baseUrl(settings)}/api/personas")
+            .withAuth(settings)
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+            json.decodeFromString(body)
+        }
+    }
+
+    suspend fun listConversations(settings: AppSettings): List<ConversationItem> =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/conversations")
+                .withAuth(settings)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+                json.decodeFromString(body)
+            }
+        }
+
+    suspend fun deleteConversation(settings: AppSettings, convId: String) =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/conversations/$convId")
+                .withAuth(settings)
+                .delete()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            }
+        }
+
+    suspend fun listMessages(settings: AppSettings, convId: String): List<MessageItem> =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/conversations/$convId/messages")
+                .withAuth(settings)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+                json.decodeFromString(body)
+            }
+        }
+
+    suspend fun listMemories(settings: AppSettings): List<MemoryItem> = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("${baseUrl(settings)}/api/memories")
+            .withAuth(settings)
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+            json.decodeFromString(body)
+        }
+    }
+
+    suspend fun addMemory(
+        settings: AppSettings,
+        content: String,
+        category: String = "fact"
+    ): MemoryItem = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            put("content", content)
+            put("category", category)
+        }.toString()
+        val req = Request.Builder()
+            .url("${baseUrl(settings)}/api/memories")
+            .withAuth(settings)
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+            json.decodeFromString(body)
+        }
+    }
+
+    suspend fun deleteMemory(settings: AppSettings, memoryId: String) =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/memories/$memoryId")
+                .withAuth(settings)
+                .delete()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            }
+        }
+
+    suspend fun listReminders(settings: AppSettings): List<ReminderItem> =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/reminders")
+                .withAuth(settings)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+                json.decodeFromString(body)
+            }
+        }
+
+    suspend fun deleteReminder(settings: AppSettings, reminderId: String) =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/reminders/$reminderId")
+                .withAuth(settings)
+                .delete()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            }
+        }
+
+    suspend fun listTasks(settings: AppSettings): List<SubagentTaskItem> =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/tasks")
+                .withAuth(settings)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+                json.decodeFromString(body)
+            }
+        }
+
+    suspend fun deleteTask(settings: AppSettings, taskId: String) =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/tasks/$taskId")
+                .withAuth(settings)
+                .delete()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            }
+        }
+
+    suspend fun listUnreadNotifications(settings: AppSettings): List<NotificationItem> =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/notifications?unread_only=true")
+                .withAuth(settings)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+                json.decodeFromString(body)
+            }
+        }
+
+    suspend fun markNotificationsRead(settings: AppSettings, ids: List<String>) =
+        withContext(Dispatchers.IO) {
+            val payload = buildJsonObject {
+                putJsonArray("ids") {
+                    ids.forEach { add(it) }
+                }
+            }.toString()
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/notifications/read")
+                .withAuth(settings)
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            }
+        }
+
+    fun subscribeEvents(settings: AppSettings): Flow<BackgroundEvent> = flow {
+        val req = Request.Builder()
+            .url("${baseUrl(settings)}/api/events")
+            .withAuth(settings)
+            .header("Accept", "text/event-stream")
+            .get()
+            .build()
+
+        eventClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            val source = resp.body?.source() ?: return@use
+            var currentEvent = ""
+            while (!source.exhausted()) {
+                val line = source.readUtf8Line() ?: break
+                when {
+                    line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
+                    line.startsWith("data:") -> {
+                        val raw = line.removePrefix("data:").trim()
+                        if (raw.isEmpty()) continue
+                        runCatching {
+                            val obj = json.parseToJsonElement(raw).jsonObject
+                            when (currentEvent) {
+                                "task_created" -> {
+                                    val task = obj["task"]?.let {
+                                        json.decodeFromJsonElement(SubagentTaskItem.serializer(), it)
+                                    }
+                                    if (task != null) emit(BackgroundEvent.TaskCreated(task))
+                                }
+                                "task_update" -> {
+                                    val task = obj["task"]?.let {
+                                        json.decodeFromJsonElement(SubagentTaskItem.serializer(), it)
+                                    }
+                                    if (task != null) emit(BackgroundEvent.TaskUpdate(task))
+                                }
+                                "task_done" -> {
+                                    val task = obj["task"]?.let {
+                                        json.decodeFromJsonElement(SubagentTaskItem.serializer(), it)
+                                    }
+                                    val msg = obj["message"]?.let {
+                                        runCatching {
+                                            json.decodeFromJsonElement(MessageItem.serializer(), it)
+                                        }.getOrNull()
+                                    }
+                                    val summary = obj["spoken_summary"]?.jsonPrimitive?.content.orEmpty()
+                                    if (task != null) emit(BackgroundEvent.TaskDone(task, msg, summary))
+                                }
+                                "task_failed" -> {
+                                    val task = obj["task"]?.let {
+                                        json.decodeFromJsonElement(SubagentTaskItem.serializer(), it)
+                                    }
+                                    val err = obj["error"]?.jsonPrimitive?.content.orEmpty()
+                                    if (task != null) emit(BackgroundEvent.TaskFailed(task, err))
+                                }
+                                "proactive_message" -> {
+                                    val notif = obj["notification"]?.let {
+                                        runCatching {
+                                            json.decodeFromJsonElement(NotificationItem.serializer(), it)
+                                        }.getOrNull()
+                                    }
+                                    val msg = obj["message"]?.let {
+                                        runCatching {
+                                            json.decodeFromJsonElement(MessageItem.serializer(), it)
+                                        }.getOrNull()
+                                    }
+                                    val summary = obj["spoken_summary"]?.jsonPrimitive?.content.orEmpty()
+                                    if (notif != null) {
+                                        emit(BackgroundEvent.ProactiveMessage(notif, msg, summary))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    fun streamChat(
+        settings: AppSettings,
+        conversationId: String?,
+        message: String,
+        imageBase64: String?
+    ): Flow<StreamEvent> = flow {
+        val payload = buildJsonObject {
+            if (!conversationId.isNullOrBlank()) put("conversation_id", conversationId)
+            put("message", message)
+            put("persona", settings.personaId)
+            if (!imageBase64.isNullOrBlank()) put("image_base64", imageBase64)
+            if (settings.modelOverride.isNotBlank()) put("model", settings.modelOverride)
+            put("enable_search", settings.enableSearch)
+        }.toString()
+
+        val req = Request.Builder()
+            .url("${baseUrl(settings)}/api/chat/stream")
+            .withAuth(settings)
+            .header("Accept", "text/event-stream")
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val errBody = resp.body?.string().orEmpty()
+                emit(StreamEvent.Error("服务器返回 HTTP ${resp.code}: $errBody"))
+                return@use
+            }
+            val source = resp.body?.source() ?: run {
+                emit(StreamEvent.Error("空响应体"))
+                return@use
+            }
+
+            var currentEvent = ""
+            while (!source.exhausted()) {
+                val line = source.readUtf8Line() ?: break
+                when {
+                    line.startsWith("event:") -> {
+                        currentEvent = line.removePrefix("event:").trim()
+                    }
+                    line.startsWith("data:") -> {
+                        val raw = line.removePrefix("data:").trim()
+                        if (raw.isEmpty()) continue
+                        runCatching {
+                            val obj = json.parseToJsonElement(raw).jsonObject
+                            when (currentEvent) {
+                                "meta" -> emit(
+                                    StreamEvent.Meta(
+                                        conversationId = obj["conversation_id"]?.jsonPrimitive?.content.orEmpty(),
+                                        persona = obj["persona"]?.jsonPrimitive?.content.orEmpty()
+                                    )
+                                )
+                                "status" -> emit(
+                                    StreamEvent.Status(obj["text"]?.jsonPrimitive?.content.orEmpty())
+                                )
+                                "delta" -> emit(
+                                    StreamEvent.Delta(obj["text"]?.jsonPrimitive?.content.orEmpty())
+                                )
+                                "image" -> emit(
+                                    StreamEvent.Image(
+                                        url = obj["url"]?.jsonPrimitive?.content.orEmpty(),
+                                        prompt = obj["prompt"]?.jsonPrimitive?.content.orEmpty()
+                                    )
+                                )
+                                "task_started" -> {
+                                    val task = obj["task"]?.let {
+                                        json.decodeFromJsonElement(SubagentTaskItem.serializer(), it)
+                                    }
+                                    if (task != null) emit(StreamEvent.TaskStarted(task))
+                                }
+                                "done" -> {
+                                    val msgElem = obj["message"]
+                                    val parsed = msgElem?.let {
+                                        json.decodeFromJsonElement(MessageItem.serializer(), it)
+                                    }
+                                    emit(StreamEvent.Done(parsed))
+                                }
+                                "error" -> emit(
+                                    StreamEvent.Error(
+                                        obj["message"]?.jsonPrimitive?.content ?: "未知流式错误"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+}

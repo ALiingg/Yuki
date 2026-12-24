@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 3 main snowflake axes -->
+    <path
+        android:pathData="M54,26 L54,82 M29.75,40 L78.25,68 M78.25,40 L29.75,68"
+        android:strokeWidth="3.8"
+        android:strokeColor="#FFF1F5F9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- 6 symmetrical crystal chevrons -->
+    <path
+        android:pathData="M48,33.5 L54,39.2 L60,33.5 M48,74.5 L54,68.8 L60,74.5 M33.2,48.8 L41.2,46.6 L39.2,38.5 M74.8,59.2 L66.8,61.4 L68.8,69.5 M68.8,38.5 L66.8,46.6 L74.8,48.8 M39.2,69.5 L41.2,61.4 L33.2,59.2"
+        android:strokeWidth="3.8"
+        android:strokeColor="#FFE0F2FE"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Center deep midnight ring with snow outline -->
+    <path
+        android:fillColor="#FF070B12"
+        android:strokeColor="#FFF1F5F9"
+        android:strokeWidth="2.0"
+        android:pathData="M54,47.6 A6.4,6.4 0 1,0 54,60.4 A6.4,6.4 0 1,0 54,47.6 Z" />
+
+    <!-- Luminous ice-crystal core dot -->
+    <path
+        android:fillColor="#FF7DD3FC"
+        android:pathData="M54,50.8 A3.2,3.2 0 1,0 54,57.2 A3.2,3.2 0 1,0 54,50.8 Z" />
+</vector>

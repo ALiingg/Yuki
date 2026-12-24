@@ -1,0 +1,202 @@
+import os
+import tempfile
+
+from fastapi.testclient import TestClient
+
+from app import main as app_main
+from app.db import Database
+from app.workspace import WorkspaceManager
+
+
+def _make_client():
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    ws_dir = tempfile.mkdtemp(prefix="yuki_ws_")
+    test_db = Database(db_path=path)
+    test_ws = WorkspaceManager(root_path=ws_dir)
+    app_main.db = test_db
+    app_main.workspace = test_ws
+    return TestClient(app_main.app), path, ws_dir
+
+
+def test_health_admin_and_personas():
+    client, path, _ws = _make_client()
+    try:
+        r = client.get("/health")
+        assert r.status_code == 200
+        assert r.json()["status"] == "ok"
+        assert r.json()["reasoning_effort"] == "low"
+
+        admin = client.get("/admin")
+        assert admin.status_code == 200
+        assert "Yuki" in admin.text
+
+        ov = client.get("/api/admin/overview")
+        assert ov.status_code == 200
+        assert ov.json()["config"]["reasoning_effort"] == "low"
+
+        upd = client.put("/api/admin/settings", json={"reasoning_effort": "medium"})
+        assert upd.status_code == 200
+        assert upd.json()["reasoning_effort"] == "medium"
+
+        p = client.get("/api/personas")
+        assert p.status_code == 200
+        ids = {item["id"] for item in p.json()}
+        assert {"grok", "geek", "concise"}.issubset(ids)
+    finally:
+        os.remove(path)
+
+
+def test_conversations_memories_workspace_and_tasks_crud():
+    client, path, _ws = _make_client()
+    try:
+        # Conversation
+        c = client.post("/api/conversations", json={"title": "测试对话", "persona": "grok"})
+        assert c.status_code == 200
+        cid = c.json()["id"]
+
+        # Upgraded Memory (title, tags, importance, pinned, update)
+        m = client.post(
+            "/api/memories",
+            json={
+                "title": "语言偏好",
+                "content": "用户偏好中文交流",
+                "category": "preference",
+                "tags": ["中文", "风格"],
+                "importance": 5,
+                "pinned": True,
+            },
+        )
+        assert m.status_code == 200
+        mid = m.json()["id"]
+        assert m.json()["pinned"] is True
+        upd = client.put(f"/api/memories/{mid}", json={"pinned": False, "importance": 4})
+        assert upd.status_code == 200
+        assert upd.json()["pinned"] is False
+        assert len(client.get("/api/memories?q=中文").json()) == 1
+        assert client.delete(f"/api/memories/{mid}").status_code == 200
+
+        # Workspace CRUD + Path Traversal Guard
+        files = client.get("/api/workspace/files").json()
+        assert any(f["path"] == "SOUL.md" for f in files)
+        w = client.put("/api/workspace/file", json={"path": "notes/test.md", "content": "# Hello"})
+        assert w.status_code == 200
+        rd = client.get("/api/workspace/file?path=notes/test.md")
+        assert rd.status_code == 200
+        assert rd.json()["content"] == "# Hello"
+        bad = client.get("/api/workspace/file?path=../secret.txt")
+        assert bad.status_code == 400
+        assert client.delete("/api/workspace/file?path=notes/test.md").status_code == 200
+
+        # Reminder
+        rem = client.post(
+            "/api/reminders",
+            json={"title": "查看服务器状态", "trigger_at": "2099-01-01T09:00:00+08:00", "note": "k3s"},
+        )
+        assert rem.status_code == 200
+        rid = rem.json()["id"]
+        assert client.delete(f"/api/reminders/{rid}").status_code == 200
+
+        # Subagent task
+        t = app_main.db.create_subagent_task(cid, "调研测试", "搜索最新消息")
+        assert len(client.get("/api/tasks").json()) == 1
+        assert client.delete(f"/api/tasks/{t['id']}").status_code == 200
+
+        # Schedules & proactive status & notifications
+        ps = client.get("/api/proactive/status")
+        assert ps.status_code == 200
+        assert ps.json()["base_minutes"] == 30
+        scheds = client.get("/api/schedules").json()
+        assert len(scheds) >= 4
+        sc = client.post(
+            "/api/schedules",
+            json={"name": "测试喝水", "kind": "interval", "expr": "45", "prompt": "提醒喝水"},
+        )
+        assert sc.status_code == 200
+        assert client.delete(f"/api/schedules/{sc.json()['id']}").status_code == 200
+        app_main.db.add_notification("Yuki 想你啦", "记得喝点热可可～", kind="heartbeat")
+        assert len(client.get("/api/notifications?unread_only=true").json()) == 1
+        assert client.post("/api/notifications/read").json()["marked"] == 1
+
+        # MCP server CRUD
+        ms = client.post(
+            "/api/mcp/servers",
+            json={"name": "test-mcp", "url": "http://127.0.0.1:9999/mcp", "auth_header": "Bearer secret"},
+        )
+        assert ms.status_code == 200
+        assert ms.json()["has_auth"] is True
+        assert ms.json()["auth_header"] == ""
+        assert len(client.get("/api/mcp/servers").json()) == 1
+        assert client.delete(f"/api/mcp/servers/{ms.json()['id']}").status_code == 200
+
+        # Delete conversation
+        assert client.delete(f"/api/conversations/{cid}").status_code == 200
+    finally:
+        os.remove(path)
+
+
+def test_senmaas_cred_status_never_leaks_secrets():
+    client, path, _ws = _make_client()
+    cred_dir = tempfile.mkdtemp(prefix="yuki_cred_")
+    ssh_dir = tempfile.mkdtemp(prefix="yuki_ssh_")
+    prev_cred = os.environ.get("SENMAAS_CRED_DIR")
+    prev_ssh = os.environ.get("YUKI_SSH_DIR")
+    try:
+        with open(os.path.join(cred_dir, ".env"), "w", encoding="utf-8") as f:
+            f.write(
+                "JUMP_USER=root_demo\n"
+                "JUMP_HOST=jumptransit01.baison.net\n"
+                "JUMP_PORT=8022\n"
+                "JUMP_PASS=SUPER_SECRET_SSH_PASS_12345\n"
+                "JUMP_EXPIRES_AT=2099-01-01T12:00:00-05:00\n"
+            )
+        with open(os.path.join(cred_dir, ".env.db"), "w", encoding="utf-8") as f:
+            f.write(
+                "DB_NAME=胜券积分\n"
+                "DB_USER=sqjf\n"
+                "DB_AUTH_USER=auth_demo\n"
+                "DB_AUTH_PASS=SUPER_SECRET_DB_PASS_67890\n"
+                "DB_PROXY_HOST=10.20.51.8\n"
+                "DB_PROXY_PORT=30000\n"
+                "DB_EXPIRES_AT=2099-01-01T12:00:00-05:00\n"
+            )
+        with open(os.path.join(cred_dir, ".jump_web_pass"), "w", encoding="utf-8") as f:
+            f.write("WEB_SECRET_999\n")
+        with open(os.path.join(cred_dir, ".totp_secret"), "w", encoding="utf-8") as f:
+            f.write("JBSWY3DPEHPK3PXP\n")
+        with open(os.path.join(ssh_dir, "baison_jump_rsa"), "w", encoding="utf-8") as f:
+            f.write("-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET_KEY_BODY\n")
+
+        os.environ["SENMAAS_CRED_DIR"] = cred_dir
+        os.environ["YUKI_SSH_DIR"] = ssh_dir
+
+        r = client.get("/api/senmaas/cred/status")
+        assert r.status_code == 200
+        body_text = r.text
+        for forbidden in (
+            "SUPER_SECRET_SSH_PASS_12345",
+            "SUPER_SECRET_DB_PASS_67890",
+            "WEB_SECRET_999",
+            "JBSWY3DPEHPK3PXP",
+            "SECRET_KEY_BODY",
+        ):
+            assert forbidden not in body_text
+
+        data = r.json()
+        assert data["vault"]["has_web_pass"] is True
+        assert data["vault"]["has_totp_secret"] is True
+        assert "baison_jump_rsa" in data["vault"]["ssh_keys"]
+        assert data["ssh_prod"]["valid"] is True
+        assert data["ssh_prod"]["host"] == "jumptransit01.baison.net"
+        assert data["db"]["valid"] is True
+        assert data["db"]["db_name"] == "胜券积分"
+    finally:
+        if prev_cred is None:
+            os.environ.pop("SENMAAS_CRED_DIR", None)
+        else:
+            os.environ["SENMAAS_CRED_DIR"] = prev_cred
+        if prev_ssh is None:
+            os.environ.pop("YUKI_SSH_DIR", None)
+        else:
+            os.environ["YUKI_SSH_DIR"] = prev_ssh
+        os.remove(path)

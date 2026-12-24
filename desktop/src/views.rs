@@ -1,0 +1,2168 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::{Icon, IconName, Sizable};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use crate::app::{NavPage, YukiDesktopApp};
+use crate::markdown::render_markdown;
+use crate::motion::{
+    IconMotionKind, animate_f32, breathing_dot, ease_enter, ease_move, ease_out,
+    progress_sweep_bar, snowflake_emblem,
+};
+use crate::platform::hide_to_tray;
+use crate::theme::ArgusPalette;
+use crate::updater::{CURRENT_VERSION, REPO_URL, UpdateStatus};
+
+const CAPTION_BTN_W: f32 = 46.0;
+const CAPTION_BTN_H: f32 = 32.0;
+
+impl Render for YukiDesktopApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let running_tasks = self
+            .tasks
+            .iter()
+            .filter(|t| t.status == "running")
+            .count();
+
+        let page_body = match self.active_page {
+            NavPage::Chat => self.render_chat_page(&p, window, cx).into_any_element(),
+            NavPage::Workspace => self.render_workspace_page(&p, window, cx).into_any_element(),
+            NavPage::Memories => self.render_memories_page(&p, cx).into_any_element(),
+            NavPage::Subagents => self.render_subagents_page(&p, cx).into_any_element(),
+            NavPage::Settings => self.render_settings_page(&p, window, cx).into_any_element(),
+        };
+
+        let animated_page = div()
+            .size_full()
+            .child(page_body)
+            .with_animation(
+                ElementId::NamedInteger("yuki-page-enter".into(), self.page_seq),
+                Animation::new(Duration::from_millis(190)).with_easing(ease_enter),
+                |el, delta| {
+                    let lift = 9.0 * (1.0 - delta);
+                    el.mt(px(lift)).opacity(0.32 + 0.68 * delta)
+                },
+            );
+
+        div()
+            .id("yuki-desktop-root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.window_bg)
+            .text_color(p.ink)
+            .font_family("Segoe UI Variable Text")
+            .text_size(px(13.))
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let ks = &ev.keystroke;
+                if ks.modifiers.control && !ks.modifiers.shift && ks.key.eq_ignore_ascii_case("v")
+                    && this.active_page == NavPage::Chat
+                {
+                    if this.paste_clipboard_image(cx) {
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .child(self.render_title_bar(&p, running_tasks, window, cx))
+            .when_some(self.render_update_banner(&p, cx), |el, b| el.child(b))
+            .when_some(self.task_toast.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_4()
+                        .py_1p5()
+                        .bg(p.success_soft)
+                        .border_b_1()
+                        .border_color(Hsla::from(p.success))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(breathing_dot("toast-done-dot", p.success, true))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.ink)
+                                        .child(msg),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("toast-view-tasks")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("查看任务")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.task_toast = None;
+                                            this.switch_page(NavPage::Subagents, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("toast-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("关闭")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.task_toast = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when_some(self.banner.clone(), |el, (msg, is_err)| {
+                let bg = if is_err { p.danger_soft } else { p.accent_soft };
+                let fg = if is_err { p.danger } else { p.accent };
+                el.child(
+                    div()
+                        .w_full()
+                        .px_4()
+                        .py_1p5()
+                        .bg(bg)
+                        .border_b_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(12.)).text_color(fg).child(msg))
+                        .child(
+                            Button::new("banner-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .label("×")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.banner = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(self.render_sidebar(&p, running_tasks, window, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .bg(p.window_bg)
+                            .child(animated_page),
+                    ),
+            )
+    }
+}
+
+impl YukiDesktopApp {
+    // ── 1. Argus 40px Custom Windows 11 Title Bar ───────────────────────────
+
+    fn render_title_bar(
+        &self,
+        p: &ArgusPalette,
+        running_tasks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let bar_bg = p.chrome_bg;
+        let bar_border = p.border;
+        let ink = p.ink;
+        let ink_2 = p.ink_2;
+        let tab_idle_bg = p.layer;
+        let tab_hover_bg = p.hover_strong;
+
+        let nav_icon = self.icon_motions.render_icon(
+            "tb-nav",
+            "nav-toggle",
+            IconName::GalleryVerticalEnd,
+            IconMotionKind::Pop,
+            ink_2,
+            px(14.),
+        );
+        let theme_icon = self.icon_motions.render_icon(
+            "tb-theme",
+            if p.is_dark { "sun" } else { "moon" },
+            if p.is_dark {
+                IconName::Sun
+            } else {
+                IconName::Moon
+            },
+            IconMotionKind::Swing(180.0),
+            ink_2,
+            px(14.),
+        );
+
+        let native_cap = |id: &'static str, area: WindowControlArea, icon: IconName, danger: bool| {
+            let hover_bg = if danger {
+                Hsla::from(rgb(0xc42b1c))
+            } else {
+                tab_hover_bg
+            };
+            div()
+                .id(id)
+                .w(px(CAPTION_BTN_W))
+                .h(px(CAPTION_BTN_H))
+                .window_control_area(area)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(ink_2)
+                .hover(move |s| {
+                    s.bg(hover_bg)
+                        .text_color(if danger { rgb(0xffffff) } else { ink })
+                })
+                .child(Icon::new(icon).size(px(12.)))
+        };
+
+        div()
+            .w_full()
+            .h(px(40.))
+            .bg(bar_bg)
+            .border_b_1()
+            .border_color(bar_border)
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .h_full()
+                    .pl_2()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("tb-nav-btn")
+                            .relative()
+                            .size(px(28.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(tab_hover_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.nav_expanded = !this.nav_expanded;
+                                cx.notify();
+                            }))
+                            .child(nav_icon)
+                            .child(self.icon_motions.hover_probe("tb-nav")),
+                    )
+                    .child(snowflake_emblem(
+                        "tb-yuki-snow",
+                        22.0,
+                        ink,
+                        p.accent,
+                        bar_bg,
+                        self.is_streaming || running_tasks > 0,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink)
+                            .child("Yuki"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(99.))
+                            .bg(tab_idle_bg)
+                            .border_1()
+                            .border_color(bar_border)
+                            .text_size(px(11.))
+                            .text_color(ink_2)
+                            .child(format!(
+                                "{} · {}",
+                                self.runtime_cfg.default_model,
+                                if self.runtime_cfg.reasoning_effort.is_empty() {
+                                    "low"
+                                } else {
+                                    &self.runtime_cfg.reasoning_effort
+                                }
+                            )),
+                    ),
+            )
+            // Drag region
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(32.))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            // Right quick pills
+            .child(
+                div()
+                    .h_full()
+                    .pr_2()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(running_tasks > 0, |el| {
+                        let latest_title = self
+                            .tasks
+                            .iter()
+                            .find(|t| t.status == "running")
+                            .map(|t| t.title.clone())
+                            .unwrap_or_else(|| "后台执行中".into());
+                        el.child(
+                            div()
+                                .id("tb-subagent-pill")
+                                .h(px(24.))
+                                .px_2p5()
+                                .rounded(px(10.))
+                                .cursor_pointer()
+                                .bg(p.accent_soft)
+                                .border_1()
+                                .border_color(Hsla::from(p.accent))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_page(NavPage::Subagents, window, cx);
+                                }))
+                                .child(snowflake_emblem(
+                                    "tb-subagent-snow",
+                                    14.0,
+                                    p.ink,
+                                    p.accent,
+                                    bar_bg,
+                                    true,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.accent)
+                                        .child(format!("子智能体 ({running_tasks}) · {latest_title}")),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("tb-health-pill")
+                            .h(px(24.))
+                            .px_2()
+                            .rounded(px(10.))
+                            .cursor_pointer()
+                            .bg(if self.online { p.success_soft } else { p.danger_soft })
+                            .border_1()
+                            .border_color(bar_border)
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.check_health(cx);
+                            }))
+                            .child(breathing_dot(
+                                "tb-online-dot",
+                                if self.online { p.success } else { p.danger },
+                                self.online,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(if self.online { p.success } else { p.danger })
+                                    .child(if self.online { "10400 在线" } else { "离线" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("tb-tray-btn")
+                            .h(px(24.))
+                            .px_2()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .bg(tab_idle_bg)
+                            .border_1()
+                            .border_color(bar_border)
+                            .hover(move |s| s.bg(tab_hover_bg))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .text_color(ink_2)
+                            .on_click(|_, _, _| {
+                                hide_to_tray();
+                            })
+                            .child("收起托盘 · Alt+Space"),
+                    )
+                    .child(
+                        div()
+                            .id("tb-theme-btn")
+                            .relative()
+                            .size(px(28.))
+                            .rounded(px(6.))
+                            .hover(move |s| s.bg(tab_hover_bg))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_theme(window, cx);
+                            }))
+                            .child(theme_icon)
+                            .child(self.icon_motions.hover_probe("tb-theme")),
+                    ),
+            )
+            // Native Win11 caption controls
+            .child(
+                div()
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .h(px(CAPTION_BTN_H))
+                            .child(native_cap(
+                                "win-cap-min",
+                                WindowControlArea::Min,
+                                IconName::WindowMinimize,
+                                false,
+                            ))
+                            .child(if window.is_maximized() {
+                                native_cap(
+                                    "win-cap-restore",
+                                    WindowControlArea::Max,
+                                    IconName::WindowRestore,
+                                    false,
+                                )
+                            } else {
+                                native_cap(
+                                    "win-cap-max",
+                                    WindowControlArea::Max,
+                                    IconName::WindowMaximize,
+                                    false,
+                                )
+                            })
+                            .child(native_cap(
+                                "win-cap-close",
+                                WindowControlArea::Close,
+                                IconName::WindowClose,
+                                true,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .window_control_area(WindowControlArea::Drag),
+                    ),
+            )
+    }
+
+    // ── 2. Argus Collapsible Left Sidebar with Sliding Indicator ────────────
+
+    fn render_sidebar(
+        &self,
+        p: &ArgusPalette,
+        running_tasks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let target_w = if self.nav_expanded { 176.0 } else { 52.0 };
+        let width_f = animate_f32("yuki-nav-w", target_w, 220, ease_move, false, window, cx);
+        let label_op = animate_f32(
+            "yuki-nav-op",
+            if self.nav_expanded { 1.0 } else { 0.0 },
+            167,
+            ease_out,
+            false,
+            window,
+            cx,
+        );
+        let show_labels = width_f > 76.0;
+
+        let items: &[(NavPage, &str, &'static str, IconName, IconMotionKind, Option<usize>)] = &[
+            (
+                NavPage::Chat,
+                "对话",
+                "chat",
+                IconName::Bot,
+                IconMotionKind::Pop,
+                None,
+            ),
+            (
+                NavPage::Workspace,
+                "工作区",
+                "ws",
+                IconName::Folder,
+                IconMotionKind::Nudge(1.5, 0.0),
+                Some(self.ws_files.len()),
+            ),
+            (
+                NavPage::Memories,
+                "记忆库",
+                "mem",
+                IconName::BookOpen,
+                IconMotionKind::Pop,
+                Some(self.memories.len()),
+            ),
+            (
+                NavPage::Subagents,
+                "子智能体",
+                "sub",
+                IconName::Cpu,
+                IconMotionKind::Swing(14.0),
+                if running_tasks > 0 {
+                    Some(running_tasks)
+                } else {
+                    None
+                },
+            ),
+            (
+                NavPage::Settings,
+                "设置",
+                "set",
+                IconName::Settings,
+                IconMotionKind::Spin(90.0),
+                None,
+            ),
+        ];
+
+        let sel_idx = items
+            .iter()
+            .position(|(pg, ..)| *pg == self.active_page)
+            .unwrap_or(0);
+        let pill_y = animate_f32(
+            "yuki-nav-pill-y",
+            (sel_idx as f32) * 38.0 + 9.0,
+            240,
+            ease_move,
+            false,
+            window,
+            cx,
+        );
+
+        let nav_rows: Vec<AnyElement> = items
+            .iter()
+            .enumerate()
+            .map(|(idx, (page, label, tag, icon, motion, badge))| {
+                let page = *page;
+                let label = *label;
+                let tag = *tag;
+                let motion = *motion;
+                let badge = *badge;
+                let active = self.active_page == page;
+                let key = SharedString::from(format!("nav-{tag}"));
+                let icon_el = self.icon_motions.render_icon(
+                    key.clone(),
+                    tag,
+                    icon.clone(),
+                    motion,
+                    if active { p.accent } else { p.ink_2 },
+                    px(15.),
+                );
+                let hover_bg = p.hover;
+                let act_bg = p.layer_strong;
+                div()
+                    .id(("nav-item", idx))
+                    .relative()
+                    .w_full()
+                    .h(px(34.))
+                    .px_2p5()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(if active { act_bg } else { Hsla::transparent_black() })
+                    .hover(move |s| s.bg(if active { act_bg } else { hover_bg }))
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_page(page, window, cx);
+                    }))
+                    .child(icon_el)
+                    .when(show_labels, |el| {
+                        el.child(
+                            div()
+                                .flex_1()
+                                .text_size(px(13.))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(Hsla::from(if active { p.ink } else { p.ink_2 }).opacity(label_op))
+                                .child(label),
+                        )
+                        .when_some(badge, |el, n| {
+                            el.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(99.))
+                                    .bg(if page == NavPage::Subagents && running_tasks > 0 {
+                                        p.accent_soft
+                                    } else {
+                                        p.layer
+                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(if page == NavPage::Subagents && running_tasks > 0 {
+                                        p.accent
+                                    } else {
+                                        p.ink_3
+                                    })
+                                    .child(n.to_string()),
+                            )
+                        })
+                    })
+                    .child(self.icon_motions.hover_probe(key))
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .w(px(width_f))
+            .h_full()
+            .bg(p.chrome_bg)
+            .border_r_1()
+            .border_color(p.border)
+            .px_2()
+            .py_2()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    // Argus signature sliding Fluent vertical accent pill
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(pill_y))
+                            .w(px(3.))
+                            .h(px(16.))
+                            .rounded_full()
+                            .bg(p.accent),
+                    )
+                    .children(nav_rows),
+            )
+    }
+
+    // ── 3. Chat Page (Grok Snowflake Thinking + Borderless Markdown) ────────
+
+    fn render_chat_page(
+        &self,
+        p: &ArgusPalette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let conv_rail = div()
+            .w(px(230.))
+            .h_full()
+            .bg(p.surface_subtle)
+            .border_r_1()
+            .border_color(p.border)
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_3()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.ink_2)
+                            .child("对话历史"),
+                    )
+                    .child(
+                        Button::new("chat-new-btn")
+                            .primary()
+                            .xsmall()
+                            .label("+ 新对话")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_new_chat(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("conv-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(self.conversations.iter().enumerate().map(|(i, conv)| {
+                        let selected = self.current_conv_id.as_deref() == Some(conv.id.as_str());
+                        let cid = conv.id.clone();
+                        let cid_del = conv.id.clone();
+                        let hbg = p.hover;
+                        let sbg = p.layer_strong;
+                        div()
+                            .id(("conv-row", i))
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .bg(if selected { sbg } else { Hsla::transparent_black() })
+                            .border_1()
+                            .border_color(if selected { p.border_strong } else { Hsla::transparent_black() })
+                            .hover(move |s| s.bg(if selected { sbg } else { hbg }))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_conversation(cid.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.5))
+                                    .text_color(if selected { p.ink } else { p.ink_2 })
+                                    .child(conv.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(("conv-del", i))
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .text_size(px(12.))
+                                    .text_color(p.ink_3)
+                                    .hover(|s| s.text_color(rgb(0xff6a5c)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_conversation(cid_del.clone(), cx);
+                                    }))
+                                    .child("×"),
+                            )
+                    })),
+            );
+
+        // Message stream or welcome view
+        let main_stream = if self.messages.is_empty() {
+            let prompts = [
+                "帮我后台调研一下今天最火的 AI 开源项目，咱先聊别的",
+                "帮我查一下多伦多今天的天气和穿衣建议",
+                "查看一下我的工作区里有哪些文件",
+                "记住：我在多伦多，平时偏好中文直给结论",
+            ];
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .px_8()
+                .child(
+                    div()
+                        .size(px(84.))
+                        .rounded(px(22.))
+                        .bg(p.card_bg)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(snowflake_emblem(
+                            "welcome-yuki-snow",
+                            54.0,
+                            p.ink,
+                            p.accent,
+                            p.card_bg,
+                            true,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(22.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.ink)
+                                .child("Yuki 私人智能体"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(p.ink_2)
+                                .child("Argus 原生流畅体验 · 后台子智能体免打断执行 · 专属工作区与长期记忆"),
+                        ),
+                )
+                .child(
+                    div()
+                        .max_w(px(680.))
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_2()
+                        .children(prompts.iter().enumerate().map(|(i, &txt)| {
+                            let prompt_s = txt.to_string();
+                            let hbg = p.hover_strong;
+                            div()
+                                .id(("quick-p", i))
+                                .px_3()
+                                .py_2()
+                                .rounded(px(10.))
+                                .bg(p.card_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hbg))
+                                .text_size(px(12.5))
+                                .text_color(p.ink)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.send_prompt(prompt_s.clone(), cx);
+                                }))
+                                .child(txt)
+                        })),
+                )
+                .into_any_element()
+        } else {
+            let active_id = self.streaming_msg_id.clone();
+            let live_status = self.live_status.clone();
+            div()
+                .id("chat-msg-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .px_8()
+                .py_5()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .children(self.messages.iter().enumerate().map(|(idx, m)| {
+                    let is_active = self.is_streaming
+                        && active_id.as_deref() == Some(m.id.as_str());
+                    render_message_row(
+                        p,
+                        idx,
+                        m,
+                        &self.image_cache,
+                        is_active,
+                        if is_active { live_status.as_deref() } else { None },
+                    )
+                }))
+                .into_any_element()
+        };
+
+        // Persona chips + Composer
+        let composer = div()
+            .w_full()
+            .px_8()
+            .pb_4()
+            .pt_2()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(860.))
+                    .mx_auto()
+                    .rounded(px(12.))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .when(self.is_streaming, |el| {
+                        el.child(progress_sweep_bar("chat-stream-sweep", p.accent))
+                    })
+                    .when_some(self.attached_preview.clone(), |el, prev| {
+                        let lbl = self
+                            .attached_image
+                            .as_ref()
+                            .map(|e| e.label.clone())
+                            .unwrap_or_else(|| "已附加图片".into());
+                        el.child(
+                            div()
+                                .px_3()
+                                .pt_2p5()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    img(prev)
+                                        .size(px(52.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(p.border_strong),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(12.))
+                                        .text_color(p.ink_2)
+                                        .child(lbl),
+                                )
+                                .child(
+                                    Button::new("clear-img-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("移除图片")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_attached_image(cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px_3()
+                            .pt_2p5()
+                            .pb_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.chat_input)))
+                            .child(
+                                Button::new("chat-send-btn")
+                                    .primary()
+                                    .small()
+                                    .label(if self.is_streaming { "输出中…" } else { "发送" })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_chat_from_input_with_window(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .pb_2()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .children(self.personas.iter().enumerate().map(|(i, per)| {
+                                        let active = self.config.persona_id == per.id;
+                                        let pid = per.id.clone();
+                                        div()
+                                            .id(("persona-chip", i))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(99.))
+                                            .cursor_pointer()
+                                            .bg(if active { p.accent_soft } else { p.layer })
+                                            .border_1()
+                                            .border_color(if active {
+                                                Hsla::from(p.accent)
+                                            } else {
+                                                p.border
+                                            })
+                                            .text_size(px(11.5))
+                                            .text_color(if active { p.accent } else { p.ink_2 })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.config.persona_id = pid.clone();
+                                                let _ = this.config.save();
+                                                cx.notify();
+                                            }))
+                                            .child(per.name.clone())
+                                    }))
+                                    .child(
+                                        div()
+                                            .id("toggle-search-chip")
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(99.))
+                                            .cursor_pointer()
+                                            .bg(if self.config.enable_search {
+                                                p.success_soft
+                                            } else {
+                                                p.layer
+                                            })
+                                            .border_1()
+                                            .border_color(if self.config.enable_search {
+                                                Hsla::from(p.success)
+                                            } else {
+                                                p.border
+                                            })
+                                            .text_size(px(11.5))
+                                            .text_color(if self.config.enable_search {
+                                                p.success
+                                            } else {
+                                                p.ink_3
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.config.enable_search =
+                                                    !this.config.enable_search;
+                                                let _ = this.config.save();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.config.enable_search {
+                                                "联网已开"
+                                            } else {
+                                                "联网已关"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pick-img-chip")
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(99.))
+                                            .cursor_pointer()
+                                            .bg(p.layer)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(px(11.5))
+                                            .text_color(p.ink_2)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_local_image(cx);
+                                            }))
+                                            .child("选图"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("paste-img-chip")
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(99.))
+                                            .cursor_pointer()
+                                            .bg(p.layer)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(px(11.5))
+                                            .text_color(p.ink_2)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if !this.paste_clipboard_image(cx) {
+                                                    this.set_banner("剪贴板里当前没有图片", false, cx);
+                                                }
+                                            }))
+                                            .child("贴截图"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.ink_3)
+                                    .child("Ctrl+V 贴截图 · Alt+Space 呼出 · Enter 发送"),
+                            ),
+                    ),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .child(conv_rail)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(main_stream)
+                    .child(composer),
+            )
+    }
+
+    // ── 4. Workspace IDE Page ───────────────────────────────────────────────
+
+    fn render_workspace_page(
+        &self,
+        p: &ArgusPalette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .size_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Yuki 专属工作区"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.ink_2)
+                                    .child("与 Yuki 和后台子智能体实时共享（SOUL.md / USER.md / notes / reports）"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().w(px(230.)).child(Input::new(&self.ws_new_path_input)))
+                            .child(
+                                Button::new("ws-create-btn")
+                                    .primary()
+                                    .small()
+                                    .label("新建文件")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_workspace_file(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ws-refresh-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("刷新")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.refresh_workspace(Some(window), cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("ws-files-scroll")
+                            .w(px(260.))
+                            .h_full()
+                            .overflow_y_scroll()
+                            .rounded(px(8.))
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .p_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(self.ws_files.iter().enumerate().map(|(i, f)| {
+                                let active =
+                                    self.ws_active_path.as_deref() == Some(f.path.as_str());
+                                let fp = f.path.clone();
+                                let hbg = p.hover;
+                                let abg = p.accent_soft;
+                                div()
+                                    .id(("ws-file", i))
+                                    .px_2p5()
+                                    .py_2()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(if active { abg } else { Hsla::transparent_black() })
+                                    .hover(move |s| s.bg(if active { abg } else { hbg }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_workspace_file(fp.clone(), window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(if active { p.accent } else { p.ink })
+                                            .child(f.path.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.ink_3)
+                                            .child(format!("{}B", f.size)),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .rounded(px(8.))
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.accent)
+                                            .child(
+                                                self.ws_active_path
+                                                    .clone()
+                                                    .unwrap_or_else(|| "请选择左侧文件".into()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("ws-save-btn")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("保存文件")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.save_workspace_file(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("ws-del-btn")
+                                                    .danger()
+                                                    .xsmall()
+                                                    .label("删除")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.delete_workspace_file(window, cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(div().flex_1().min_h_0().child(Textarea::new(&self.ws_editor))),
+                    ),
+            )
+    }
+
+    // ── 5. Memory Vault Page ────────────────────────────────────────────────
+
+    fn render_memories_page(
+        &self,
+        p: &ArgusPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .size_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("记忆系统"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.ink_2)
+                                    .child("置顶（📌）的核心记忆会在每次对话与子智能体执行时自动注入"),
+                            ),
+                    )
+                    .child(div().w(px(260.)).child(Input::new(&self.mem_search_input))),
+            )
+            .child(
+                div()
+                    .rounded(px(8.))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .p_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(180.)).child(Input::new(&self.mem_title_input)))
+                    .child(div().flex_1().child(Input::new(&self.mem_content_input)))
+                    .child(
+                        Button::new("mem-pin-toggle")
+                            .ghost()
+                            .small()
+                            .label(if self.mem_pinned_new { "📌 置顶" } else { "普通" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mem_pinned_new = !this.mem_pinned_new;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("mem-add-btn")
+                            .primary()
+                            .small()
+                            .label("写入记忆")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_memory(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("mem-list-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(self.memories.iter().enumerate().map(|(i, m)| {
+                        let mid = m.id.clone();
+                        let mid_del = m.id.clone();
+                        let next_pin = !m.pinned;
+                        div()
+                            .id(("mem-card", i))
+                            .w_full()
+                            .rounded(px(8.))
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(if m.pinned {
+                                Hsla::from(p.accent)
+                            } else {
+                                p.border
+                            })
+                            .p_3()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.ink)
+                                                    .child(if m.pinned {
+                                                        format!("📌 {}", m.title)
+                                                    } else {
+                                                        m.title.clone()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(px(99.))
+                                                    .bg(p.accent_soft)
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.accent)
+                                                    .child(m.category.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(p.ink_2)
+                                            .child(m.content.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new(("mem-pin", i))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if m.pinned { "取消置顶" } else { "置顶" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_pin_memory(mid.clone(), next_pin, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("mem-del", i))
+                                            .danger()
+                                            .xsmall()
+                                            .label("删除")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_memory(mid_del.clone(), cx);
+                                            })),
+                                    ),
+                            )
+                    })),
+            )
+    }
+
+    // ── 6. Background Subagents Page ────────────────────────────────────────
+
+    fn render_subagents_page(
+        &self,
+        p: &ArgusPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .size_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("后台子智能体监控"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.ink_2)
+                                    .child("异步并发执行，不打断主对话，完成后自动汇报并归档到工作区 reports/"),
+                            ),
+                    )
+                    .child(
+                        Button::new("tasks-refresh-btn")
+                            .ghost()
+                            .small()
+                            .label("刷新")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_tasks(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .rounded(px(8.))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .p_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(220.)).child(Input::new(&self.task_title_input)))
+                    .child(div().flex_1().child(Input::new(&self.task_goal_input)))
+                    .child(
+                        Button::new("task-dispatch-btn")
+                            .primary()
+                            .small()
+                            .label("立即派发")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dispatch_subagent(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("tasks-list-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(self.tasks.iter().enumerate().map(|(i, t)| {
+                        let tid = t.id.clone();
+                        let running = t.status == "running";
+                        let done = t.status == "done";
+                        let status_color = if running {
+                            p.accent
+                        } else if done {
+                            p.success
+                        } else {
+                            p.danger
+                        };
+                        div()
+                            .id(("task-card", i))
+                            .w_full()
+                            .rounded(px(8.))
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(if running {
+                                Hsla::from(p.accent)
+                            } else {
+                                p.border
+                            })
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .when(running, |el| {
+                                el.child(progress_sweep_bar(("task-sweep", i), p.accent))
+                            })
+                            .child(
+                                div()
+                                    .p_3()
+                                    .flex()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .when(running, |el| {
+                                                        el.child(snowflake_emblem(
+                                                            ("task-snow", i),
+                                                            16.0,
+                                                            p.ink,
+                                                            p.accent,
+                                                            p.card_bg,
+                                                            true,
+                                                        ))
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(14.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(p.ink)
+                                                            .child(t.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded(px(99.))
+                                                            .bg(p.layer_strong)
+                                                            .text_size(px(11.))
+                                                            .text_color(status_color)
+                                                            .child(t.progress_text.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(p.ink_2)
+                                                    .child(if t.result.is_empty() {
+                                                        t.goal.clone()
+                                                    } else {
+                                                        t.result.clone()
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(("task-del", i))
+                                            .danger()
+                                            .xsmall()
+                                            .label("删除")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_task(tid.clone(), cx);
+                                            })),
+                                    ),
+                            )
+                    })),
+            )
+    }
+
+    // ── 7. Settings Page ────────────────────────────────────────────────────
+
+    fn render_settings_page(
+        &self,
+        p: &ArgusPalette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let efforts = [
+            ("low", "low（低思考 · 推荐）"),
+            ("medium", "medium（中等）"),
+            ("high", "high（深度）"),
+            ("none", "关闭"),
+        ];
+
+        div()
+            .size_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("连接、模型与思考等级设置"),
+            )
+            .child(
+                div()
+                    .max_w(px(640.))
+                    .rounded(px(8.))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_size(px(12.)).text_color(p.ink_2).child("后端地址"))
+                            .child(Input::new(&self.set_url_input)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.ink_2)
+                                    .child("APP_AUTH_TOKEN（可选）"),
+                            )
+                            .child(Input::new(&self.set_token_input)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.ink_2)
+                                    .child("默认模型（实时同步至 10400）"),
+                            )
+                            .child(Input::new(&self.set_model_input)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.ink_2)
+                                    .child("思考等级 (reasoning_effort)"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .children(efforts.iter().enumerate().map(|(i, &(val, lbl))| {
+                                        let active = self.set_effort == val;
+                                        let val_s = val.to_string();
+                                        div()
+                                            .id(("eff-pill", i))
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(7.))
+                                            .cursor_pointer()
+                                            .bg(if active { p.accent_soft } else { p.layer })
+                                            .border_1()
+                                            .border_color(if active {
+                                                Hsla::from(p.accent)
+                                            } else {
+                                                p.border
+                                            })
+                                            .text_size(px(12.))
+                                            .text_color(if active { p.accent } else { p.ink_2 })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_effort = val_s.clone();
+                                                cx.notify();
+                                            }))
+                                            .child(lbl)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("set-save-btn")
+                                    .primary()
+                                    .small()
+                                    .label("保存并同步后端")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_all_settings(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("set-test-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("测试连接")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.check_health(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(self.render_update_settings_card(p, cx))
+    }
+
+    fn render_update_banner(
+        &self,
+        p: &ArgusPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.update_dismissed {
+            return None;
+        }
+        let (msg, can_install, is_busy) = match &self.update_status {
+            UpdateStatus::Available(info) => (
+                format!("发现 Yuki 新版本 v{}（GitHub Releases）", info.version),
+                true,
+                false,
+            ),
+            UpdateStatus::Downloading { info, progress } => (
+                format!("正在下载 Yuki v{} 安装包（{}%）…", info.version, progress),
+                false,
+                true,
+            ),
+            UpdateStatus::Installing(s) => (s.clone(), false, true),
+            _ => return None,
+        };
+
+        Some(
+            div()
+                .w_full()
+                .px_4()
+                .py_1p5()
+                .bg(p.accent_soft)
+                .border_b_1()
+                .border_color(Hsla::from(p.accent))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(snowflake_emblem(
+                            "upd-banner-snow",
+                            15.0,
+                            p.ink,
+                            p.accent,
+                            p.card_bg,
+                            is_busy,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.ink)
+                                .child(msg),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(can_install, |el| {
+                            el.child(
+                                Button::new("upd-banner-install")
+                                    .primary()
+                                    .xsmall()
+                                    .label("立即更新并重启")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.install_available_update(cx);
+                                    })),
+                            )
+                        })
+                        .when(!is_busy, |el| {
+                            el.child(
+                                Button::new("upd-banner-dismiss")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("稍后")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_dismissed = true;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_update_settings_card(
+        &self,
+        p: &ArgusPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let status_text = match &self.update_status {
+            UpdateStatus::Idle => format!("当前版本 v{CURRENT_VERSION} · 自动检查 GitHub Releases (ALiingg/Yuki)"),
+            UpdateStatus::Checking => "正在检查 GitHub 最新版本…".to_string(),
+            UpdateStatus::UpToDate => format!("当前 v{CURRENT_VERSION} 已是最新版本"),
+            UpdateStatus::Available(info) => format!("发现新版本 v{}（{}）", info.version, info.asset_name),
+            UpdateStatus::Downloading { info, progress } => {
+                format!("正在下载 v{}（{}%）…", info.version, progress)
+            }
+            UpdateStatus::Installing(s) => s.clone(),
+            UpdateStatus::Error(e) => e.clone(),
+        };
+        let can_install = matches!(self.update_status, UpdateStatus::Available(_));
+        let is_busy = matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing(_)
+        );
+
+        div()
+            .w_full()
+            .max_w(px(680.))
+            .p_4()
+            .rounded(px(8.))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.border)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.ink)
+                                    .child(format!("版本与自动更新 · v{CURRENT_VERSION}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.ink_2)
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(can_install, |el| {
+                                el.child(
+                                    Button::new("set-upd-install")
+                                        .primary()
+                                        .small()
+                                        .label("立即下载并更新")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.install_available_update(cx);
+                                        })),
+                                )
+                            })
+                            .when(!can_install && !is_busy, |el| {
+                                el.child(
+                                    Button::new("set-upd-check")
+                                        .ghost()
+                                        .small()
+                                        .label("检查更新")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.check_for_updates(false, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("set-upd-gh")
+                                    .ghost()
+                                    .small()
+                                    .label("GitHub Releases")
+                                    .on_click(|_, _, _| {
+                                        #[cfg(windows)]
+                                        let _ = std::process::Command::new("cmd")
+                                            .args(["/C", "start", "", REPO_URL])
+                                            .spawn();
+                                    }),
+                            ),
+                    ),
+            )
+    }
+}
+
+// ── Markdown & Message Row Renderer (Grok Borderless + Snowflake Thinking) ──
+
+fn render_message_row(
+    p: &ArgusPalette,
+    idx: usize,
+    m: &crate::api::MessageItem,
+    image_cache: &HashMap<String, Arc<gpui_kit::Image>>,
+    is_active_stream: bool,
+    live_status: Option<&str>,
+) -> AnyElement {
+    let is_user = m.role == "user";
+    let cached_img = m
+        .image_url
+        .as_deref()
+        .and_then(|u| image_cache.get(u))
+        .cloned();
+
+    if is_user {
+        return div()
+            .id(("msg-u", idx))
+            .w_full()
+            .max_w(px(860.))
+            .mx_auto()
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .max_w(px(620.))
+                    .px_4()
+                    .py_2p5()
+                    .rounded(px(14.))
+                    .bg(p.user_bubble)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when_some(cached_img, |el, im| {
+                        el.child(
+                            img(im)
+                                .max_w(px(320.))
+                                .max_h(px(220.))
+                                .rounded(px(10.)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .line_height(px(21.))
+                            .text_color(p.ink)
+                            .child(m.content.clone()),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    let status_pill: Option<AnyElement> = if let Some(live) = live_status {
+        Some(
+            div()
+                .mb_2()
+                .px_3()
+                .py_1p5()
+                .rounded(px(99.))
+                .bg(p.card_bg)
+                .border_1()
+                .border_color(Hsla::from(p.accent))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(snowflake_emblem(
+                    ("think-snow", idx),
+                    20.0,
+                    p.ink,
+                    p.accent,
+                    p.card_bg,
+                    true,
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent)
+                        .child(live.to_string()),
+                )
+                .into_any_element(),
+        )
+    } else if let Some(last_ev) = m.tool_events.last() {
+        Some(
+            div()
+                .mb_2()
+                .px_2p5()
+                .py_1()
+                .rounded(px(99.))
+                .bg(p.layer)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(snowflake_emblem(
+                    ("done-snow", idx),
+                    14.0,
+                    p.ink_2,
+                    p.success,
+                    p.window_bg,
+                    false,
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.ink_2)
+                        .child(last_ev.clone()),
+                )
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    let mut col = div()
+        .id(("msg-a", idx))
+        .w_full()
+        .max_w(px(860.))
+        .mx_auto()
+        .flex()
+        .flex_col()
+        .items_start();
+
+    if let Some(pill) = status_pill {
+        col = col.child(pill);
+    }
+
+    if let Some(im) = cached_img {
+        let open_target = m.image_url.clone().unwrap_or_default();
+        col = col.child(
+            div()
+                .mb_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    img(im)
+                        .max_w(px(420.))
+                        .max_h(px(320.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(p.border_strong),
+                )
+                .when(
+                    open_target.starts_with("http://") || open_target.starts_with("https://"),
+                    |el| {
+                        el.child(
+                            Button::new(("img-open-ext", idx))
+                                .ghost()
+                                .xsmall()
+                                .label("在浏览器打开原图")
+                                .on_click(move |_, _, _| {
+                                    #[cfg(windows)]
+                                    let _ = std::process::Command::new("cmd")
+                                        .args(["/C", "start", "", &open_target])
+                                        .spawn();
+                                }),
+                        )
+                    },
+                ),
+        );
+    }
+
+    if !m.content.is_empty() {
+        col = col.child(render_markdown(p, idx, &m.content));
+        if !is_active_stream {
+            let full_copy = m.content.clone();
+            col = col.child(
+                div()
+                    .pt_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(("msg-copy", idx))
+                            .ghost()
+                            .xsmall()
+                            .label("复制全文")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    full_copy.clone(),
+                                ));
+                            }),
+                    ),
+            );
+        }
+    } else if is_active_stream && live_status.is_none() {
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(snowflake_emblem(
+                    ("think-fallback", idx),
+                    20.0,
+                    p.ink,
+                    p.accent,
+                    p.window_bg,
+                    true,
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(p.ink_2)
+                        .child("Yuki 正在思考…"),
+                ),
+        );
+    }
+
+    col.into_any_element()
+}
+

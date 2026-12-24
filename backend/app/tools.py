@@ -1,0 +1,604 @@
+import json
+import re
+from typing import Any
+from urllib.parse import quote_plus
+
+import httpx
+from bs4 import BeautifulSoup
+from openai import AsyncOpenAI
+
+from app.config import settings
+from app.db import Database
+from app.infra import (
+    full_infra_health_report,
+    get_docker_logs,
+    list_docker_containers,
+    probe_http_endpoint,
+)
+from app.mcp_bridge import build_dynamic_mcp_tool_definitions, call_dynamic_mcp_tool
+from app.senmaas_cred import get_senmaas_cred_status, renew_senmaas_cred
+from app.workspace import WorkspaceManager, workspace as default_workspace
+
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "delegate_task",
+            "description": "将耗时任务（深度联网调研、多网页汇总、画图生成、长报告或复杂多步操作）异步派发给后台子智能体执行。调用后会立即返回，绝不阻塞与用户的当前对话，子智能体完成后会自动把结果推送并汇报给用户，同时把报告保存到工作区。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "简短的任务标题（4-12字），用于显示在手机顶部灵动岛"},
+                    "goal": {"type": "string", "description": "给后台子智能体的完整、清晰的任务目标与要求"},
+                },
+                "required": ["title", "goal"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "联网搜索实时新闻、技术文档、价格、天气或任何最新信息。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索关键词"},
+                    "max_results": {
+                        "type": "integer",
+                        "description": "返回结果条数（1-8，默认5）",
+                        "default": 5,
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_webpage",
+            "description": "抓取指定网页的正文文本，用于深入阅读搜索结果或用户发来的链接。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "完整的 http/https URL"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_memory",
+            "description": "将用户的长期偏好、个人信息、常用项目背景或重要约定保存到长期记忆库。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "简短标题（如：沟通语言偏好）"},
+                    "content": {"type": "string", "description": "清晰简洁的记忆内容"},
+                    "category": {
+                        "type": "string",
+                        "enum": ["preference", "profile", "project", "fact"],
+                        "default": "fact",
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "关键词标签列表",
+                    },
+                    "importance": {
+                        "type": "integer",
+                        "description": "重要度 1-5（默认3，核心长期偏好填5）",
+                        "default": 3,
+                    },
+                    "pinned": {
+                        "type": "boolean",
+                        "description": "是否置顶（置顶记忆每次对话都会自动注入）",
+                        "default": False,
+                    },
+                },
+                "required": ["content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_memory",
+            "description": "按关键词检索用户的长期记忆库。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "要检索的关键词"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_list",
+            "description": "列出 Yuki 专属工作区里的文件（例如 SOUL.md、USER.md、notes/、reports/）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subdir": {"type": "string", "description": "可选子目录（如 notes 或 reports），留空列出全部", "default": ""},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_read",
+            "description": "读取 Yuki 专属工作区里的某个文件内容。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对路径，如 notes/todo.md 或 USER.md"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_write",
+            "description": "在 Yuki 专属工作区创建、覆盖或追加写入文件（适合保存笔记、调研报告、草稿、代码等）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对路径，如 notes/ideas.md 或 reports/ai-news.md"},
+                    "content": {"type": "string", "description": "要写入的文本内容（推荐 Markdown）"},
+                    "append": {"type": "boolean", "description": "true 表示追加到末尾，false 表示覆盖写入", "default": False},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_image",
+            "description": "根据中文或英文提示词生成图片，并返回图片地址。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "详细的画面描述提示词（英文通常效果更佳）",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "infra_host_health",
+            "description": "只读巡检 10400 家庭服务器（192.168.1.50）的负载、内存、磁盘、所有 Docker 容器状态，并探测 SenMaaS / SiegeAPI / SearXNG 等服务延迟与可用性。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "infra_docker_status",
+            "description": "只读列出 10400 节点上所有 Docker 容器的实时状态与运行时长。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "infra_docker_logs",
+            "description": "只读查看 10400 上指定 Docker 容器的最近 N 行日志（自动脱敏密钥与密码）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "container_name": {"type": "string", "description": "容器名，如 siegeapi-cli、siegeapi-cloudflared、yuki-backend"},
+                    "tail": {"type": "integer", "description": "返回日志行数（5-120，默认40）", "default": 40},
+                },
+                "required": ["container_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "infra_http_probe",
+            "description": "探测任意服务 URL 的 HTTP 状态码与响应延迟（只读 GET）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "要探测的完整 http/https 地址"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "senmaas_cred_status",
+            "description": "安全查看 10400 上 SenMaaS 百胜堡垒机 SSH 访问串、数据库（胜券积分）访问串的剩余有效期与密钥保险箱就绪状态（自动脱敏，绝不返回明文密码或私钥）。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "senmaas_cred_renew",
+            "description": "在 10400 上安全检查并自动续期 SenMaaS 堡垒机 SSH 或数据库访问串（串行加锁防并发冲突，绝不泄露明文密码）。注意：默认 force=false（若堡垒机上现有串仍有效>1小时则直接采用），除非用户明确要求强制更换否则不要传 force=true。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": ["ssh", "db", "all"],
+                        "description": "ssh=堡垒机主机访问串, db=数据库(胜券积分)访问串, all=依次续期两者",
+                        "default": "ssh",
+                    },
+                    "check": {
+                        "type": "boolean",
+                        "description": "是否实测 SSH / MySQL 连通性（失败时自动续期）",
+                        "default": False,
+                    },
+                    "verify": {
+                        "type": "boolean",
+                        "description": "仅对 ssh 生效：续期后顺带只读执行 kubectl -n senmaas get pods 验证",
+                        "default": False,
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "是否强制更换新访问串（会立刻作废旧串，默认 false，慎用）",
+                        "default": False,
+                    },
+                    "target_ip": {
+                        "type": "string",
+                        "description": "可选目标主机 IP，留空走脚本默认配置",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_schedule",
+            "description": "为用户创建一条周期性定时任务（Cron 或固定分钟间隔），到点后 Yuki 会按设定人格主动发消息并推送到手机通知栏。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "日程名称，如：早安多伦多"},
+                    "kind": {
+                        "type": "string",
+                        "enum": ["cron", "interval"],
+                        "description": "cron 为 5 段表达式（如 '30 8 * * *'），interval 为分钟数（如 '45'）",
+                        "default": "cron",
+                    },
+                    "expr": {"type": "string", "description": "Cron 表达式或间隔分钟数"},
+                    "prompt": {"type": "string", "description": "触发时给 Yuki 的内容提示"},
+                    "use_search": {"type": "boolean", "description": "触发前是否先联网搜最新天气/信息", "default": False},
+                },
+                "required": ["name", "expr", "prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_reminder",
+            "description": "为用户创建一条定时提醒（到点后后端会自动触发并推送通知）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "提醒标题"},
+                    "trigger_at": {
+                        "type": "string",
+                        "description": "触发时间，ISO 8601 格式，例如 2026-12-23T18:30:00+08:00",
+                    },
+                    "note": {"type": "string", "description": "补充说明", "default": ""},
+                },
+                "required": ["title", "trigger_at"],
+            },
+        },
+    },
+]
+
+
+def get_tool_definitions(
+    enable_search: bool = True,
+    include_delegate: bool = True,
+    database: Database | None = None,
+) -> list[dict[str, Any]]:
+    tools = list(TOOL_DEFINITIONS)
+    if not enable_search:
+        tools = [
+            t
+            for t in tools
+            if t["function"]["name"] not in ("web_search", "fetch_webpage")
+        ]
+    if not include_delegate:
+        tools = [t for t in tools if t["function"]["name"] != "delegate_task"]
+    if database is not None:
+        tools.extend(build_dynamic_mcp_tool_definitions(database))
+    return tools
+
+
+async def _search_searxng(query: str, max_results: int, searxng_url: str) -> list[dict[str, str]]:
+    if not searxng_url:
+        return []
+    url = f"{searxng_url.rstrip('/')}/search"
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        resp = await client.get(
+            url, params={"q": query, "format": "json", "language": "zh-CN"}
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        results = []
+        for item in data.get("results", [])[:max_results]:
+            results.append(
+                {
+                    "title": item.get("title", ""),
+                    "url": item.get("url", ""),
+                    "snippet": item.get("content", ""),
+                }
+            )
+        return results
+
+
+async def _search_tavily(query: str, max_results: int) -> list[dict[str, str]]:
+    if not settings.tavily_api_key:
+        return []
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            "https://api.tavily.com/search",
+            json={
+                "api_key": settings.tavily_api_key,
+                "query": query,
+                "max_results": max_results,
+                "search_depth": "basic",
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return [
+            {
+                "title": r.get("title", ""),
+                "url": r.get("url", ""),
+                "snippet": r.get("content", ""),
+            }
+            for r in data.get("results", [])[:max_results]
+        ]
+
+
+async def _search_ddg_html(query: str, max_results: int) -> list[dict[str, str]]:
+    url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        )
+    }
+    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+        resp = await client.get(url, headers=headers)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
+        results = []
+        for node in soup.select(".result"):
+            a = node.select_one(".result__a")
+            snip = node.select_one(".result__snippet")
+            if not a:
+                continue
+            results.append(
+                {
+                    "title": a.get_text(" ", strip=True),
+                    "url": a.get("href", ""),
+                    "snippet": snip.get_text(" ", strip=True) if snip else "",
+                }
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+
+async def run_web_search(
+    query: str, max_results: int = 5, searxng_url: str | None = None
+) -> dict[str, Any]:
+    max_results = max(1, min(int(max_results or 5), 8))
+    sx_url = searxng_url if searxng_url is not None else settings.searxng_url
+    errors: list[str] = []
+    for name, coro in (
+        ("searxng", lambda: _search_searxng(query, max_results, sx_url)),
+        ("tavily", lambda: _search_tavily(query, max_results)),
+        ("duckduckgo", lambda: _search_ddg_html(query, max_results)),
+    ):
+        try:
+            items = await coro()
+            if items:
+                return {"engine": name, "query": query, "results": items}
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+    return {"engine": "none", "query": query, "results": [], "errors": errors}
+
+
+async def run_fetch_webpage(url: str) -> dict[str, Any]:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        )
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            resp = await client.get(url, headers=headers)
+            resp.raise_for_status()
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for tag in soup(["script", "style", "noscript", "svg", "footer", "nav"]):
+                tag.decompose()
+            title = soup.title.get_text(" ", strip=True) if soup.title else ""
+            text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+            return {"url": url, "title": title, "content": text[:6000]}
+    except Exception as exc:
+        return {"url": url, "error": str(exc)}
+
+
+async def execute_tool(
+    name: str,
+    arguments_json: str,
+    database: Database,
+    openai_client: AsyncOpenAI,
+    ws: WorkspaceManager | None = None,
+    source: str = "auto",
+) -> tuple[str, dict[str, Any] | None]:
+    """Execute a tool call and return (json_result_for_llm, optional_ui_event)."""
+    try:
+        args = json.loads(arguments_json) if arguments_json else {}
+    except json.JSONDecodeError:
+        args = {}
+
+    cfg = database.effective_config()
+    ws_mgr = ws or default_workspace
+
+    if name == "web_search":
+        res = await run_web_search(
+            query=args.get("query", ""),
+            max_results=args.get("max_results", 5),
+            searxng_url=cfg.get("searxng_url", ""),
+        )
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "fetch_webpage":
+        res = await run_fetch_webpage(args.get("url", ""))
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "save_memory":
+        mem = database.add_memory(
+            content=args.get("content", ""),
+            category=args.get("category", "fact"),
+            title=args.get("title", ""),
+            tags=args.get("tags") or [],
+            importance=args.get("importance", 3),
+            pinned=bool(args.get("pinned", False)),
+            source=source,
+        )
+        return json.dumps({"saved": True, "memory": mem}, ensure_ascii=False), None
+
+    if name == "search_memory":
+        rows = database.search_memories(args.get("query", ""))
+        return json.dumps({"memories": rows}, ensure_ascii=False), None
+
+    if name == "workspace_list":
+        try:
+            files = ws_mgr.list_files(args.get("subdir", ""))
+            return json.dumps({"files": files}, ensure_ascii=False), None
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False), None
+
+    if name == "workspace_read":
+        try:
+            data = ws_mgr.read_file(args.get("path", ""))
+            return json.dumps(data, ensure_ascii=False), None
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False), None
+
+    if name == "workspace_write":
+        try:
+            res = ws_mgr.write_file(
+                rel_path=args.get("path", ""),
+                content=args.get("content", ""),
+                append=bool(args.get("append", False)),
+            )
+            return json.dumps({"written": True, **res}, ensure_ascii=False), None
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False), None
+
+    if name == "generate_image":
+        prompt = args.get("prompt", "")
+        try:
+            img_resp = await openai_client.images.generate(
+                model=cfg.get("image_model") or settings.image_model,
+                prompt=prompt,
+                size="1024x1024",
+            )
+            first = img_resp.data[0]
+            image_url = first.url or (
+                f"data:image/png;base64,{first.b64_json}" if first.b64_json else ""
+            )
+            return (
+                json.dumps({"ok": True, "image_url": image_url}, ensure_ascii=False),
+                {"type": "image", "url": image_url, "prompt": prompt},
+            )
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), None
+
+    if name == "infra_host_health":
+        res = await full_infra_health_report()
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "infra_docker_status":
+        res = await list_docker_containers()
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "infra_docker_logs":
+        res = await get_docker_logs(
+            container_name=args.get("container_name", ""),
+            tail=args.get("tail", 40),
+        )
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "infra_http_probe":
+        res = await probe_http_endpoint(args.get("url", ""))
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "senmaas_cred_status":
+        res = get_senmaas_cred_status()
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "senmaas_cred_renew":
+        res = await renew_senmaas_cred(
+            target=args.get("target", "ssh"),
+            check=bool(args.get("check", False)),
+            verify=bool(args.get("verify", False)),
+            force=bool(args.get("force", False)),
+            target_ip=args.get("target_ip"),
+        )
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name.startswith("mcp__"):
+        out = await call_dynamic_mcp_tool(database, name, args)
+        return out, None
+
+    if name == "create_schedule":
+        sched = database.create_schedule(
+            name=args.get("name", "定时陪伴"),
+            kind=args.get("kind", "cron"),
+            expr=args.get("expr", "30 8 * * *"),
+            prompt=args.get("prompt", "用 Yuki 的语气向用户打个招呼"),
+            enabled=True,
+            use_search=bool(args.get("use_search", False)),
+        )
+        try:
+            from app.scheduler import reload_schedule_jobs
+
+            reload_schedule_jobs()
+        except Exception:
+            pass
+        return json.dumps({"created": True, "schedule": sched}, ensure_ascii=False), None
+
+    if name == "create_reminder":
+        rem = database.add_reminder(
+            title=args.get("title", "提醒"),
+            trigger_at=args.get("trigger_at", ""),
+            note=args.get("note", ""),
+        )
+        return json.dumps({"created": True, "reminder": rem}, ensure_ascii=False), None
+
+    return json.dumps({"error": f"Unknown tool: {name}"}, ensure_ascii=False), None

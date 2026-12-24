@@ -1,0 +1,1396 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Yuki · 私人智能体管理台</title>
+  <style>
+    :root {
+      --bg: #070B12;
+      --surface: #0E1522;
+      --elevated: #152136;
+      --border: #22334F;
+      --text: #F1F5F9;
+      --muted: #8EA4C4;
+      --ice: #7DD3FC;
+      --ice-glow: #38BDF8;
+      --mint: #5EEAD4;
+      --danger: #FB7185;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      min-height: 100vh;
+      display: flex;
+    }
+    /* Sidebar */
+    .sidebar {
+      width: 244px;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding: 20px 14px;
+      flex-shrink: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 4px 8px 20px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+    }
+    .brand-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 11px;
+      background: radial-gradient(circle at 50% 45%, #162947, #070B12);
+      border: 1px solid rgba(125, 211, 252, 0.35);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.22);
+    }
+    .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: 0.5px; }
+    .brand small { display: block; font-size: 11px; color: var(--muted); }
+    .nav { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+    .nav button {
+      width: 100%;
+      white-space: nowrap;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      text-align: left;
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 14px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      transition: all 0.15s ease;
+    }
+    .nav button:hover { background: var(--elevated); color: var(--text); }
+    .nav button.active {
+      background: rgba(125, 211, 252, 0.12);
+      border-color: rgba(125, 211, 252, 0.35);
+      color: var(--ice);
+      font-weight: 600;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 99px;
+      background: var(--elevated);
+      color: var(--muted);
+    }
+    .badge.live { background: rgba(125, 211, 252, 0.18); color: var(--ice); }
+    .sidebar-foot {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .status-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--mint);
+      margin-right: 6px;
+      box-shadow: 0 0 8px var(--mint);
+    }
+
+    /* Main Content */
+    .main {
+      flex: 1;
+      padding: 26px 32px;
+      overflow-y: auto;
+      max-height: 100vh;
+    }
+    .page { display: none; max-width: 1220px; margin: 0 auto; }
+    .page.active { display: block; }
+    .page-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 22px;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .page-head h2 { font-size: 22px; font-weight: 700; }
+    .page-head p { color: var(--muted); font-size: 13px; margin-top: 4px; }
+
+    /* Cards & Grid */
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin-bottom: 22px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+    .stat-value { font-size: 28px; font-weight: 700; color: var(--text); }
+    .stat-sub { font-size: 12px; color: var(--ice); margin-top: 6px; }
+
+    /* Controls */
+    .btn {
+      background: var(--ice);
+      color: #05080F;
+      border: none;
+      border-radius: 10px;
+      padding: 9px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.15s;
+    }
+    .btn:hover { opacity: 0.9; }
+    .btn.ghost {
+      background: var(--elevated);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn.danger {
+      background: rgba(251, 113, 133, 0.15);
+      color: var(--danger);
+      border: 1px solid rgba(251, 113, 133, 0.35);
+    }
+    .btn.sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+    input, select, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 12px;
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--ice); }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 10px;
+      border-radius: 99px;
+      font-size: 11px;
+      border: 1px solid var(--border);
+      background: var(--elevated);
+      color: var(--muted);
+    }
+    .pill.ice { border-color: rgba(125, 211, 252, 0.4); color: var(--ice); background: rgba(125, 211, 252, 0.12); }
+    .pill.mint { border-color: rgba(94, 234, 212, 0.4); color: var(--mint); background: rgba(94, 234, 212, 0.12); }
+    .pill.danger { border-color: rgba(251, 113, 133, 0.4); color: var(--danger); background: rgba(251, 113, 133, 0.12); }
+
+    /* Workspace Split IDE */
+    .ws-layout {
+      display: grid;
+      grid-template-columns: 280px 1fr;
+      gap: 16px;
+      min-height: 540px;
+    }
+    .file-list {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 620px;
+      overflow-y: auto;
+    }
+    .file-item {
+      padding: 9px 10px;
+      border-radius: 9px;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      border: 1px solid transparent;
+    }
+    .file-item:hover { background: var(--elevated); }
+    .file-item.active { background: rgba(125, 211, 252, 0.12); border-color: rgba(125, 211, 252, 0.35); color: var(--ice); }
+    .editor-pane {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .editor-pane textarea {
+      flex: 1;
+      min-height: 450px;
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.65;
+      resize: vertical;
+    }
+
+    /* Memory & List Items */
+    .list-stack { display: flex; flex-direction: column; gap: 10px; }
+    .mem-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      justify-content: space-between;
+      gap: 14px;
+      align-items: flex-start;
+    }
+    .mem-card.pinned { border-color: rgba(125, 211, 252, 0.5); }
+    .mem-title { font-weight: 600; font-size: 14px; margin-bottom: 5px; }
+    .mem-content { font-size: 13px; color: #CBD5E1; line-height: 1.6; white-space: pre-wrap; }
+    .mem-meta { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+
+    /* Form Grid */
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 14px;
+    }
+    .field { display: flex; flex-direction: column; gap: 6px; }
+    .field label { font-size: 12px; color: var(--muted); }
+
+    /* Conversations Split */
+    .conv-layout { display: grid; grid-template-columns: 310px 1fr; gap: 16px; }
+    .msg-log {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 540px;
+      overflow-y: auto;
+    }
+    .msg-item {
+      padding: 12px 14px;
+      border-radius: 12px;
+      font-size: 13px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      border: 1px solid var(--border);
+    }
+    .msg-item.user { background: var(--elevated); border-color: rgba(125, 211, 252, 0.25); }
+    .msg-item.assistant { background: var(--bg); }
+
+    /* Toast */
+    #toast {
+      position: fixed;
+      right: 24px;
+      bottom: 24px;
+      background: var(--elevated);
+      border: 1px solid var(--ice);
+      color: var(--text);
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      display: none;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+      z-index: 99;
+    }
+    @media (max-width: 860px) {
+      body { flex-direction: column; }
+      .sidebar { width: 100%; border-right: none; border-bottom: 1px solid var(--border); }
+      .nav { flex-direction: row; overflow-x: auto; }
+      .ws-layout, .conv-layout { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-icon">
+        <svg viewBox="0 0 108 108" width="26" height="26" fill="none">
+          <path d="M54 22L54 86M26 38L82 70M82 38L26 70" stroke="#F1F5F9" stroke-width="5.5" stroke-linecap="round"/>
+          <circle cx="54" cy="54" r="9" fill="#070B12" stroke="#F1F5F9" stroke-width="3"/>
+          <circle cx="54" cy="54" r="4.5" fill="#7DD3FC"/>
+        </svg>
+      </div>
+      <div>
+        <h1>Yuki</h1>
+        <small>私人智能体管理台</small>
+      </div>
+    </div>
+
+    <nav class="nav">
+      <button class="active" data-page="overview"><span>总览</span><span class="badge" id="nav-effort">low</span></button>
+      <button data-page="workspace"><span>工作区</span><span class="badge" id="nav-ws">0</span></button>
+      <button data-page="memories"><span>记忆库</span><span class="badge" id="nav-mem">0</span></button>
+      <button data-page="subagents"><span>后台子智能体</span><span class="badge live" id="nav-tasks">0</span></button>
+      <button data-page="proactive"><span>主动陪伴与日程</span><span class="badge live" id="nav-sched">4</span></button>
+      <button data-page="infra"><span>基础设施与 MCP</span><span class="badge" id="nav-mcp">0</span></button>
+      <button data-page="conversations"><span>会话与提醒</span><span class="badge" id="nav-conv">0</span></button>
+      <button data-page="settings"><span>模型与思考等级</span></button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div><span class="status-dot"></span><span id="conn-status">已连接 10400</span></div>
+      <div style="margin-top:8px;display:flex;gap:6px;">
+        <input id="auth-token-input" type="password" placeholder="APP_AUTH_TOKEN (可选)" style="width:100%;padding:6px 8px;font-size:11px;" />
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- 1. Overview -->
+    <section id="page-overview" class="page active">
+      <div class="page-head">
+        <div>
+          <h2>控制台总览</h2>
+          <p>实时掌握 Yuki 的模型配置、思考等级、专属工作区、记忆库与后台子智能体状态</p>
+        </div>
+        <button class="btn ghost" onclick="refreshAll()">刷新数据</button>
+      </div>
+
+      <div class="stats-grid">
+        <div class="card">
+          <div class="stat-label">当前模型 & 思考等级</div>
+          <div class="stat-value" id="st-model" style="font-size:20px;">-</div>
+          <div class="stat-sub">reasoning_effort: <strong id="st-effort">low</strong></div>
+        </div>
+        <div class="card">
+          <div class="stat-label">专属工作区文件</div>
+          <div class="stat-value" id="st-ws">0</div>
+          <div class="stat-sub" id="st-ws-root">/app/workspace</div>
+        </div>
+        <div class="card">
+          <div class="stat-label">长期记忆库</div>
+          <div class="stat-value" id="st-mem">0</div>
+          <div class="stat-sub">核心置顶：<span id="st-pin">0</span> 条</div>
+        </div>
+        <div class="card">
+          <div class="stat-label">后台子智能体</div>
+          <div class="stat-value" id="st-tasks-run">0</div>
+          <div class="stat-sub">累计执行：<span id="st-tasks-total">0</span> 次</div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px;">
+        <div style="font-weight:600;margin-bottom:10px;">快速派发一个后台子智能体任务</div>
+        <div class="row">
+          <input id="quick-task-title" placeholder="任务标题，例如：今日AI开源热榜" style="width:240px;" />
+          <input id="quick-task-goal" placeholder="详细任务目标（完成后会自动归档到工作区 reports/）" style="flex:1;min-width:260px;" />
+          <button class="btn" onclick="dispatchTask('quick')">立即派发</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="font-weight:600;margin-bottom:10px;">内置人设一览</div>
+        <div id="overview-personas" class="list-stack"></div>
+      </div>
+    </section>
+
+    <!-- 2. Workspace -->
+    <section id="page-workspace" class="page">
+      <div class="page-head">
+        <div>
+          <h2>Yuki 专属工作区</h2>
+          <p>与 Yuki 和后台子智能体实时共享的持久化文件空间（SOUL.md / USER.md / notes / reports）</p>
+        </div>
+        <div class="row">
+          <input id="new-file-path" placeholder="新建路径，如 notes/plan.md" style="width:220px;" />
+          <button class="btn" onclick="createWorkspaceFile()">新建文件</button>
+        </div>
+      </div>
+
+      <div class="ws-layout">
+        <div class="file-list" id="ws-file-list"></div>
+        <div class="editor-pane">
+          <div class="row" style="justify-content:space-between;">
+            <strong id="ws-active-path" style="color:var(--ice);font-size:14px;">请选择左侧文件</strong>
+            <div class="row">
+              <button class="btn sm" onclick="saveWorkspaceFile()">保存 (Ctrl+S)</button>
+              <button class="btn sm danger" onclick="deleteWorkspaceFile()">删除</button>
+            </div>
+          </div>
+          <textarea id="ws-editor" placeholder="点击左侧文件开始查看或编辑…"></textarea>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Memory Vault -->
+    <section id="page-memories" class="page">
+      <div class="page-head">
+        <div>
+          <h2>记忆系统</h2>
+          <p>置顶（📌）的核心记忆会在每次对话与子智能体任务中自动注入，其余记忆按话题智能召回</p>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px;">
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label>记忆标题</label>
+            <input id="mem-title" placeholder="例如：服务器架构偏好" />
+          </div>
+          <div class="field">
+            <label>分类</label>
+            <select id="mem-category">
+              <option value="preference">preference（偏好）</option>
+              <option value="profile">profile（个人档案）</option>
+              <option value="project">project（项目背景）</option>
+              <option value="fact" selected>fact（事实记录）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>标签（逗号分隔）</label>
+            <input id="mem-tags" placeholder="k3s, 中文, 效率" />
+          </div>
+          <div class="field">
+            <label>重要度 (1-5)</label>
+            <select id="mem-importance">
+              <option value="5">5 · 极高</option>
+              <option value="4">4 · 高</option>
+              <option value="3" selected>3 · 标准</option>
+              <option value="2">2 · 低</option>
+              <option value="1">1 · 备忘</option>
+            </select>
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:10px;">
+          <label>记忆内容</label>
+          <textarea id="mem-content" rows="2" placeholder="输入希望 Yuki 长期记住的内容…"></textarea>
+        </div>
+        <div class="row" style="justify-content:space-between;">
+          <label style="font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="mem-pinned" /> 置顶为必注入核心记忆 (Pin)
+          </label>
+          <button class="btn" onclick="createMemory()">写入记忆库</button>
+        </div>
+      </div>
+
+      <div class="row" style="margin-bottom:12px;">
+        <input id="mem-search" placeholder="搜索记忆标题、内容或标签…" style="flex:1;" oninput="loadMemories()" />
+        <select id="mem-filter-cat" onchange="loadMemories()">
+          <option value="all">全部分类</option>
+          <option value="preference">preference</option>
+          <option value="profile">profile</option>
+          <option value="project">project</option>
+          <option value="fact">fact</option>
+        </select>
+      </div>
+      <div id="memory-list" class="list-stack"></div>
+    </section>
+
+    <!-- 4. Subagents -->
+    <section id="page-subagents" class="page">
+      <div class="page-head">
+        <div>
+          <h2>后台子智能体任务</h2>
+          <p>所有耗时任务均在此异步并发执行，结果自动推回手机端并归档至工作区 reports/</p>
+        </div>
+        <button class="btn ghost" onclick="loadTasks()">刷新列表</button>
+      </div>
+      <div id="task-list" class="list-stack"></div>
+    </section>
+
+    <!-- 4.5 Proactive Heartbeat & Recurring Schedules -->
+    <section id="page-proactive" class="page">
+      <div class="page-head">
+        <div>
+          <h2>Yuki 主动陪伴与周期日程</h2>
+          <p>温柔治愈雪女人格 · 30 分钟随机浮动主动冒泡 + 多伦多早中晚周期日程，直推手机与桌面端</p>
+        </div>
+        <button class="btn" onclick="triggerProactiveNow()">✨ 让 Yuki 现在找我聊一句</button>
+      </div>
+
+      <div class="card" style="margin-bottom:16px;">
+        <div class="row" style="justify-content:space-between;margin-bottom:12px;">
+          <div>
+            <strong>随机心跳冒泡配置</strong>
+            <div style="font-size:12px;color:var(--ice);margin-top:4px;" id="proactive-next-info">加载中…</div>
+          </div>
+          <label style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="pro-enabled" checked /> 开启随机主动冒泡
+          </label>
+        </div>
+        <div class="form-grid" style="margin-bottom:12px;">
+          <div class="field">
+            <label>基数间隔（分钟，默认 30）</label>
+            <input id="pro-base" type="number" value="30" />
+          </div>
+          <div class="field">
+            <label>随机浮动（±分钟，默认 12 → 18~42分钟随机）</label>
+            <input id="pro-jitter" type="number" value="12" />
+          </div>
+          <div class="field">
+            <label>夜间免打扰开始（多伦多时间）</label>
+            <input id="pro-qstart" value="23:30" />
+          </div>
+          <div class="field">
+            <label>夜间免打扰结束（多伦多时间）</label>
+            <input id="pro-qend" value="08:00" />
+          </div>
+        </div>
+        <button class="btn sm" onclick="saveProactiveConfig()">保存随机心跳设置</button>
+      </div>
+
+      <div class="card" style="margin-bottom:16px;">
+        <div style="font-weight:600;margin-bottom:10px;">新增周期性 Cron / 间隔日程</div>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field"><label>名称</label><input id="sc-name" placeholder="例如：午后咖啡提醒" /></div>
+          <div class="field">
+            <label>类型</label>
+            <select id="sc-kind">
+              <option value="cron">Cron（5段：分 时 日 月 周）</option>
+              <option value="interval">固定分钟间隔</option>
+            </select>
+          </div>
+          <div class="field"><label>表达式 / 分钟数</label><input id="sc-expr" placeholder="例如 0 15 * * * 或 45" /></div>
+          <div class="field">
+            <label>联网查询天气/资讯</label>
+            <select id="sc-search"><option value="false">否（纯陪伴聊天）</option><option value="true">是（先搜再说）</option></select>
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:10px;">
+          <label>触发提示词（告诉 Yuki 到点说什么）</label>
+          <input id="sc-prompt" placeholder="例如：用温柔俏皮的语气提醒我下午喝杯热茶、别太累" />
+        </div>
+        <button class="btn sm" onclick="createSchedule()">添加周期日程</button>
+      </div>
+
+      <div id="schedule-list" class="list-stack" style="margin-bottom:16px;"></div>
+
+      <div class="card">
+        <div style="font-weight:600;margin-bottom:10px;">最近 Yuki 主动发出的消息记录</div>
+        <div id="notif-list" class="list-stack"></div>
+      </div>
+    </section>
+
+    <!-- 4.8 Infra Inspection & MCP Servers -->
+    <section id="page-infra" class="page">
+      <div class="page-head">
+        <div>
+          <h2>基础设施只读巡检 & 外部 MCP 工具</h2>
+          <p>Yuki 与后台子智能体可直接巡检 10400 容器、负载与线上网关，并动态挂载任意 HTTP MCP 服务器</p>
+        </div>
+        <button class="btn" onclick="loadInfraPage()">🔄 立即巡检 10400</button>
+      </div>
+
+      <div class="card" style="margin-bottom:16px;">
+        <div style="font-weight:600;margin-bottom:10px;">10400 节点与核心服务健康</div>
+        <div id="infra-health-box" style="font-size:13px;color:var(--muted);">点击「立即巡检 10400」获取实时状态…</div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px;">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <div>
+            <strong>SenMaaS 堡垒机 & 数据库凭证保险箱</strong>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px;">仅展示状态与有效期，绝不回传明文密码 / TOTP / 私钥；后台每 6 小时自动巡检，剩余 &lt;4h 自动续期</div>
+          </div>
+          <div class="row">
+            <button class="btn sm ghost" onclick="loadSenmaasCred()">刷新状态</button>
+            <button class="btn sm" onclick="renewSenmaasCred('ssh', true, false)">实测 SSH 并按需续期</button>
+            <button class="btn sm ghost" onclick="renewSenmaasCred('ssh', true, true)">续期并验证 Pods</button>
+            <button class="btn sm ghost" onclick="renewSenmaasCred('db', false, false)">续期数据库串</button>
+          </div>
+        </div>
+        <div id="senmaas-cred-box" style="font-size:13px;color:var(--muted);">加载中…</div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px;">
+        <div style="font-weight:600;margin-bottom:10px;">接入新的 HTTP MCP 服务器（Streamable HTTP / JSON-RPC 2.0）</div>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field"><label>名称（英文/短名，如 keystone / home）</label><input id="mcp-name" placeholder="例如：home-mcp" /></div>
+          <div class="field"><label>MCP Endpoint URL</label><input id="mcp-url" placeholder="http://192.168.1.50:9000/mcp" /></div>
+          <div class="field"><label>Authorization 请求头（可选，如 Bearer xxx）</label><input id="mcp-auth" type="password" placeholder="可选" /></div>
+        </div>
+        <button class="btn sm" onclick="createMcpServer()">添加 MCP 服务器</button>
+      </div>
+
+      <div id="mcp-server-list" class="list-stack"></div>
+    </section>
+
+    <!-- 5. Conversations & Reminders -->
+    <section id="page-conversations" class="page">
+      <div class="page-head">
+        <div>
+          <h2>会话记录与定时提醒</h2>
+          <p>查看与清理历史对话、管理后台 APScheduler 定时提醒</p>
+        </div>
+      </div>
+
+      <div class="conv-layout" style="margin-bottom:20px;">
+        <div class="file-list" id="conv-list"></div>
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-bottom:12px;">
+            <strong id="conv-title">选择左侧会话查看消息</strong>
+            <button class="btn sm danger" id="btn-del-conv" style="display:none;" onclick="deleteActiveConv()">删除此会话</button>
+          </div>
+          <div id="conv-messages" class="msg-log"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="font-weight:600;margin-bottom:12px;">定时提醒列表</div>
+        <div id="reminder-list" class="list-stack"></div>
+      </div>
+    </section>
+
+    <!-- 6. Runtime Settings -->
+    <section id="page-settings" class="page">
+      <div class="page-head">
+        <div>
+          <h2>模型与思考等级配置</h2>
+          <p>实时热生效并持久化在 SQLite 中，重启容器不丢失</p>
+        </div>
+        <button class="btn ghost" onclick="loadUpstreamModels()">从网关拉取模型列表</button>
+      </div>
+
+      <div class="card">
+        <div class="form-grid" style="margin-bottom:16px;">
+          <div class="field">
+            <label>默认对话模型 (DEFAULT_MODEL)</label>
+            <input id="cfg-default-model" list="upstream-models-list" />
+            <datalist id="upstream-models-list"></datalist>
+          </div>
+          <div class="field">
+            <label>思考等级 (reasoning_effort)</label>
+            <select id="cfg-reasoning-effort">
+              <option value="low">low（低思考 · 快速直给，推荐）</option>
+              <option value="medium">medium（中等思考）</option>
+              <option value="high">high（深度思考）</option>
+              <option value="none">none（不传思考等级）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>看图模型 (VISION_MODEL)</label>
+            <input id="cfg-vision-model" list="upstream-models-list" />
+          </div>
+          <div class="field">
+            <label>生图模型 (IMAGE_MODEL)</label>
+            <input id="cfg-image-model" list="upstream-models-list" />
+          </div>
+          <div class="field">
+            <label>SearXNG 联网搜索地址</label>
+            <input id="cfg-searxng-url" placeholder="http://searxng:8080" />
+          </div>
+          <div class="field">
+            <label>时区 (TIMEZONE)</label>
+            <input id="cfg-timezone" placeholder="America/Toronto" />
+          </div>
+          <div class="field">
+            <label>ntfy 推送地址（可选）</label>
+            <input id="cfg-ntfy-url" placeholder="https://ntfy.sh" />
+          </div>
+          <div class="field">
+            <label>ntfy Topic（可选）</label>
+            <input id="cfg-ntfy-topic" placeholder="my-yuki-alerts" />
+          </div>
+          <div class="field">
+            <label>无感自动记忆提炼（Auto-Memory）</label>
+            <select id="cfg-auto-memory">
+              <option value="true">开启（每轮对话后静默提炼长期记忆）</option>
+              <option value="false">关闭</option>
+            </select>
+          </div>
+        </div>
+        <button class="btn" onclick="saveSettings()">保存配置并立即生效</button>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast"></div>
+
+  <script>
+    let activeWorkspacePath = null;
+    let activeConvId = null;
+
+    const tokenInput = document.getElementById("auth-token-input");
+    tokenInput.value = localStorage.getItem("yuki_auth_token") || "";
+    tokenInput.addEventListener("change", () => {
+      localStorage.setItem("yuki_auth_token", tokenInput.value.trim());
+      refreshAll();
+    });
+
+    function headers(extra = {}) {
+      const tok = (localStorage.getItem("yuki_auth_token") || "").trim();
+      const h = { ...extra };
+      if (tok) h["Authorization"] = "Bearer " + tok;
+      return h;
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        headers: headers(opts.headers || {}),
+      });
+      if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(`HTTP ${res.status}: ${txt}`);
+      }
+      return res.json();
+    }
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => (el.style.display = "none"), 2800);
+    }
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    // Navigation
+    document.querySelectorAll(".nav button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".nav button").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        const id = btn.dataset.page;
+        document.getElementById("page-" + id).classList.add("active");
+        if (id === "workspace") loadWorkspaceFiles();
+        if (id === "memories") loadMemories();
+        if (id === "subagents") loadTasks();
+        if (id === "proactive") loadProactivePage();
+        if (id === "infra") loadInfraPage();
+        if (id === "conversations") { loadConversations(); loadReminders(); }
+        if (id === "settings") { loadSettings(); loadUpstreamModels(); }
+      });
+    });
+
+    async function loadOverview() {
+      const data = await api("/api/admin/overview");
+      const s = data.stats;
+      const c = data.config;
+      document.getElementById("st-model").textContent = c.default_model;
+      document.getElementById("st-effort").textContent = c.reasoning_effort || "none";
+      document.getElementById("st-ws").textContent = s.workspace_files;
+      document.getElementById("st-ws-root").textContent = c.workspace_root;
+      document.getElementById("st-mem").textContent = s.memories;
+      document.getElementById("st-pin").textContent = s.pinned_memories;
+      document.getElementById("st-tasks-run").textContent = s.tasks_running;
+      document.getElementById("st-tasks-total").textContent = s.tasks_total;
+
+      document.getElementById("nav-effort").textContent = c.reasoning_effort || "off";
+      document.getElementById("nav-ws").textContent = s.workspace_files;
+      document.getElementById("nav-mem").textContent = s.memories;
+      document.getElementById("nav-tasks").textContent = s.tasks_running;
+      document.getElementById("nav-conv").textContent = s.conversations;
+
+      document.getElementById("overview-personas").innerHTML = data.personas
+        .map((p) => `
+          <div class="mem-card">
+            <div>
+              <div class="mem-title">${esc(p.name)} <span class="pill ice">${esc(p.id)}</span></div>
+              <div class="mem-content">${esc(p.system_prompt)}</div>
+            </div>
+          </div>
+        `).join("");
+    }
+
+    // Workspace
+    async function loadWorkspaceFiles() {
+      const files = await api("/api/workspace/files");
+      document.getElementById("nav-ws").textContent = files.length;
+      const list = document.getElementById("ws-file-list");
+      if (!files.length) {
+        list.innerHTML = `<div style="color:var(--muted);font-size:13px;padding:12px;">工作区暂无文件</div>`;
+        return;
+      }
+      list.innerHTML = files
+        .map((f) => `
+          <div class="file-item ${f.path === activeWorkspacePath ? "active" : ""}" onclick="openWorkspaceFile('${esc(f.path)}')">
+            <span>${esc(f.path)}</span>
+            <span style="font-size:11px;color:var(--muted);">${(f.size / 1024).toFixed(1)}K</span>
+          </div>
+        `).join("");
+      if (!activeWorkspacePath && files.length) {
+        openWorkspaceFile(files[0].path);
+      }
+    }
+
+    async function openWorkspaceFile(path) {
+      activeWorkspacePath = path;
+      const data = await api("/api/workspace/file?path=" + encodeURIComponent(path));
+      document.getElementById("ws-active-path").textContent = data.path;
+      document.getElementById("ws-editor").value = data.content;
+      loadWorkspaceFiles();
+    }
+
+    async function saveWorkspaceFile() {
+      if (!activeWorkspacePath) return toast("请先选择一个文件");
+      await api("/api/workspace/file", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: activeWorkspacePath,
+          content: document.getElementById("ws-editor").value,
+        }),
+      });
+      toast("已保存：" + activeWorkspacePath);
+      loadWorkspaceFiles();
+    }
+
+    async function createWorkspaceFile() {
+      const path = document.getElementById("new-file-path").value.trim();
+      if (!path) return toast("请输入文件路径，如 notes/todo.md");
+      await api("/api/workspace/file", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path, content: `# ${path.split("/").pop()}\n\n` }),
+      });
+      document.getElementById("new-file-path").value = "";
+      toast("已创建：" + path);
+      await openWorkspaceFile(path);
+    }
+
+    async function deleteWorkspaceFile() {
+      if (!activeWorkspacePath) return;
+      if (!confirm("确定删除工作区文件 " + activeWorkspacePath + " ？")) return;
+      await api("/api/workspace/file?path=" + encodeURIComponent(activeWorkspacePath), { method: "DELETE" });
+      toast("已删除：" + activeWorkspacePath);
+      activeWorkspacePath = null;
+      document.getElementById("ws-active-path").textContent = "请选择左侧文件";
+      document.getElementById("ws-editor").value = "";
+      loadWorkspaceFiles();
+    }
+
+    document.getElementById("ws-editor").addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        saveWorkspaceFile();
+      }
+    });
+
+    // Memories
+    async function loadMemories() {
+      const q = document.getElementById("mem-search").value.trim();
+      const cat = document.getElementById("mem-filter-cat").value;
+      const qs = new URLSearchParams();
+      if (q) qs.set("q", q);
+      if (cat && cat !== "all") qs.set("category", cat);
+      const list = await api("/api/memories?" + qs.toString());
+      document.getElementById("nav-mem").textContent = list.length;
+      const el = document.getElementById("memory-list");
+      if (!list.length) {
+        el.innerHTML = `<div class="card" style="color:var(--muted);font-size:13px;">暂无匹配的记忆条目</div>`;
+        return;
+      }
+      el.innerHTML = list.map((m) => `
+        <div class="mem-card ${m.pinned ? "pinned" : ""}">
+          <div style="flex:1;">
+            <div class="mem-title">${m.pinned ? "📌 " : ""}${esc(m.title || m.content.slice(0, 24))}</div>
+            <div class="mem-content">${esc(m.content)}</div>
+            <div class="mem-meta">
+              <span class="pill ice">${esc(m.category)}</span>
+              <span class="pill">重要度 ${m.importance}/5</span>
+              <span class="pill">来源: ${esc(m.source || "manual")}</span>
+              ${(m.tags || []).map((t) => `<span class="pill">#${esc(t)}</span>`).join("")}
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn sm ghost" onclick="togglePinMemory('${m.id}', ${!m.pinned})">${m.pinned ? "取消置顶" : "置顶"}</button>
+            <button class="btn sm danger" onclick="deleteMemory('${m.id}')">删除</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    async function createMemory() {
+      const content = document.getElementById("mem-content").value.trim();
+      if (!content) return toast("请输入记忆内容");
+      const tags = document.getElementById("mem-tags").value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      await api("/api/memories", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: document.getElementById("mem-title").value.trim(),
+          category: document.getElementById("mem-category").value,
+          content,
+          tags,
+          importance: Number(document.getElementById("mem-importance").value),
+          pinned: document.getElementById("mem-pinned").checked,
+        }),
+      });
+      document.getElementById("mem-title").value = "";
+      document.getElementById("mem-content").value = "";
+      document.getElementById("mem-tags").value = "";
+      document.getElementById("mem-pinned").checked = false;
+      toast("记忆已保存");
+      loadMemories();
+      loadOverview();
+    }
+
+    async function togglePinMemory(id, pinned) {
+      await api(`/api/memories/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pinned }),
+      });
+      toast(pinned ? "已置顶核心记忆" : "已取消置顶");
+      loadMemories();
+      loadOverview();
+    }
+
+    async function deleteMemory(id) {
+      await api(`/api/memories/${id}`, { method: "DELETE" });
+      toast("已删除记忆");
+      loadMemories();
+      loadOverview();
+    }
+
+    // Subagents
+    async function loadTasks() {
+      const list = await api("/api/tasks");
+      const running = list.filter((t) => t.status === "running").length;
+      document.getElementById("nav-tasks").textContent = running;
+      const el = document.getElementById("task-list");
+      if (!list.length) {
+        el.innerHTML = `<div class="card" style="color:var(--muted);font-size:13px;">暂无后台子智能体任务</div>`;
+        return;
+      }
+      el.innerHTML = list.map((t) => {
+        const cls = t.status === "running" ? "ice" : (t.status === "done" ? "mint" : "danger");
+        return `
+          <div class="mem-card">
+            <div style="flex:1;">
+              <div class="mem-title">${esc(t.title)} <span class="pill ${cls}">${esc(t.status)}</span></div>
+              <div style="font-size:12px;color:var(--ice);margin-bottom:6px;">${esc(t.progress_text)}</div>
+              <div class="mem-content">${esc(t.result || t.goal)}</div>
+            </div>
+            <button class="btn sm danger" onclick="deleteTask('${t.id}')">删除</button>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function dispatchTask() {
+      const title = document.getElementById("quick-task-title").value.trim();
+      const goal = document.getElementById("quick-task-goal").value.trim();
+      if (!title || !goal) return toast("请填写标题和任务目标");
+      await api("/api/tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, goal }),
+      });
+      document.getElementById("quick-task-title").value = "";
+      document.getElementById("quick-task-goal").value = "";
+      toast("已派发后台子智能体：" + title);
+      loadOverview();
+      loadTasks();
+    }
+
+    async function deleteTask(id) {
+      await api(`/api/tasks/${id}`, { method: "DELETE" });
+      loadTasks();
+      loadOverview();
+    }
+
+    // Conversations & Reminders
+    async function loadConversations() {
+      const list = await api("/api/conversations");
+      document.getElementById("nav-conv").textContent = list.length;
+      const el = document.getElementById("conv-list");
+      if (!list.length) {
+        el.innerHTML = `<div style="color:var(--muted);font-size:13px;padding:12px;">暂无会话</div>`;
+        return;
+      }
+      el.innerHTML = list.map((c) => `
+        <div class="file-item ${c.id === activeConvId ? "active" : ""}" onclick="openConversation('${c.id}', '${esc(c.title)}')">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.title)}</span>
+          <span class="pill">${esc(c.persona)}</span>
+        </div>
+      `).join("");
+    }
+
+    async function openConversation(id, title) {
+      activeConvId = id;
+      document.getElementById("conv-title").textContent = title;
+      document.getElementById("btn-del-conv").style.display = "inline-block";
+      const msgs = await api(`/api/conversations/${id}/messages`);
+      document.getElementById("conv-messages").innerHTML = msgs.map((m) => `
+        <div class="msg-item ${m.role === "user" ? "user" : "assistant"}">
+          <div style="font-size:11px;color:var(--ice);margin-bottom:4px;">${m.role === "user" ? "你" : "Yuki"}</div>
+          ${esc(m.content)}
+        </div>
+      `).join("");
+      loadConversations();
+    }
+
+    async function deleteActiveConv() {
+      if (!activeConvId) return;
+      await api(`/api/conversations/${activeConvId}`, { method: "DELETE" });
+      activeConvId = null;
+      document.getElementById("conv-title").textContent = "选择左侧会话查看消息";
+      document.getElementById("btn-del-conv").style.display = "none";
+      document.getElementById("conv-messages").innerHTML = "";
+      toast("已删除会话");
+      loadConversations();
+      loadOverview();
+    }
+
+    async function loadReminders() {
+      const list = await api("/api/reminders");
+      const el = document.getElementById("reminder-list");
+      if (!list.length) {
+        el.innerHTML = `<div style="color:var(--muted);font-size:13px;">暂无定时提醒</div>`;
+        return;
+      }
+      el.innerHTML = list.map((r) => `
+        <div class="mem-card">
+          <div>
+            <div class="mem-title">${esc(r.title)} <span class="pill ${r.status === "pending" ? "ice" : "mint"}">${esc(r.status)}</span></div>
+            <div class="mem-content">触发时间：${esc(r.trigger_at)} ${r.note ? "· " + esc(r.note) : ""}</div>
+          </div>
+          <button class="btn sm danger" onclick="deleteReminder('${r.id}')">删除</button>
+        </div>
+      `).join("");
+    }
+
+    async function deleteReminder(id) {
+      await api(`/api/reminders/${id}`, { method: "DELETE" });
+      toast("已删除提醒");
+      loadReminders();
+    }
+
+    // Settings
+    async function loadSettings() {
+      const cfg = await api("/api/admin/settings");
+      document.getElementById("cfg-default-model").value = cfg.default_model || "";
+      document.getElementById("cfg-vision-model").value = cfg.vision_model || "";
+      document.getElementById("cfg-image-model").value = cfg.image_model || "";
+      document.getElementById("cfg-reasoning-effort").value = cfg.reasoning_effort || "low";
+      document.getElementById("cfg-searxng-url").value = cfg.searxng_url || "";
+      document.getElementById("cfg-timezone").value = cfg.timezone || "Asia/Shanghai";
+      document.getElementById("cfg-ntfy-url").value = cfg.ntfy_url || "";
+      document.getElementById("cfg-ntfy-topic").value = cfg.ntfy_topic || "";
+      document.getElementById("cfg-auto-memory").value = cfg.auto_memory_enabled || "true";
+    }
+
+    async function loadUpstreamModels() {
+      const data = await api("/api/admin/models");
+      const dl = document.getElementById("upstream-models-list");
+      dl.innerHTML = (data.models || []).map((m) => `<option value="${esc(m)}"></option>`).join("");
+      if (data.models && data.models.length) {
+        toast(`已同步 ${data.models.length} 个可用模型`);
+      }
+    }
+
+    async function saveSettings() {
+      await api("/api/admin/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          default_model: document.getElementById("cfg-default-model").value.trim(),
+          vision_model: document.getElementById("cfg-vision-model").value.trim(),
+          image_model: document.getElementById("cfg-image-model").value.trim(),
+          reasoning_effort: document.getElementById("cfg-reasoning-effort").value,
+          searxng_url: document.getElementById("cfg-searxng-url").value.trim(),
+          timezone: document.getElementById("cfg-timezone").value.trim(),
+          ntfy_url: document.getElementById("cfg-ntfy-url").value.trim(),
+          ntfy_topic: document.getElementById("cfg-ntfy-topic").value.trim(),
+          auto_memory_enabled: document.getElementById("cfg-auto-memory").value,
+        }),
+      });
+      toast("配置已保存并立即生效");
+      loadOverview();
+    }
+
+    // Proactive Heartbeat & Schedules
+    async function loadProactivePage() {
+      const [st, scheds, notifs] = await Promise.all([
+        api("/api/proactive/status"),
+        api("/api/schedules"),
+        api("/api/notifications?limit=15"),
+      ]);
+      document.getElementById("pro-enabled").checked = !!st.enabled;
+      document.getElementById("pro-base").value = st.base_minutes;
+      document.getElementById("pro-jitter").value = st.jitter_minutes;
+      document.getElementById("pro-qstart").value = st.quiet_start;
+      document.getElementById("pro-qend").value = st.quiet_end;
+      document.getElementById("proactive-next-info").textContent =
+        `时区：${st.timezone} · ${st.in_quiet_hours ? "当前处于夜间免打扰" : "活跃陪伴中"} · 下一次随机冒泡：${(st.next_heartbeat_at || "").replace("T", " ").slice(0, 19)}`;
+      document.getElementById("nav-sched").textContent = scheds.filter((s) => s.enabled).length;
+
+      document.getElementById("schedule-list").innerHTML = scheds.map((s) => `
+        <div class="mem-card ${s.enabled ? "pinned" : ""}">
+          <div style="flex:1;">
+            <div class="mem-title">${esc(s.name)} <span class="pill ice">${esc(s.kind)}: ${esc(s.expr)}</span> ${s.use_search ? '<span class="pill mint">联网</span>' : ""}</div>
+            <div class="mem-content">${esc(s.prompt)}</div>
+          </div>
+          <div class="row">
+            <button class="btn sm ghost" onclick="triggerScheduleNow('${s.id}')">立刻试发</button>
+            <button class="btn sm ghost" onclick="toggleSchedule('${s.id}', ${!s.enabled})">${s.enabled ? "暂停" : "启用"}</button>
+            <button class="btn sm danger" onclick="deleteSchedule('${s.id}')">删除</button>
+          </div>
+        </div>
+      `).join("");
+
+      document.getElementById("notif-list").innerHTML = notifs.length
+        ? notifs.map((n) => `
+            <div class="mem-card">
+              <div>
+                <div class="mem-title">${esc(n.title)} <span class="pill">${esc(n.kind)}</span> <span style="font-size:11px;color:var(--muted);">${esc((n.created_at || "").replace("T", " ").slice(0, 19))}</span></div>
+                <div class="mem-content">${esc(n.body)}</div>
+              </div>
+            </div>
+          `).join("")
+        : `<div style="color:var(--muted);font-size:13px;">还没有主动消息记录，点右上角「✨ 让 Yuki 现在找我聊一句」试试！</div>`;
+    }
+
+    async function saveProactiveConfig() {
+      await api("/api/admin/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          proactive_enabled: document.getElementById("pro-enabled").checked ? "true" : "false",
+          proactive_base_minutes: document.getElementById("pro-base").value,
+          proactive_jitter_minutes: document.getElementById("pro-jitter").value,
+          proactive_quiet_start: document.getElementById("pro-qstart").value.trim(),
+          proactive_quiet_end: document.getElementById("pro-qend").value.trim(),
+        }),
+      });
+      toast("随机心跳配置已保存并重新计时");
+      loadProactivePage();
+    }
+
+    async function triggerProactiveNow() {
+      toast("Yuki 正在构思给你的小消息…");
+      const res = await api("/api/proactive/trigger", { method: "POST" });
+      toast("Yuki 已主动发来消息！");
+      loadProactivePage();
+      loadOverview();
+    }
+
+    async function createSchedule() {
+      const name = document.getElementById("sc-name").value.trim();
+      const expr = document.getElementById("sc-expr").value.trim();
+      const prompt = document.getElementById("sc-prompt").value.trim();
+      if (!name || !expr || !prompt) return toast("请填写名称、表达式和提示词");
+      await api("/api/schedules", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          kind: document.getElementById("sc-kind").value,
+          expr,
+          prompt,
+          use_search: document.getElementById("sc-search").value === "true",
+        }),
+      });
+      document.getElementById("sc-name").value = "";
+      document.getElementById("sc-expr").value = "";
+      document.getElementById("sc-prompt").value = "";
+      toast("已添加周期日程");
+      loadProactivePage();
+    }
+
+    async function toggleSchedule(id, enabled) {
+      await api(`/api/schedules/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      loadProactivePage();
+    }
+
+    async function deleteSchedule(id) {
+      await api(`/api/schedules/${id}`, { method: "DELETE" });
+      loadProactivePage();
+    }
+
+    async function triggerScheduleNow(id) {
+      toast("正在触发该日程…");
+      await api(`/api/schedules/${id}/trigger`, { method: "POST" });
+      toast("已触发并推送消息");
+      loadProactivePage();
+    }
+
+    // Infra Inspection & MCP Servers
+    async function loadSenmaasCred() {
+      const box = document.getElementById("senmaas-cred-box");
+      if (!box) return;
+      try {
+        const s = await api("/api/senmaas/cred/status");
+        const v = s.vault || {};
+        const ssh = s.ssh_prod || {};
+        const db = s.db || {};
+        box.innerHTML = `
+          <div class="row" style="margin-bottom:10px;">
+            <span class="pill ${v.has_web_pass ? "mint" : "danger"}">网页密码: ${v.has_web_pass ? "已就绪" : "缺失"}</span>
+            <span class="pill ${v.has_totp_secret ? "mint" : "danger"}">TOTP 种子: ${v.has_totp_secret ? "已就绪" : "缺失"}</span>
+            <span class="pill ${v.has_session_cache ? "ice" : ""}">会话缓存: ${v.has_session_cache ? "有" : "无"}</span>
+            <span class="pill ${(v.ssh_keys || []).length ? "mint" : "danger"}">SSH 私钥: ${(v.ssh_keys || []).length} 把 (${esc((v.ssh_keys || []).join(", "))})</span>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="mem-card" style="margin:0;">
+              <div>
+                <div class="mem-title">生产堡垒机 SSH (.env) <span class="pill ${ssh.valid && !ssh.needs_renew ? "mint" : "danger"}">${ssh.valid ? (ssh.needs_renew ? "即将过期" : "有效") : "已过期/需续期"}</span></div>
+                <div class="mem-content">地址：${esc(ssh.host || "-")}:${esc(ssh.port || "-")} · 用户：${esc(ssh.user || "-")}<br>到期：${esc(ssh.expires_at_local || "未知")}（剩余 ${ssh.remaining_hours ?? "-"}h）</div>
+              </div>
+            </div>
+            <div class="mem-card" style="margin:0;">
+              <div>
+                <div class="mem-title">数据库访问串 (.env.db) <span class="pill ${db.valid && !db.needs_renew ? "mint" : "danger"}">${db.valid ? (db.needs_renew ? "即将过期" : "有效") : "已过期/需续期"}</span></div>
+                <div class="mem-content">目标：${esc(db.db_name || "-")} (${esc(db.db_user || "-")}) · ${esc(db.proxy_host || "-")}:${esc(db.proxy_port || "-")}<br>到期：${esc(db.expires_at_local || "未知")}（剩余 ${db.remaining_hours ?? "-"}h）</div>
+              </div>
+            </div>
+          </div>
+        `;
+      } catch (e) {
+        box.textContent = "加载凭证状态失败：" + e.message;
+      }
+    }
+
+    async function renewSenmaasCred(target, check, verify) {
+      toast("正在安全执行 SenMaaS 凭证检查/续期（请稍候）…");
+      try {
+        const res = await api("/api/senmaas/cred/renew", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target, check, verify, force: false }),
+        });
+        const sub = (res.results || {})[target] || {};
+        const lastLog = (sub.logs || []).slice(-2).join(" | ");
+        toast((res.ok ? "✅ 完成：" : "⚠ 失败：") + (sub.verify_summary || lastLog || "已刷新"));
+        loadSenmaasCred();
+      } catch (e) {
+        toast("续期请求失败：" + e.message);
+      }
+    }
+
+    async function loadInfraPage() {
+      loadSenmaasCred();
+      const box = document.getElementById("infra-health-box");
+      box.textContent = "正在巡检 10400 容器与线上服务…";
+      const [h, mcps] = await Promise.all([
+        api("/api/infra/health"),
+        api("/api/mcp/servers"),
+      ]);
+      const m = h.host_metrics || {};
+      const dk = m.disk || {};
+      const docker = h.docker || {};
+      const probes = h.service_probes || [];
+      box.innerHTML = `
+        <div class="row" style="margin-bottom:12px;">
+          <span class="pill ice">Load: ${esc(m.load_avg || "-")}</span>
+          <span class="pill ice">可用内存: ${m.mem_avail_mb || 0} / ${m.mem_total_mb || 0} MB</span>
+          <span class="pill ice">磁盘剩余: ${dk.free_gb || 0} GB (${dk.used_pct || 0}%)</span>
+          <span class="pill mint">Docker: ${docker.running || 0}/${docker.total || 0} 运行中</span>
+        </div>
+        <div style="margin-bottom:10px;font-weight:600;color:var(--text);">容器列表</div>
+        <div class="row" style="margin-bottom:12px;">
+          ${(docker.containers || []).map((c) => `
+            <span class="pill ${c.state === "running" ? "mint" : "danger"}">${esc(c.name)} · ${esc(c.status)}</span>
+          `).join("") || `<span style="color:var(--danger);">${esc(docker.error || "无容器")}</span>`}
+        </div>
+        <div style="margin-bottom:10px;font-weight:600;color:var(--text);">服务探测</div>
+        <div class="row">
+          ${probes.map((p) => `
+            <span class="pill ${p.ok ? "mint" : "danger"}">${esc(p.name)}: ${p.ok ? ("HTTP " + p.status_code) : "异常"} (${p.latency_ms}ms)</span>
+          `).join("")}
+        </div>
+      `;
+
+      document.getElementById("nav-mcp").textContent = mcps.filter((s) => s.enabled).length;
+      document.getElementById("mcp-server-list").innerHTML = mcps.length
+        ? mcps.map((s) => `
+            <div class="mem-card ${s.enabled ? "pinned" : ""}">
+              <div style="flex:1;">
+                <div class="mem-title">${esc(s.name)} <span class="pill ice">${(s.tools_cache || []).length} 个工具</span></div>
+                <div class="mem-content">${esc(s.url)}</div>
+                <div class="mem-meta">
+                  ${(s.tools_cache || []).slice(0, 8).map((t) => `<span class="pill">${esc(t.name)}</span>`).join("")}
+                </div>
+              </div>
+              <div class="row">
+                <button class="btn sm" onclick="syncMcpServer('${s.id}')">同步工具</button>
+                <button class="btn sm ghost" onclick="toggleMcpServer('${s.id}', ${!s.enabled})">${s.enabled ? "禁用" : "启用"}</button>
+                <button class="btn sm danger" onclick="deleteMcpServer('${s.id}')">删除</button>
+              </div>
+            </div>
+          `).join("")
+        : `<div class="card" style="color:var(--muted);font-size:13px;">暂未配置外部 MCP 服务器（内置 10400 基础设施巡检工具已自动就绪）</div>`;
+    }
+
+    async function createMcpServer() {
+      const name = document.getElementById("mcp-name").value.trim();
+      const url = document.getElementById("mcp-url").value.trim();
+      const auth = document.getElementById("mcp-auth").value.trim();
+      if (!name || !url) return toast("请填写名称和 MCP URL");
+      const srv = await api("/api/mcp/servers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, url, auth_header: auth }),
+      });
+      document.getElementById("mcp-name").value = "";
+      document.getElementById("mcp-url").value = "";
+      document.getElementById("mcp-auth").value = "";
+      toast("已添加 MCP，正在尝试同步工具…");
+      try { await api(`/api/mcp/servers/${srv.id}/sync`, { method: "POST" }); } catch (e) {}
+      loadInfraPage();
+    }
+
+    async function syncMcpServer(id) {
+      try {
+        const res = await api(`/api/mcp/servers/${id}/sync`, { method: "POST" });
+        toast(`已同步 ${res.tool_count} 个 MCP 工具`);
+      } catch (e) {
+        toast("同步失败：" + e.message);
+      }
+      loadInfraPage();
+    }
+
+    async function toggleMcpServer(id, enabled) {
+      await api(`/api/mcp/servers/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      loadInfraPage();
+    }
+
+    async function deleteMcpServer(id) {
+      await api(`/api/mcp/servers/${id}`, { method: "DELETE" });
+      loadInfraPage();
+    }
+
+    function connectLiveEvents() {
+      try {
+        const es = new EventSource("/api/events");
+        const onChange = () => { loadOverview(); loadTasks(); };
+        es.addEventListener("task_created", onChange);
+        es.addEventListener("task_update", onChange);
+        es.addEventListener("task_done", () => { onChange(); loadWorkspaceFiles(); toast("后台子智能体任务已完成并归档至工作区"); });
+        es.addEventListener("task_failed", onChange);
+        es.addEventListener("proactive_message", () => { loadOverview(); toast("❄ Yuki 刚刚主动给你发了条消息"); });
+        es.addEventListener("memory_learned", () => { loadOverview(); toast("🧠 Yuki 静默提炼了一条新长期记忆"); });
+      } catch (e) {}
+    }
+
+    async function refreshAll() {
+      try {
+        await loadOverview();
+        document.getElementById("conn-status").textContent = "在线 · 已同步";
+      } catch (e) {
+        document.getElementById("conn-status").textContent = "连接异常：" + e.message;
+      }
+    }
+
+    refreshAll();
+    connectLiveEvents();
+  </script>
+</body>
+</html>

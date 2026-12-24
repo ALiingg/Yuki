@@ -1,0 +1,1299 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::*;
+
+use crate::api::{
+    BgEvent, ChatStreamEvent, ConversationItem, DesktopConfig, MemoryItem, MessageItem,
+    PersonaItem, RuntimeConfigResp, SubagentTaskItem, WorkspaceFileItem, YukiClient,
+};
+use crate::motion::IconMotions;
+use crate::platform::{
+    EncodedImage, PlatformEvent, load_image_file, pick_image_file_dialog, read_clipboard_image,
+    show_tray_notification,
+};
+use crate::theme::{ArgusPalette, sync_gpui_theme};
+use crate::updater::{
+    UpdateStatus, check_latest_release, download_installer, launch_silent_installer,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NavPage {
+    Chat,
+    Workspace,
+    Memories,
+    Subagents,
+    Settings,
+}
+
+pub struct YukiDesktopApp {
+    pub rt: Arc<tokio::runtime::Runtime>,
+    pub client: YukiClient,
+    pub config: DesktopConfig,
+    pub dark: bool,
+
+    pub active_page: NavPage,
+    pub nav_expanded: bool,
+    pub page_seq: u64,
+    pub icon_motions: IconMotions,
+    pub root_focus: FocusHandle,
+
+    // Server status
+    pub online: bool,
+    pub runtime_cfg: RuntimeConfigResp,
+    pub banner: Option<(String, bool)>,
+
+    // Chat state
+    pub personas: Vec<PersonaItem>,
+    pub conversations: Vec<ConversationItem>,
+    pub current_conv_id: Option<String>,
+    pub messages: Vec<MessageItem>,
+    pub is_streaming: bool,
+    pub streaming_msg_id: Option<String>,
+    pub live_status: Option<String>,
+    pub chat_input: Entity<InputState>,
+    pub _chat_input_sub: Subscription,
+    pub attached_image: Option<EncodedImage>,
+    pub attached_preview: Option<Arc<gpui_kit::Image>>,
+    pub image_cache: HashMap<String, Arc<gpui_kit::Image>>,
+    pub image_loading: HashSet<String>,
+
+    // Workspace state
+    pub ws_files: Vec<WorkspaceFileItem>,
+    pub ws_active_path: Option<String>,
+    pub ws_new_path_input: Entity<InputState>,
+    pub ws_editor: Entity<TextareaState>,
+
+    // Memory state
+    pub memories: Vec<MemoryItem>,
+    pub mem_search_input: Entity<InputState>,
+    pub mem_title_input: Entity<InputState>,
+    pub mem_content_input: Entity<InputState>,
+    pub mem_pinned_new: bool,
+    pub _mem_search_sub: Subscription,
+
+    // Subagents state
+    pub tasks: Vec<SubagentTaskItem>,
+    pub task_title_input: Entity<InputState>,
+    pub task_goal_input: Entity<InputState>,
+    pub task_toast: Option<String>,
+
+    // Settings inputs
+    pub set_url_input: Entity<InputState>,
+    pub set_token_input: Entity<InputState>,
+    pub set_model_input: Entity<InputState>,
+    pub set_effort: String,
+
+    // Auto-updater (GitHub Releases)
+    pub update_status: UpdateStatus,
+    pub update_dismissed: bool,
+}
+
+impl YukiDesktopApp {
+    pub fn new(
+        config: DesktopConfig,
+        dark: bool,
+        rt: Arc<tokio::runtime::Runtime>,
+        plat_rx: async_channel::Receiver<PlatformEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let chat_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("问 Yuki 任何事…（按 Enter 发送，耗时活自动派给后台子智能体）")
+        });
+        let chat_input_sub = cx.subscribe(&chat_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.send_chat_from_input(cx);
+            }
+        });
+
+        let ws_new_path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("新建文件路径，如 notes/todo.md"));
+        let ws_editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(20)
+                .placeholder("点击左侧工作区文件开始查看或编辑…")
+        });
+
+        let mem_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索记忆标题、内容或标签…"));
+        let mem_search_sub = cx.subscribe(&mem_search_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                this.refresh_memories(cx);
+            }
+        });
+        let mem_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("标题（可选）"));
+        let mem_content_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入需要 Yuki 长期记住的内容…"));
+
+        let task_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("任务标题，如：多伦多明日天气"));
+        let task_goal_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("详细任务目标（后台子智能体完成后自动推送并归档至工作区）")
+        });
+
+        let set_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(config.server_url.clone())
+                .placeholder("http://192.168.1.50:8000")
+        });
+        let set_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(config.auth_token.clone())
+                .placeholder("APP_AUTH_TOKEN（可选）")
+        });
+        let set_model_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("gpt-6.3-astra")
+                .placeholder("默认模型名")
+        });
+
+        let mut app = Self {
+            rt,
+            client: YukiClient::new(),
+            config,
+            dark,
+            active_page: NavPage::Chat,
+            nav_expanded: true,
+            page_seq: 1,
+            icon_motions: IconMotions::default(),
+            root_focus: cx.focus_handle(),
+            online: false,
+            runtime_cfg: RuntimeConfigResp {
+                default_model: "gpt-6.3-astra".into(),
+                vision_model: String::new(),
+                image_model: String::new(),
+                reasoning_effort: "low".into(),
+                searxng_url: String::new(),
+            },
+            banner: None,
+            personas: vec![
+                PersonaItem {
+                    id: "grok".into(),
+                    name: "Yuki 雪女".into(),
+                    tagline: "温柔治愈、细腻暖心、带点小俏皮".into(),
+                },
+                PersonaItem {
+                    id: "geek".into(),
+                    name: "极客技术".into(),
+                    tagline: "硬核架构、代码优先".into(),
+                },
+                PersonaItem {
+                    id: "concise".into(),
+                    name: "极简助手".into(),
+                    tagline: "要点提炼、惜字如金".into(),
+                },
+            ],
+            conversations: Vec::new(),
+            current_conv_id: None,
+            messages: Vec::new(),
+            is_streaming: false,
+            streaming_msg_id: None,
+            live_status: None,
+            chat_input,
+            _chat_input_sub: chat_input_sub,
+            attached_image: None,
+            attached_preview: None,
+            image_cache: HashMap::new(),
+            image_loading: HashSet::new(),
+            ws_files: Vec::new(),
+            ws_active_path: None,
+            ws_new_path_input,
+            ws_editor,
+            memories: Vec::new(),
+            mem_search_input,
+            mem_title_input,
+            mem_content_input,
+            mem_pinned_new: false,
+            _mem_search_sub: mem_search_sub,
+            tasks: Vec::new(),
+            task_title_input,
+            task_goal_input,
+            task_toast: None,
+            set_url_input,
+            set_token_input,
+            set_model_input,
+            set_effort: "low".into(),
+            update_status: UpdateStatus::Idle,
+            update_dismissed: false,
+        };
+
+        app.refresh_all(Some(window), cx);
+        app.start_bg_event_loop(cx);
+        app.start_platform_event_loop(plat_rx, window, cx);
+        app.check_for_updates(true, cx);
+        app
+    }
+
+    fn start_platform_event_loop(
+        &mut self,
+        rx: async_channel::Receiver<PlatformEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let win_h = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let keep = this
+                    .update(cx, |app, cx| {
+                        match ev {
+                            PlatformEvent::ToggleSummon | PlatformEvent::ShowWindow => {
+                                app.active_page = NavPage::Chat;
+                                let input = app.chat_input.clone();
+                                let _ = win_h.update(cx, |_, win, cx| {
+                                    input.update(cx, |s, cx| s.focus(win, cx));
+                                });
+                                cx.notify();
+                            }
+                            PlatformEvent::TriggerProactive => {
+                                app.trigger_proactive_now(cx);
+                            }
+                            PlatformEvent::QuitApp => {
+                                cx.quit();
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_proactive_now(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.trigger_proactive(&cfg).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(e)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.set_banner(format!("触发主动冒泡失败：{e}"), true, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn paste_clipboard_image(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(enc) = read_clipboard_image() {
+            let preview = Arc::new(gpui_kit::Image::from_bytes(
+                ImageFormat::Png,
+                enc.png_preview.clone(),
+            ));
+            let label = enc.label.clone();
+            self.attached_image = Some(enc);
+            self.attached_preview = Some(preview);
+            self.set_banner(format!("已粘贴图片：{label}"), false, cx);
+            return true;
+        }
+        false
+    }
+
+    pub fn pick_local_image(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = pick_image_file_dialog()
+                .map(|p| load_image_file(&PathBuf::from(p)));
+            let _ = tx.send_blocking(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(res)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(enc) => {
+                        let preview = Arc::new(gpui_kit::Image::from_bytes(
+                            ImageFormat::Png,
+                            enc.png_preview.clone(),
+                        ));
+                        let label = enc.label.clone();
+                        app.attached_image = Some(enc);
+                        app.attached_preview = Some(preview);
+                        app.set_banner(format!("已选择图片：{label}"), false, cx);
+                    }
+                    Err(e) => {
+                        app.set_banner(format!("读取图片失败：{e}"), true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn clear_attached_image(&mut self, cx: &mut Context<Self>) {
+        self.attached_image = None;
+        self.attached_preview = None;
+        cx.notify();
+    }
+
+    pub fn ensure_message_images_loaded(&mut self, cx: &mut Context<Self>) {
+        let urls: Vec<String> = self
+            .messages
+            .iter()
+            .filter_map(|m| m.image_url.clone())
+            .filter(|u| !u.is_empty() && !self.image_cache.contains_key(u) && !self.image_loading.contains(u))
+            .collect();
+
+        for url in urls {
+            self.image_loading.insert(url.clone());
+            if let Some(rest) = url.strip_prefix("data:") {
+                if let Some((meta, b64)) = rest.split_once(";base64,") {
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                        let fmt = if meta.contains("png") {
+                            ImageFormat::Png
+                        } else if meta.contains("webp") {
+                            ImageFormat::Webp
+                        } else {
+                            ImageFormat::Jpeg
+                        };
+                        self.image_cache
+                            .insert(url.clone(), Arc::new(gpui_kit::Image::from_bytes(fmt, bytes)));
+                    }
+                }
+                self.image_loading.remove(&url);
+                continue;
+            }
+
+            if url.starts_with("http://") || url.starts_with("https://") {
+                let client = self.client.clone();
+                let rt = self.rt.clone();
+                let url_c = url.clone();
+                let (tx, rx) = async_channel::bounded(1);
+                rt.spawn(async move {
+                    let _ = tx.send(client.fetch_image_bytes(&url_c).await).await;
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(bytes)) = rx.recv().await {
+                        let fmt = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+                            ImageFormat::Png
+                        } else if bytes.starts_with(b"RIFF") {
+                            ImageFormat::Webp
+                        } else {
+                            ImageFormat::Jpeg
+                        };
+                        let arc = Arc::new(gpui_kit::Image::from_bytes(fmt, bytes));
+                        let _ = this.update(cx, |app, cx| {
+                            app.image_loading.remove(&url);
+                            app.image_cache.insert(url, arc);
+                            cx.notify();
+                        });
+                    } else {
+                        let _ = this.update(cx, |app, _| {
+                            app.image_loading.remove(&url);
+                        });
+                    }
+                })
+                .detach();
+            } else {
+                self.image_loading.remove(&url);
+            }
+        }
+    }
+
+    pub fn palette(&self) -> ArgusPalette {
+        ArgusPalette::of(self.dark)
+    }
+
+    pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dark = !self.dark;
+        self.config.dark_mode = Some(self.dark);
+        let _ = self.config.save();
+        sync_gpui_theme(self.dark, Some(window), cx);
+        cx.notify();
+    }
+
+    pub fn switch_page(&mut self, page: NavPage, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_page != page {
+            self.active_page = page;
+            self.page_seq = self.page_seq.wrapping_add(1);
+        }
+        match page {
+            NavPage::Workspace => self.refresh_workspace(Some(window), cx),
+            NavPage::Memories => self.refresh_memories(cx),
+            NavPage::Subagents => self.refresh_tasks(cx),
+            NavPage::Settings => self.refresh_runtime_settings(Some(window), cx),
+            NavPage::Chat => self.refresh_conversations(cx),
+        }
+        cx.notify();
+    }
+
+    pub fn set_banner(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        self.banner = Some((msg.into(), is_error));
+        cx.notify();
+    }
+
+    pub fn refresh_all(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.check_health(cx);
+        self.refresh_conversations(cx);
+        self.refresh_tasks(cx);
+        self.refresh_memories(cx);
+        self.refresh_workspace(window, cx);
+    }
+
+    pub fn check_health(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let h = client.health(&cfg).await;
+            let p = client.list_personas(&cfg).await.ok();
+            let _ = tx.send((h, p)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((h_res, p_opt)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    match h_res {
+                        Ok(h) => {
+                            app.online = true;
+                            app.runtime_cfg.default_model = h.default_model;
+                            if !h.reasoning_effort.is_empty() {
+                                app.runtime_cfg.reasoning_effort = h.reasoning_effort.clone();
+                                app.set_effort = h.reasoning_effort;
+                            }
+                        }
+                        Err(_) => {
+                            app.online = false;
+                        }
+                    }
+                    if let Some(ps) = p_opt {
+                        if !ps.is_empty() {
+                            app.personas = ps;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_bg_event_loop(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::unbounded::<BgEvent>();
+        rt.spawn(async move {
+            loop {
+                client.subscribe_events(&cfg, tx.clone()).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let keep = this
+                    .update(cx, |app, cx| {
+                        match ev {
+                            BgEvent::TaskCreated(t) | BgEvent::TaskUpdate(t) => {
+                                app.upsert_task(t);
+                            }
+                            BgEvent::TaskDone { task, message } => {
+                                let title = task.title.clone();
+                                let cid = task.conversation_id.clone();
+                                let summary_preview: String = task.result.chars().take(90).collect();
+                                app.upsert_task(task);
+                                app.task_toast = Some(format!("后台子智能体已完成：{title}（已归档工作区）"));
+                                show_tray_notification(
+                                    &format!("Yuki 子智能体已完成 · {title}"),
+                                    &summary_preview,
+                                );
+                                if let Some(msg) = message {
+                                    let same = app.current_conv_id.is_none()
+                                        || app.current_conv_id.as_deref() == Some(cid.as_str());
+                                    if same && !app.messages.iter().any(|m| m.id == msg.id) {
+                                        app.messages.push(msg);
+                                        app.ensure_message_images_loaded(cx);
+                                    }
+                                }
+                                app.refresh_conversations(cx);
+                            }
+                            BgEvent::TaskFailed(t) => {
+                                app.task_toast = Some(format!("子智能体失败：{}", t.title));
+                                app.upsert_task(t);
+                            }
+                            BgEvent::ProactiveMessage {
+                                title,
+                                body,
+                                conversation_id,
+                                message,
+                            } => {
+                                let preview: String = body.chars().take(42).collect();
+                                app.task_toast = Some(format!("❄ {title}：{preview}"));
+                                show_tray_notification(&format!("Yuki · {title}"), &body);
+                                if let Some(msg) = message {
+                                    let same = app.current_conv_id.is_none()
+                                        || app.current_conv_id.as_deref()
+                                            == Some(conversation_id.as_str());
+                                    if same && !app.messages.iter().any(|m| m.id == msg.id) {
+                                        if app.current_conv_id.is_none()
+                                            && !conversation_id.is_empty()
+                                        {
+                                            app.current_conv_id = Some(conversation_id);
+                                        }
+                                        app.messages.push(msg);
+                                    }
+                                }
+                                app.refresh_conversations(cx);
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn upsert_task(&mut self, task: SubagentTaskItem) {
+        self.tasks.retain(|t| t.id != task.id);
+        self.tasks.insert(0, task);
+    }
+
+    // ── Chat Actions ────────────────────────────────────────────────────────
+
+    pub fn start_new_chat(&mut self, cx: &mut Context<Self>) {
+        self.current_conv_id = None;
+        self.messages.clear();
+        self.is_streaming = false;
+        self.streaming_msg_id = None;
+        self.live_status = None;
+        cx.notify();
+    }
+
+    pub fn select_conversation(&mut self, conv_id: String, cx: &mut Context<Self>) {
+        self.current_conv_id = Some(conv_id.clone());
+        self.is_streaming = false;
+        self.streaming_msg_id = None;
+        self.live_status = None;
+        cx.notify();
+
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.list_messages(&cfg, &conv_id).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(msgs)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.messages = msgs;
+                    app.ensure_message_images_loaded(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn delete_conversation(&mut self, conv_id: String, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let cid_c = conv_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.delete_conversation(&cfg, &cid_c).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(())) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.conversations.retain(|c| c.id != conv_id);
+                    if app.current_conv_id.as_deref() == Some(conv_id.as_str()) {
+                        app.current_conv_id = None;
+                        app.messages.clear();
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_conversations(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.list_conversations(&cfg).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(list)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.conversations = list;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn send_chat_from_input(&mut self, cx: &mut Context<Self>) {
+        let text = self.chat_input.read(cx).value().trim().to_string();
+        if text.is_empty() && self.attached_image.is_none() {
+            return;
+        }
+        let effective = if text.is_empty() {
+            "请帮我看看这张图".to_string()
+        } else {
+            text
+        };
+        self.send_prompt(effective, cx);
+    }
+
+    pub fn send_chat_from_input_with_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.chat_input.read(cx).value().trim().to_string();
+        if text.is_empty() && self.attached_image.is_none() {
+            return;
+        }
+        self.chat_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let effective = if text.is_empty() {
+            "请帮我看看这张图".to_string()
+        } else {
+            text
+        };
+        self.send_prompt(effective, cx);
+    }
+
+    pub fn send_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        if self.is_streaming {
+            return;
+        }
+        let user_id = format!("u-{}", uuid::Uuid::new_v4());
+        let ai_id = format!("a-{}", uuid::Uuid::new_v4());
+        let conv_id = self.current_conv_id.clone();
+        let attached = self.attached_image.take();
+        let attached_preview = self.attached_preview.take();
+        let img_data_url = attached.as_ref().map(|e| e.data_url.clone());
+
+        if let (Some(url), Some(prev)) = (&img_data_url, attached_preview) {
+            self.image_cache.insert(url.clone(), prev);
+        }
+
+        self.messages.push(MessageItem {
+            id: user_id,
+            conversation_id: conv_id.clone().unwrap_or_default(),
+            role: "user".into(),
+            content: prompt.clone(),
+            image_url: img_data_url.clone(),
+            tool_events: Vec::new(),
+        });
+        self.messages.push(MessageItem {
+            id: ai_id.clone(),
+            conversation_id: conv_id.clone().unwrap_or_default(),
+            role: "assistant".into(),
+            content: String::new(),
+            image_url: None,
+            tool_events: Vec::new(),
+        });
+        self.is_streaming = true;
+        self.streaming_msg_id = Some(ai_id.clone());
+        self.live_status = Some("Yuki 正在思考…".into());
+        cx.notify();
+
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::unbounded::<ChatStreamEvent>();
+        rt.spawn(async move {
+            client
+                .stream_chat(&cfg, conv_id, prompt, img_data_url, tx)
+                .await;
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let keep = this
+                    .update(cx, |app, cx| {
+                        match ev {
+                            ChatStreamEvent::Meta { conversation_id } => {
+                                app.current_conv_id = Some(conversation_id);
+                            }
+                            ChatStreamEvent::Status(s) => {
+                                app.live_status = Some(s.clone());
+                                if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
+                                    m.tool_events.push(s);
+                                }
+                            }
+                            ChatStreamEvent::Delta(chunk) => {
+                                app.live_status = None;
+                                if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
+                                    m.content.push_str(&chunk);
+                                }
+                            }
+                            ChatStreamEvent::Image { url } => {
+                                if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
+                                    m.image_url = Some(url);
+                                }
+                                app.ensure_message_images_loaded(cx);
+                            }
+                            ChatStreamEvent::TaskStarted(t) => {
+                                app.upsert_task(t);
+                            }
+                            ChatStreamEvent::Done(saved) => {
+                                app.is_streaming = false;
+                                app.streaming_msg_id = None;
+                                app.live_status = None;
+                                if let Some(sv) = saved {
+                                    if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id)
+                                    {
+                                        if !sv.content.is_empty() {
+                                            m.content = sv.content;
+                                        }
+                                        if sv.image_url.is_some() {
+                                            m.image_url = sv.image_url;
+                                        }
+                                        if !sv.tool_events.is_empty() {
+                                            m.tool_events = sv.tool_events;
+                                        }
+                                    }
+                                    app.ensure_message_images_loaded(cx);
+                                }
+                                app.refresh_conversations(cx);
+                                cx.notify();
+                                return false;
+                            }
+                            ChatStreamEvent::Error(err) => {
+                                app.is_streaming = false;
+                                app.streaming_msg_id = None;
+                                app.live_status = None;
+                                app.set_banner(format!("对话出错：{err}"), true, cx);
+                                return false;
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |app, cx| {
+                if app.is_streaming {
+                    app.is_streaming = false;
+                    app.streaming_msg_id = None;
+                    app.live_status = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ── Workspace Actions ───────────────────────────────────────────────────
+
+    pub fn refresh_workspace(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.refresh_workspace_handle(window.map(|w| w.window_handle()), cx);
+    }
+
+    pub fn refresh_workspace_handle(
+        &mut self,
+        win_h: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.list_workspace_files(&cfg).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(files)) = rx.recv().await {
+                let first_path = files.first().map(|f| f.path.clone());
+                let _ = this.update(cx, |app, cx| {
+                    let need_open = app.ws_active_path.is_none();
+                    app.ws_files = files;
+                    cx.notify();
+                    if need_open {
+                        if let (Some(fp), Some(wh)) = (first_path, win_h) {
+                            app.open_workspace_file_handle(fp, wh, cx);
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_workspace_file(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_workspace_file_handle(path, window.window_handle(), cx);
+    }
+
+    pub fn open_workspace_file_handle(
+        &mut self,
+        path: String,
+        win_h: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.ws_active_path = Some(path.clone());
+        let editor = self.ws_editor.clone();
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.read_workspace_file(&cfg, &path).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(data)) = rx.recv().await {
+                let _ = this.update(cx, |_, cx| {
+                    let _ = win_h.update(cx, |_, win, cx| {
+                        editor.update(cx, |s, cx| s.set_value(data.content, win, cx));
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn save_workspace_file(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.ws_active_path.clone() else {
+            return;
+        };
+        let content = self.ws_editor.read(cx).value().to_string();
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let path_c = path.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx
+                .send(client.write_workspace_file(&cfg, &path_c, &content).await)
+                .await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(()) => app.set_banner(format!("工作区文件已保存：{path}"), false, cx),
+                    Err(e) => app.set_banner(format!("保存失败：{e}"), true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn create_workspace_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.ws_new_path_input.read(cx).value().trim().to_string();
+        if path.is_empty() {
+            return;
+        }
+        self.ws_new_path_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let initial = format!("# {}\n\n", path.rsplit('/').next().unwrap_or(&path));
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let path_c = path.clone();
+        let win_h = window.window_handle();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx
+                .send(client.write_workspace_file(&cfg, &path_c, &initial).await)
+                .await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(())) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.set_banner(format!("已创建工作区文件：{path}"), false, cx);
+                    app.refresh_workspace_handle(Some(win_h), cx);
+                    app.open_workspace_file_handle(path, win_h, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn delete_workspace_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.ws_active_path.clone() else {
+            return;
+        };
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let path_c = path.clone();
+        let win_h = window.window_handle();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.delete_workspace_file(&cfg, &path_c).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(())) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.ws_active_path = None;
+                    app.set_banner(format!("已删除：{path}"), false, cx);
+                    let editor = app.ws_editor.clone();
+                    let _ = win_h.update(cx, |_, win, cx| {
+                        editor.update(cx, |s, cx| s.set_value("", win, cx));
+                    });
+                    app.refresh_workspace_handle(Some(win_h), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ── Memory Actions ──────────────────────────────────────────────────────
+
+    pub fn refresh_memories(&mut self, cx: &mut Context<Self>) {
+        let query = self.mem_search_input.read(cx).value().to_string();
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.list_memories(&cfg, &query).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(list)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.memories = list;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn add_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let content = self.mem_content_input.read(cx).value().trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+        let title = self.mem_title_input.read(cx).value().trim().to_string();
+        let pinned = self.mem_pinned_new;
+        self.mem_title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mem_content_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mem_pinned_new = false;
+
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx
+                .send(client.add_memory(&cfg, &title, &content, "fact", pinned).await)
+                .await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(_)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.set_banner("已写入长期记忆库", false, cx);
+                    app.refresh_memories(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_pin_memory(&mut self, id: String, pinned: bool, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.toggle_pin_memory(&cfg, &id, pinned).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(())) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.refresh_memories(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn delete_memory(&mut self, id: String, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.delete_memory(&cfg, &id).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(())) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.refresh_memories(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ── Subagent Actions ────────────────────────────────────────────────────
+
+    pub fn refresh_tasks(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.list_tasks(&cfg).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(list)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.tasks = list;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn dispatch_subagent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.task_title_input.read(cx).value().trim().to_string();
+        let goal = self.task_goal_input.read(cx).value().trim().to_string();
+        if title.is_empty() || goal.is_empty() {
+            return;
+        }
+        self.task_title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.task_goal_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.dispatch_task(&cfg, &title, &goal).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(task)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.set_banner(format!("已派发后台子智能体：{}", task.title), false, cx);
+                    app.upsert_task(task);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn delete_task(&mut self, id: String, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.delete_task(&cfg, &id).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(())) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.refresh_tasks(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ── Settings Actions ────────────────────────────────────────────────────
+
+    pub fn refresh_runtime_settings(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let model_input = self.set_model_input.clone();
+        let win_h = window.map(|w| w.window_handle());
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.get_runtime_settings(&cfg).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(rc)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.runtime_cfg = rc.clone();
+                    app.set_effort = if rc.reasoning_effort.is_empty() {
+                        "low".into()
+                    } else {
+                        rc.reasoning_effort.clone()
+                    };
+                    if let Some(wh) = win_h {
+                        let _ = wh.update(cx, |_, win, cx| {
+                            model_input.update(cx, |s, cx| s.set_value(rc.default_model, win, cx));
+                        });
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn save_all_settings(&mut self, cx: &mut Context<Self>) {
+        self.config.server_url = self.set_url_input.read(cx).value().trim().to_string();
+        self.config.auth_token = self.set_token_input.read(cx).value().trim().to_string();
+        let _ = self.config.save();
+
+        let model = self.set_model_input.read(cx).value().trim().to_string();
+        let effort = self.set_effort.clone();
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx
+                .send(client.update_runtime_settings(&cfg, &model, &effort).await)
+                .await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(rc) => {
+                        app.runtime_cfg = rc;
+                        app.online = true;
+                        app.set_banner("设置已保存并同步到 10400 后端", false, cx);
+                    }
+                    Err(e) => {
+                        app.set_banner(format!("本地已保存，但同步后端失败：{e}"), true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ── Auto-Update Actions (GitHub Releases) ───────────────────────────────
+
+    pub fn check_for_updates(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if !silent {
+            self.update_status = UpdateStatus::Checking;
+            self.update_dismissed = false;
+            cx.notify();
+        }
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(check_latest_release().await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    match res {
+                        Ok(Some(info)) => {
+                            let ver = info.version.clone();
+                            app.update_status = UpdateStatus::Available(info);
+                            app.update_dismissed = false;
+                            if !silent {
+                                app.set_banner(format!("发现 Yuki 新版本 v{ver}"), false, cx);
+                            }
+                        }
+                        Ok(None) => {
+                            if !silent {
+                                app.update_status = UpdateStatus::UpToDate;
+                                app.set_banner("当前已是最新版本", false, cx);
+                            }
+                        }
+                        Err(e) => {
+                            if !silent {
+                                app.update_status = UpdateStatus::Error(format!("检查更新失败：{e}"));
+                                app.set_banner(format!("检查更新失败：{e}"), true, cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn install_available_update(&mut self, cx: &mut Context<Self>) {
+        let info = match &self.update_status {
+            UpdateStatus::Available(i) => i.clone(),
+            _ => return,
+        };
+        let info_c = info.clone();
+        self.update_status = UpdateStatus::Downloading {
+            info: info.clone(),
+            progress: 0,
+        };
+        cx.notify();
+
+        let rt = self.rt.clone();
+        let (prog_tx, prog_rx) = async_channel::bounded::<u8>(32);
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let res = download_installer(&info_c, prog_tx).await;
+            let _ = done_tx.send(res).await;
+        });
+
+        let info_p = info.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(pct) = prog_rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if matches!(app.update_status, UpdateStatus::Downloading { .. }) {
+                        app.update_status = UpdateStatus::Downloading {
+                            info: info_p.clone(),
+                            progress: pct,
+                        };
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = done_rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(path) => {
+                        app.update_status = UpdateStatus::Installing(format!(
+                            "正在静默安装 v{} 并自动重启…",
+                            info.version
+                        ));
+                        cx.notify();
+                        match launch_silent_installer(&path) {
+                            Ok(()) => {
+                                cx.quit();
+                            }
+                            Err(e) => {
+                                app.update_status = UpdateStatus::Error(format!("{e}"));
+                                app.set_banner(format!("启动更新程序失败：{e}"), true, cx);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        app.update_status = UpdateStatus::Error(format!("下载失败：{e}"));
+                        app.set_banner(format!("下载更新失败：{e}"), true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+}
