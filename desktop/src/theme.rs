@@ -239,6 +239,13 @@ pub fn sync_gpui_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
     theme.colors.button_danger_active = danger_active;
     theme.colors.button_danger_foreground = danger_fg;
 
+    theme.colors.selection = Hsla::from(p.accent).opacity(if dark { 0.34 } else { 0.24 });
+    theme.colors.link = Hsla::from(p.accent);
+    theme.colors.link_hover = primary_hover;
+    theme.colors.table_head = p.layer_strong;
+    theme.colors.table_head_foreground = Hsla::from(p.ink);
+    theme.colors.table_hover = p.hover;
+
     theme.radius = px(6.);
     theme.radius_lg = px(8.);
     theme.tokens = theme.colors.into();

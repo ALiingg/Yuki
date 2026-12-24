@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -880,13 +881,21 @@ private fun MessageBubble(
                         if (displayContent.isNotBlank()) Spacer(Modifier.height(10.dp))
                     }
                     if (displayContent.isNotBlank()) {
-                        Text(
-                            text = displayContent,
-                            color = GrokTextPrimary,
-                            fontSize = 15.sp,
-                            lineHeight = 23.sp
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = displayContent,
+                                color = GrokTextPrimary,
+                                fontSize = 15.sp,
+                                lineHeight = 23.sp
+                            )
+                        }
                     }
+                }
+            }
+            if (displayContent.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                IconButton(onClick = { onCopy(displayContent) }, modifier = Modifier.size(26.dp)) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "复制", tint = GrokTextSecondary, modifier = Modifier.size(14.dp))
                 }
             }
         } else {
@@ -911,7 +920,9 @@ private fun MessageBubble(
                 }
 
                 if (displayContent.isNotBlank()) {
-                    MarkdownText(markdown = displayContent)
+                    SelectionContainer {
+                        MarkdownText(markdown = displayContent)
+                    }
                 }
 
                 if (displayContent.isNotBlank() && !isActiveStream) {

@@ -13,7 +13,7 @@ use crate::icons::{
     BOT_ICON_SPECS, bot_vector_badge, bot_vector_badge_animated, bot_vector_icon, icon_color,
     resolve_icon_key,
 };
-use crate::markdown::render_markdown;
+use crate::markdown::{render_markdown, render_selectable_plain};
 use crate::motion::{
     IconMotionKind, animate_f32, breathing_dot, ease_enter, ease_move, ease_out,
     progress_sweep_bar, snowflake_emblem,
@@ -2558,6 +2558,7 @@ fn render_message_row(
         .cloned();
 
     if is_user {
+        let user_copy = m.content.clone();
         return div()
             .id(("msg-u", idx))
             .w_full()
@@ -2565,7 +2566,9 @@ fn render_message_row(
             .mx_auto()
             .flex_shrink_0()
             .flex()
-            .justify_end()
+            .flex_col()
+            .items_end()
+            .gap_1()
             .child(
                 div()
                     .max_w(px(620.))
@@ -2586,14 +2589,21 @@ fn render_message_row(
                                 .rounded(px(10.)),
                         )
                     })
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .line_height(px(21.))
-                            .text_color(p.ink)
-                            .child(m.content.clone()),
-                    ),
+                    .when(!m.content.is_empty(), |el| {
+                        el.child(render_selectable_plain(p, ("msg-u-tv", idx), &m.content))
+                    }),
             )
+            .when(!m.content.is_empty(), |el| {
+                el.child(
+                    Button::new(("msg-u-copy", idx))
+                        .ghost()
+                        .xsmall()
+                        .label("复制")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(user_copy.clone()));
+                        }),
+                )
+            })
             .into_any_element();
     }
 
