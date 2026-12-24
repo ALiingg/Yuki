@@ -63,6 +63,8 @@ pub struct YukiDesktopApp {
     pub online: bool,
     pub runtime_cfg: RuntimeConfigResp,
     pub banner: Option<(String, bool)>,
+    pub banner_seq: u64,
+    pub toast_seq: u64,
 
     // Chat state
     pub main_window: AnyWindowHandle,
@@ -257,6 +259,8 @@ impl YukiDesktopApp {
                 searxng_url: String::new(),
             },
             banner: None,
+            banner_seq: 0,
+            toast_seq: 0,
             main_window: window.window_handle(),
             chat_scroll: ScrollHandle::new(),
             pending_scroll_bottom_frames: 0,
@@ -634,8 +638,44 @@ impl YukiDesktopApp {
     }
 
     pub fn set_banner(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        self.banner_seq = self.banner_seq.wrapping_add(1);
+        let my_seq = self.banner_seq;
         self.banner = Some((msg.into(), is_error));
         cx.notify();
+        let delay = if is_error {
+            Duration::from_millis(4500)
+        } else {
+            Duration::from_millis(2600)
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.banner_seq == my_seq {
+                    app.banner = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_task_toast(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let my_seq = self.toast_seq;
+        self.task_toast = Some(msg);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(4500))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.toast_seq == my_seq {
+                    app.task_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn refresh_all(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
@@ -921,9 +961,10 @@ impl YukiDesktopApp {
                                         task.result.chars().take(90).collect();
                                     app.active_takeovers.remove(&cid);
                                     app.upsert_task(task);
-                                    app.task_toast = Some(format!(
-                                        "后台子智能体已完成：{title}（已归档工作区）"
-                                    ));
+                                    app.set_task_toast(
+                                        format!("后台子智能体已完成：{title}（已归档工作区）"),
+                                        cx,
+                                    );
                                     show_tray_notification(
                                         &format!("Yuki 子智能体已完成 · {title}"),
                                         &summary_preview,
@@ -947,7 +988,7 @@ impl YukiDesktopApp {
                                 }
                                 BgEvent::TaskFailed(t) => {
                                     app.active_takeovers.remove(&t.conversation_id);
-                                    app.task_toast = Some(format!("子智能体失败：{}", t.title));
+                                    app.set_task_toast(format!("子智能体失败：{}", t.title), cx);
                                     app.upsert_task(t);
                                 }
                                 BgEvent::ProactiveMessage {
@@ -956,9 +997,11 @@ impl YukiDesktopApp {
                                     conversation_id,
                                     message,
                                 } => {
-                                    let preview: String = body.chars().take(42).collect();
-                                    app.task_toast = Some(format!("❄ {title}：{preview}"));
-                                    show_tray_notification(&format!("Yuki · {title}"), &body);
+                                    if !body.trim().is_empty() {
+                                        let preview: String = body.chars().take(42).collect();
+                                        app.set_task_toast(format!("❄ {title}：{preview}"), cx);
+                                        show_tray_notification(&format!("Yuki · {title}"), &body);
+                                    }
                                     if let Some(msg) = message {
                                         let same = app.current_conv_id.is_none()
                                             || app.current_conv_id.as_deref()

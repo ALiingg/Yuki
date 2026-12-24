@@ -109,6 +109,7 @@ impl Render for YukiDesktopApp {
         div()
             .id("yuki-desktop-root")
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(p.window_bg)
@@ -129,87 +130,6 @@ impl Render for YukiDesktopApp {
             }))
             .child(self.render_title_bar(&p, running_tasks, window, cx))
             .when_some(self.render_update_banner(&p, cx), |el, b| el.child(b))
-            .when_some(self.task_toast.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .w_full()
-                        .px_4()
-                        .py_1p5()
-                        .bg(p.success_soft)
-                        .border_b_1()
-                        .border_color(Hsla::from(p.success))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(breathing_dot("toast-done-dot", p.success, true))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.ink)
-                                        .child(msg),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Button::new("toast-view-tasks")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("查看任务")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.task_toast = None;
-                                            this.switch_page(NavPage::Subagents, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("toast-close")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("关闭")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.task_toast = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            .when_some(self.banner.clone(), |el, (msg, is_err)| {
-                let bg = if is_err { p.danger_soft } else { p.accent_soft };
-                let fg = if is_err { p.danger } else { p.accent };
-                el.child(
-                    div()
-                        .w_full()
-                        .px_4()
-                        .py_1p5()
-                        .bg(bg)
-                        .border_b_1()
-                        .border_color(p.border)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(px(12.)).text_color(fg).child(msg))
-                        .child(
-                            Button::new("banner-dismiss")
-                                .ghost()
-                                .xsmall()
-                                .label("×")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.banner = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
             .child(
                 div()
                     .flex_1()
@@ -230,6 +150,125 @@ impl Render for YukiDesktopApp {
                             .child(animated_page),
                     ),
             )
+            .when(self.banner.is_some() || self.task_toast.is_some(), |el| {
+                el.child(
+                    div()
+                        .id("yuki-floating-toasts")
+                        .absolute()
+                        .top(px(48.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .when_some(self.banner.clone(), |stack, (msg, is_err)| {
+                            let accent = if is_err { p.danger } else { p.accent };
+                            let bseq = self.banner_seq;
+                            stack.child(
+                                div()
+                                    .id("yuki-banner-pill")
+                                    .max_w(px(540.))
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded(px(99.))
+                                    .bg(p.card_bg)
+                                    .border_1()
+                                    .border_color(Hsla::from(accent).opacity(0.65))
+                                    .shadow_lg()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .size(px(7.))
+                                            .rounded(px(99.))
+                                            .bg(accent)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_err { p.danger } else { p.ink })
+                                            .child(msg),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("banner-dismiss")
+                                            .px_1()
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .text_color(p.ink_3)
+                                            .hover(|s| s.text_color(p.ink))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.banner = None;
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    )
+                                    .with_animation(
+                                        ElementId::NamedInteger("banner-pop".into(), bseq),
+                                        Animation::new(Duration::from_millis(180))
+                                            .with_easing(ease_enter),
+                                        |pill, delta| {
+                                            pill.mt(px(-10.0 * (1.0 - delta)))
+                                                .opacity(0.2 + 0.8 * delta)
+                                        },
+                                    ),
+                            )
+                        })
+                        .when_some(self.task_toast.clone(), |stack, msg| {
+                            let tseq = self.toast_seq;
+                            stack.child(
+                                div()
+                                    .id("yuki-task-pill")
+                                    .max_w(px(560.))
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded(px(99.))
+                                    .bg(p.card_bg)
+                                    .border_1()
+                                    .border_color(Hsla::from(p.success).opacity(0.65))
+                                    .shadow_lg()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(breathing_dot("toast-done-dot", p.success, true))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.ink)
+                                            .child(msg),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("toast-close")
+                                            .px_1()
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .text_color(p.ink_3)
+                                            .hover(|s| s.text_color(p.ink))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.task_toast = None;
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    )
+                                    .with_animation(
+                                        ElementId::NamedInteger("toast-pop".into(), tseq),
+                                        Animation::new(Duration::from_millis(180))
+                                            .with_easing(ease_enter),
+                                        |pill, delta| {
+                                            pill.mt(px(-10.0 * (1.0 - delta)))
+                                                .opacity(0.2 + 0.8 * delta)
+                                        },
+                                    ),
+                            )
+                        }),
+                )
+            })
     }
 }
 
