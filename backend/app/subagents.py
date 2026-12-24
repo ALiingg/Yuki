@@ -387,7 +387,9 @@ async def _run_subagent_worker(
         try:
             final_answer = ""
             ended_with_tool_calls = False
-            for _ in range(20):
+            last_call_sig = ""
+            same_sig_streak = 0
+            while True:
                 # Drain any live steering messages sent mid-execution
                 live_msgs = _LIVE_INBOX.pop(session_id, [])
                 if live_msgs:
@@ -434,6 +436,19 @@ async def _run_subagent_worker(
                     break
 
                 ended_with_tool_calls = True
+
+                round_sig = json.dumps(
+                    [(tc.function.name, tc.function.arguments or "{}") for tc in tool_calls],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                if round_sig == last_call_sig:
+                    same_sig_streak += 1
+                else:
+                    last_call_sig = round_sig
+                    same_sig_streak = 1
+                if same_sig_streak >= 5:
+                    break
 
                 messages.append(
                     {

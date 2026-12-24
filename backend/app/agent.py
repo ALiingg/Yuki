@@ -296,12 +296,14 @@ async def stream_chat_turn(
     generated_image_url: str | None = None
     tool_events_log: list[str] = []
     ended_with_tool_calls = False
+    last_call_sig: str = ""
+    same_sig_streak = 0
 
     if effort_label:
         yield _sse("status", {"text": effort_label})
 
     try:
-        for _ in range(12):
+        while True:
             stream = await _create_completion_with_effort(
                 oai=oai,
                 kwargs={
@@ -347,6 +349,19 @@ async def stream_chat_turn(
             ended_with_tool_calls = True
 
             ordered_calls = [tool_calls_acc[i] for i in sorted(tool_calls_acc.keys())]
+            round_sig = json.dumps(
+                [(c["name"], c["arguments"]) for c in ordered_calls],
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            if round_sig == last_call_sig:
+                same_sig_streak += 1
+            else:
+                last_call_sig = round_sig
+                same_sig_streak = 1
+            if same_sig_streak >= 5:
+                break
+
             oai_messages.append(
                 {
                     "role": "assistant",
