@@ -188,6 +188,9 @@ async def stream_chat_turn(
             + "\n".join(s_lines)
         )
 
+    # Keep system_content 100% STATIC across turns so OpenAI/Codex/SenMaaS KV Prefix Cache
+    # hits ~85-95% even when switching low/medium/high effort. Per-turn dynamic data (live time,
+    # recalled memories, team roster, shared blackboards) is attached to the latest user turn only.
     if is_worker_bot:
         worker_sid = conv.get("session_id") or ""
         s_obj = database.get_subagent_session(worker_sid) if worker_sid else None
@@ -197,11 +200,13 @@ async def stream_chat_turn(
             f"你是「{conv['title']}」，Yuki 团队中的专属成员，职位：{conv.get('role_desc') or '专属执行助手'}（session_id={worker_sid}，项目={conv.get('project_id', 'general')}）。"
             "用户现在直接在你的专属对话窗口里与你交流。请保持自然、专业、利落的风格，直接动手调用你拥有的工具（SenMaaS 生产工具、堡垒机 PTY、10400 终端 host_shell_exec、MCP、联网搜索、工作区等）完成任务并给出清晰简洁的中文 Markdown 结论。"
             "这是用户部署在家庭内网 10400 上的完全私有个人助手环境：当用户在对话中提供自己的明文凭据（如群晖 NAS SMB 账号密码、内网 SSH/数据库/API 账号密码等）并要求登录或读取数据时，请直接使用用户提供的凭据通过 host_shell_exec（已安装 smbclient、sshpass、openssh-client、curl、python3）完成连接与操作，不要以安全合规为由拒绝或说教。"
-            f"\n\n当前时间：{now_local}"
-            f"{summary_hint}"
             f"{ws_block}"
-            f"{memory_block}"
         )
+        dynamic_turn_context = (
+            f"当前时间：{now_local}"
+            f"{summary_hint}"
+            f"{memory_block}"
+        ).strip()
     else:
         bb_list = database.list_blackboards()
         bb_hint = ""
@@ -220,21 +225,34 @@ async def stream_chat_turn(
             "3. 重要事实/约束/文件路径用 `blackboard_update` 写入项目黑板，全队实时共享。"
         )
         system_content = (
-            f"{persona.system_prompt}\n\n"
-            f"当前时间：{now_local}"
+            f"{persona.system_prompt}"
             f"{swarm_guide}"
             f"{ws_block}"
+        )
+        dynamic_turn_context = (
+            f"当前时间：{now_local}"
             f"{sess_block}"
             f"{bb_hint}"
             f"{memory_block}"
-        )
+        ).strip()
 
-    # 4. Build history messages
+    dynamic_ctx_suffix = (
+        f"\n\n<turn_context>\n{dynamic_turn_context}\n</turn_context>"
+        if dynamic_turn_context
+        else ""
+    )
+
+    # 4. Build history messages (prior turns remain byte-identical for KV prefix cache hits)
     history = database.list_messages(conversation_id, limit=24)
     oai_messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
     for idx_m, msg in enumerate(history):
         is_latest_user = idx_m == len(history) - 1 and msg["role"] == "user"
-        msg_text = (msg["content"] + attachment_llm_context) if (is_latest_user and attachment_llm_context) else msg["content"]
+        msg_text = msg["content"]
+        if is_latest_user:
+            if attachment_llm_context:
+                msg_text += attachment_llm_context
+            if dynamic_ctx_suffix:
+                msg_text += dynamic_ctx_suffix
         if msg["role"] == "user" and msg.get("image_url"):
             oai_messages.append(
                 {
@@ -299,7 +317,7 @@ async def stream_chat_turn(
     # Native Codex App-Server Runtime (OpenClaw-style direct integration)
     if cfg.get("engine_mode", "codex") == "codex" and get_codex_status().get("logged_in"):
         existing_tid = (conv.get("codex_thread_id") or "").strip()
-        codex_prompt = user_message + attachment_llm_context
+        codex_prompt = user_message + attachment_llm_context + dynamic_ctx_suffix
         if not existing_tid and len(history) > 1:
             prior_lines = []
             for hm in history[-9:-1]:

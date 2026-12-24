@@ -507,20 +507,21 @@ async def stream_codex_turn(
         await send_json({"jsonrpc": "2.0", "method": "initialized"})
 
         # 2. Resume existing Codex thread or start a fresh one
-        thread_params: dict[str, Any] = {
+        # IMPORTANT for Prompt Prefix Cache hit rate: NEVER overwrite developerInstructions
+        # on thread/resume; only send it on thread/start so the KV prefix stays 100% byte-identical!
+        base_thread_params: dict[str, Any] = {
             "cwd": work_dir,
             "approvalPolicy": "never",
             "sandbox": "danger-full-access",
-            "developerInstructions": developer_instructions,
         }
         if model:
-            thread_params["model"] = model
+            base_thread_params["model"] = model
 
         if active_tid:
             try:
                 res = await rpc_call(
                     "thread/resume",
-                    {"threadId": active_tid, **thread_params},
+                    {"threadId": active_tid, **base_thread_params},
                 )
                 active_tid = str((res.get("thread") or {}).get("id") or active_tid)
             except Exception as exc:
@@ -528,7 +529,11 @@ async def stream_codex_turn(
                 active_tid = ""
 
         if not active_tid:
-            res = await rpc_call("thread/start", thread_params)
+            start_params = {
+                **base_thread_params,
+                "developerInstructions": developer_instructions,
+            }
+            res = await rpc_call("thread/start", start_params)
             active_tid = str((res.get("thread") or {}).get("id") or "")
         if not active_tid:
             yield {"type": "error", "message": "Codex 未返回有效 threadId"}
