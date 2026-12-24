@@ -112,6 +112,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.mygrok.app.data.AppSettings
+import com.mygrok.app.data.ConversationItem
 import com.mygrok.app.data.MemoryItem
 import com.mygrok.app.data.MessageItem
 import com.mygrok.app.data.ReminderItem
@@ -160,6 +161,7 @@ fun ChatScreen(
 
     var showSettings by remember { mutableStateOf(false) }
     var showCreateBotDialog by remember { mutableStateOf(false) }
+    var pendingDeleteBot by remember { mutableStateOf<ConversationItem?>(null) }
     var showHubSheet by remember { mutableStateOf(false) }
     var hubInitialTab by remember { mutableIntStateOf(0) }
 
@@ -354,7 +356,7 @@ fun ChatScreen(
                                 }
                                 if (!isMaster) {
                                     IconButton(
-                                        onClick = { viewModel.deleteConversation(conv.id) },
+                                        onClick = { pendingDeleteBot = conv },
                                         modifier = Modifier.size(32.dp)
                                     ) {
                                         Icon(
@@ -755,6 +757,44 @@ fun ChatScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showCreateBotDialog = false }) {
+                    Text("取消", color = GrokTextSecondary)
+                }
+            }
+        )
+    }
+
+    pendingDeleteBot?.let { botToDelete ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteBot = null },
+            containerColor = GrokSurface,
+            title = {
+                Text(
+                    "确认删除机器人「${botToDelete.title}」？",
+                    color = GrokTextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    "删除后会移除该机器人的聊天记录与成员入口，操作无法撤销。",
+                    color = GrokTextSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteConversation(botToDelete.id)
+                        pendingDeleteBot = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = GrokDanger,
+                        contentColor = Color.White
+                    )
+                ) { Text("确认删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteBot = null }) {
                     Text("取消", color = GrokTextSecondary)
                 }
             }

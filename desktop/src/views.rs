@@ -269,6 +269,86 @@ impl Render for YukiDesktopApp {
                         }),
                 )
             })
+            .when_some(self.pending_delete_bot.clone(), |el, (bid, btitle)| {
+                el.child(
+                    div()
+                        .id("del-bot-scrim")
+                        .absolute()
+                        .inset_0()
+                        .bg(hsla(0.0, 0.0, 0.0, 0.42))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pending_delete_bot = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("del-bot-modal")
+                                .w(px(360.))
+                                .p_5()
+                                .rounded(px(14.))
+                                .bg(p.card_bg)
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_click(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(14.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.ink)
+                                        .child(format!("确认删除机器人「{btitle}」？")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(p.ink_2)
+                                        .child("删除后会移除该机器人的聊天记录与成员入口，操作无法撤销。"),
+                                )
+                                .child(
+                                    div()
+                                        .pt_1()
+                                        .flex()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("del-bot-cancel")
+                                                .ghost()
+                                                .small()
+                                                .label("取消")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.pending_delete_bot = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("del-bot-confirm")
+                                                .px_3p5()
+                                                .py_1p5()
+                                                .rounded(px(7.))
+                                                .bg(p.danger)
+                                                .cursor_pointer()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xffffff))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.pending_delete_bot = None;
+                                                    this.delete_conversation(bid.clone(), cx);
+                                                }))
+                                                .child("确认删除"),
+                                        ),
+                                ),
+                        ),
+                )
+            })
     }
 }
 
@@ -1036,6 +1116,7 @@ impl YukiDesktopApp {
                                             ),
                                     )
                                     .when(!is_master, |el| {
+                                        let title_del = conv.title.clone();
                                         el.child(
                                             div()
                                                 .id(("conv-del", i))
@@ -1047,7 +1128,9 @@ impl YukiDesktopApp {
                                                 .hover(|s| s.text_color(rgb(0xff6a5c)))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.delete_conversation(cid_del.clone(), cx);
+                                                    this.pending_delete_bot =
+                                                        Some((cid_del.clone(), title_del.clone()));
+                                                    cx.notify();
                                                 }))
                                                 .child("×"),
                                         )

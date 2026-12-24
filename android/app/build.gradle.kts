@@ -21,8 +21,8 @@ android {
     applicationId = "com.mygrok.app"
     minSdk = 26
     targetSdk = 35
-    versionCode = 10023
-    versionName = "1.0.23"
+    versionCode = 10026
+    versionName = "1.0.26"
   }
 
   signingConfigs {

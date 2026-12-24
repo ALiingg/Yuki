@@ -97,8 +97,9 @@ pub struct YukiDesktopApp {
     pub image_cache: HashMap<String, Arc<gpui_kit::Image>>,
     pub image_loading: HashSet<String>,
 
-    // Bot roster create form
+    // Bot roster create form & delete confirmation
     pub show_new_bot_form: bool,
+    pub pending_delete_bot: Option<(String, String)>,
     pub new_bot_name_input: Entity<InputState>,
     pub new_bot_role_input: Entity<InputState>,
     pub new_bot_avatar: String,
@@ -307,6 +308,7 @@ impl YukiDesktopApp {
             image_cache: HashMap::new(),
             image_loading: HashSet::new(),
             show_new_bot_form: false,
+            pending_delete_bot: None,
             new_bot_name_input,
             new_bot_role_input,
             new_bot_avatar: "ops".into(),
