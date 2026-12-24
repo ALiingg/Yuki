@@ -545,6 +545,64 @@ pub use win_impl::{
     start_tray_and_hotkey,
 };
 
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
+static TARGET_FPS: AtomicU32 = AtomicU32::new(120);
+
+pub fn set_target_fps(fps: u32) {
+    let clamped = match fps {
+        240 => 240,
+        120 => 120,
+        _ => 60,
+    };
+    TARGET_FPS.store(clamped, AtomicOrdering::Relaxed);
+}
+
+pub fn get_target_fps() -> u32 {
+    TARGET_FPS.load(AtomicOrdering::Relaxed)
+}
+
+pub fn frame_interval_ms() -> u64 {
+    match get_target_fps() {
+        240 => 4,
+        120 => 8,
+        _ => 16,
+    }
+}
+
+#[cfg(windows)]
+pub fn enable_high_res_timer() {
+    use windows::Win32::Media::timeBeginPeriod;
+    unsafe {
+        let _ = timeBeginPeriod(1);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn enable_high_res_timer() {}
+
+#[cfg(windows)]
+pub fn detect_display_refresh_hz() -> u32 {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+    };
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool() };
+    if ok && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 500 {
+        dm.dmDisplayFrequency
+    } else {
+        60
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_display_refresh_hz() -> u32 {
+    60
+}
+
 #[cfg(not(windows))]
 pub fn bind_main_window_icon() {}
 #[cfg(not(windows))]

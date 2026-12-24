@@ -97,7 +97,8 @@ data class AppSettings(
     val modelOverride: String = "",
     val personaId: String = "grok",
     val enableSearch: Boolean = true,
-    val autoSpeak: Boolean = false
+    val autoSpeak: Boolean = false,
+    val targetFps: Int = 120
 )
 
 sealed interface StreamEvent {

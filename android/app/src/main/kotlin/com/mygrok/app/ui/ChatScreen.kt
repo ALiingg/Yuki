@@ -1117,6 +1117,7 @@ private fun SettingsDialog(
     var authToken by remember { mutableStateOf(current.authToken) }
     var modelOverride by remember { mutableStateOf(current.modelOverride) }
     var autoSpeak by remember { mutableStateOf(current.autoSpeak) }
+    var targetFps by remember { mutableStateOf(current.targetFps) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1152,6 +1153,38 @@ private fun SettingsDialog(
                 ) {
                     Text("文字聊天时也自动语音播报", color = GrokTextPrimary, fontSize = 14.sp)
                     Switch(checked = autoSpeak, onCheckedChange = { autoSpeak = it })
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("刷新率适配 (FPS)", color = GrokTextSecondary, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(240, 120, 60).forEach { fps ->
+                            val selected = targetFps == fps
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) GrokAccent.copy(alpha = 0.18f) else GrokSurfaceElevated,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .border(
+                                        1.dp,
+                                        if (selected) GrokAccent else GrokBorder,
+                                        RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable { targetFps = fps }
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "$fps FPS",
+                                        color = if (selected) GrokAccent else GrokTextSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 OutlinedButton(
                     onClick = {
@@ -1222,7 +1255,8 @@ private fun SettingsDialog(
                             serverUrl = serverUrl,
                             authToken = authToken,
                             modelOverride = modelOverride,
-                            autoSpeak = autoSpeak
+                            autoSpeak = autoSpeak,
+                            targetFps = targetFps
                         )
                     )
                 },

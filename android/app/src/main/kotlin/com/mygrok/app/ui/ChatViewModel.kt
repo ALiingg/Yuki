@@ -266,7 +266,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                             _uiState.update { it.copy(liveStatus = null) }
                                         }
                                         val now = android.os.SystemClock.uptimeMillis()
-                                        if (now - tk.lastFlushMs >= 36L) {
+                                        val flushMs = when (_uiState.value.settings.targetFps) {
+                                            240 -> 4L
+                                            120 -> 8L
+                                            else -> 16L
+                                        }
+                                        if (now - tk.lastFlushMs >= flushMs) {
                                             tk.lastFlushMs = now
                                             _streamingText.value = tk.contentBuilder.toString()
                                         }
@@ -874,7 +879,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     _uiState.update { it.copy(liveStatus = null) }
                                 }
                                 val now = android.os.SystemClock.uptimeMillis()
-                                if (now - lastFlushMs >= 36L) {
+                                val flushMs = when (_uiState.value.settings.targetFps) {
+                                    240 -> 4L
+                                    120 -> 8L
+                                    else -> 16L
+                                }
+                                if (now - lastFlushMs >= flushMs) {
                                     lastFlushMs = now
                                     _streamingText.value = contentBuilder.toString()
                                 }

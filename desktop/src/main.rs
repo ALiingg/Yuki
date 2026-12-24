@@ -20,11 +20,10 @@ use crate::app::YukiDesktopApp;
 use crate::theme::{detect_windows_dark_mode, sync_gpui_theme};
 
 fn main() {
-    unsafe {
-        std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
-    }
-
+    platform::enable_high_res_timer();
+    let display_hz = platform::detect_display_refresh_hz();
     let cfg = DesktopConfig::load();
+    platform::set_target_fps(cfg.effective_target_fps(display_hz));
     let dark = cfg.dark_mode.unwrap_or_else(detect_windows_dark_mode);
 
     let rt = Arc::new(

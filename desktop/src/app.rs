@@ -64,6 +64,11 @@ pub struct YukiDesktopApp {
     pub main_window: AnyWindowHandle,
     pub chat_scroll: ScrollHandle,
     pub pending_scroll_bottom_frames: u8,
+    pub visible_msg_limit: usize,
+    pub display_hz: u32,
+    pub fps_window_start: std::time::Instant,
+    pub fps_frame_count: u32,
+    pub measured_fps: u32,
     pub personas: Vec<PersonaItem>,
     pub conversations: Vec<ConversationItem>,
     pub current_conv_id: Option<String>,
@@ -207,6 +212,11 @@ impl YukiDesktopApp {
             main_window: window.window_handle(),
             chat_scroll: ScrollHandle::new(),
             pending_scroll_bottom_frames: 0,
+            visible_msg_limit: 14,
+            display_hz: crate::platform::detect_display_refresh_hz(),
+            fps_window_start: std::time::Instant::now(),
+            fps_frame_count: 0,
+            measured_fps: 0,
             personas: vec![
                 PersonaItem {
                     id: "grok".into(),
@@ -828,7 +838,7 @@ impl YukiDesktopApp {
                 }
                 if only_takeover_deltas {
                     cx.background_executor()
-                        .timer(Duration::from_millis(20))
+                        .timer(Duration::from_millis(crate::platform::frame_interval_ms()))
                         .await;
                 }
             }
@@ -851,9 +861,23 @@ impl YukiDesktopApp {
         if force || self.is_chat_near_bottom() {
             self.chat_scroll.scroll_to_bottom();
             if force {
-                self.pending_scroll_bottom_frames = 5;
+                self.pending_scroll_bottom_frames = 10;
+            } else {
+                self.pending_scroll_bottom_frames = self.pending_scroll_bottom_frames.max(2);
             }
         }
+    }
+
+    pub fn set_target_fps(&mut self, fps: u32, cx: &mut Context<Self>) {
+        self.config.target_fps = fps;
+        let _ = self.config.save();
+        let eff = self.config.effective_target_fps(self.display_hz);
+        crate::platform::set_target_fps(eff);
+        self.set_banner(
+            format!("已切换刷新率上限为 {eff} FPS（显示器原生 {}Hz）", self.display_hz),
+            false,
+            cx,
+        );
     }
 
     pub fn current_conv_key(&self) -> String {
@@ -965,6 +989,7 @@ impl YukiDesktopApp {
     pub fn select_conversation(&mut self, conv_id: String, cx: &mut Context<Self>) {
         // Never cancel active streams in other conversations when switching bots!
         self.pending_bg_messages.clear();
+        self.visible_msg_limit = 14;
         self.current_conv_id = Some(conv_id.clone());
         self.sync_chat_placeholder(cx);
         cx.notify();
@@ -1475,10 +1500,10 @@ impl YukiDesktopApp {
                 if !keep || stream_ended {
                     break;
                 }
-                // Pace pure-delta UI repaints to ~50fps so fast upstream token bursts coalesce cleanly
+                // Pace pure-delta UI repaints to the user's chosen target FPS (240/120/60)
                 if only_deltas {
                     cx.background_executor()
-                        .timer(Duration::from_millis(20))
+                        .timer(Duration::from_millis(crate::platform::frame_interval_ms()))
                         .await;
                 }
             }

@@ -13,6 +13,9 @@ pub struct DesktopConfig {
     pub persona_id: String,
     pub enable_search: bool,
     pub dark_mode: Option<bool>,
+    /// Target frame rate cap: 0 = auto (follow monitor Hz), or explicit 60 / 120 / 240.
+    #[serde(default)]
+    pub target_fps: u32,
 }
 
 impl Default for DesktopConfig {
@@ -23,11 +26,27 @@ impl Default for DesktopConfig {
             persona_id: "grok".to_string(),
             enable_search: true,
             dark_mode: None,
+            target_fps: 0,
         }
     }
 }
 
 impl DesktopConfig {
+    pub fn effective_target_fps(&self, display_hz: u32) -> u32 {
+        match self.target_fps {
+            60 | 120 | 240 => self.target_fps,
+            _ => {
+                if display_hz >= 200 {
+                    240
+                } else if display_hz >= 100 {
+                    120
+                } else {
+                    60
+                }
+            }
+        }
+    }
+
     fn config_path() -> PathBuf {
         let base = std::env::var("APPDATA")
             .map(PathBuf::from)

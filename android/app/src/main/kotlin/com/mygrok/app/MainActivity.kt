@@ -12,6 +12,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import com.mygrok.app.notify.YukiNotifier
 import com.mygrok.app.notify.YukiPollWorker
@@ -72,6 +75,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
 
         setContent {
+            val uiState by viewModel.uiState.collectAsState()
+            LaunchedEffect(uiState.settings.targetFps) {
+                applyPreferredRefreshRate(uiState.settings.targetFps)
+            }
             MyGrokTheme {
                 ChatScreen(
                     viewModel = viewModel,
@@ -83,6 +90,29 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     }
                 )
             }
+        }
+    }
+
+    private fun applyPreferredRefreshRate(targetFps: Int) {
+        runCatching {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+            val modes = disp.supportedModes
+            if (modes.isEmpty()) return
+            val desired = targetFps.toFloat()
+            val chosen = modes
+                .filter { it.refreshRate <= desired + 1f }
+                .maxByOrNull { it.refreshRate }
+                ?: modes.minByOrNull { kotlin.math.abs(it.refreshRate - desired) }
+                ?: return
+            val attrs = window.attributes
+            attrs.preferredDisplayModeId = chosen.modeId
+            attrs.preferredRefreshRate = chosen.refreshRate
+            window.attributes = attrs
         }
     }
 

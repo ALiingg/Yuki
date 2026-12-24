@@ -11,7 +11,8 @@ class SettingsStore(context: Context) {
         modelOverride = prefs.getString("model_override", "") ?: "",
         personaId = prefs.getString("persona_id", "grok") ?: "grok",
         enableSearch = prefs.getBoolean("enable_search", true),
-        autoSpeak = prefs.getBoolean("auto_speak", false)
+        autoSpeak = prefs.getBoolean("auto_speak", false),
+        targetFps = prefs.getInt("target_fps", 120)
     )
 
     fun save(settings: AppSettings) {
@@ -22,6 +23,7 @@ class SettingsStore(context: Context) {
             .putString("persona_id", settings.personaId)
             .putBoolean("enable_search", settings.enableSearch)
             .putBoolean("auto_speak", settings.autoSpeak)
+            .putInt("target_fps", settings.targetFps)
             .apply()
     }
 }

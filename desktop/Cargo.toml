@@ -1,6 +1,6 @@
 ﻿[package]
 name = "yuki-desktop"
-version = "1.0.15"
+version = "1.0.16"
 edition = "2024"
 description = "Yuki Desktop 鈥?Argus-styled Rust + GPUI Personal AI Assistant"
 
@@ -27,6 +27,7 @@ gpui-kit = "0.13.0"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Media",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",

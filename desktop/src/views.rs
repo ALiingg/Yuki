@@ -27,6 +27,15 @@ const CAPTION_BTN_H: f32 = 32.0;
 
 impl Render for YukiDesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Track live rendered frame rate for display in Settings
+        self.fps_frame_count = self.fps_frame_count.saturating_add(1);
+        let fps_elapsed = self.fps_window_start.elapsed();
+        if fps_elapsed >= Duration::from_millis(500) {
+            let secs = fps_elapsed.as_secs_f32().max(0.001);
+            self.measured_fps = ((self.fps_frame_count as f32 / secs).round() as u32).min(999);
+            self.fps_frame_count = 0;
+            self.fps_window_start = std::time::Instant::now();
+        }
         if self.pending_scroll_bottom_frames > 0 {
             self.pending_scroll_bottom_frames -= 1;
             self.chat_scroll.scroll_to_bottom();
@@ -1107,6 +1116,9 @@ impl YukiDesktopApp {
             } else {
                 None
             };
+            let total_msgs = self.messages.len();
+            let start_idx = total_msgs.saturating_sub(self.visible_msg_limit);
+            let hidden_count = start_idx;
             div()
                 .id("chat-msg-scroll")
                 .flex_1()
@@ -1123,20 +1135,50 @@ impl YukiDesktopApp {
                         .flex_col()
                         .gap_5()
                         .flex_shrink_0()
-                        .children(self.messages.iter().enumerate().map(|(idx, m)| {
-                            let is_active = cur_streaming
-                                && active_id.as_deref() == Some(m.id.as_str());
-                            render_message_row(
-                                p,
-                                idx,
-                                m,
-                                &self.image_cache,
-                                is_active,
-                                if is_active { live_status.as_deref() } else { None },
-                                active_worker_icon,
-                                &active_bot_name,
+                        .when(hidden_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(860.))
+                                    .mx_auto()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        Button::new("chat-load-older")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(format!(
+                                                "展开更早的历史消息（还有 {hidden_count} 条）"
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.visible_msg_limit =
+                                                    this.visible_msg_limit.saturating_add(24);
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
-                        }))
+                        })
+                        .children(
+                            self.messages[start_idx..]
+                                .iter()
+                                .enumerate()
+                                .map(|(offset, m)| {
+                                    let idx = start_idx + offset;
+                                    let is_active = cur_streaming
+                                        && active_id.as_deref() == Some(m.id.as_str());
+                                    render_message_row(
+                                        p,
+                                        idx,
+                                        m,
+                                        &self.image_cache,
+                                        is_active,
+                                        if is_active { live_status.as_deref() } else { None },
+                                        active_worker_icon,
+                                        &active_bot_name,
+                                    )
+                                }),
+                        )
                         .when_some(worker_live_status, |el, (icon_key, step_txt)| {
                             let bot_col = icon_color(icon_key, p.is_dark);
                             el.child(
@@ -2333,6 +2375,67 @@ impl YukiDesktopApp {
                                             .child(lbl)
                                     })),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.ink_2)
+                                            .child("客户端帧率适配 (FPS)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.accent)
+                                            .child(format!(
+                                                "显示器 {}Hz · 实时 {} FPS",
+                                                self.display_hz,
+                                                self.measured_fps.max(1)
+                                            )),
+                                    ),
+                            )
+                            .child({
+                                let fps_opts: [(u32, &str); 4] = [
+                                    (0, "自动（跟随屏幕）"),
+                                    (240, "240 FPS"),
+                                    (120, "120 FPS"),
+                                    (60, "60 FPS"),
+                                ];
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .children(fps_opts.iter().enumerate().map(|(i, &(val, lbl))| {
+                                        let active = self.config.target_fps == val;
+                                        div()
+                                            .id(("fps-pill", i))
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(7.))
+                                            .cursor_pointer()
+                                            .bg(if active { p.accent_soft } else { p.layer })
+                                            .border_1()
+                                            .border_color(if active {
+                                                Hsla::from(p.accent)
+                                            } else {
+                                                p.border
+                                            })
+                                            .text_size(px(12.))
+                                            .text_color(if active { p.accent } else { p.ink_2 })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_target_fps(val, cx);
+                                            }))
+                                            .child(lbl)
+                                    }))
+                            }),
                     )
                     .child(
                         div()
