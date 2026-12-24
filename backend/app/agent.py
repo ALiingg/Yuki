@@ -10,6 +10,7 @@ from app.automemory import schedule_auto_memory
 from app.config import settings
 from app.db import Database
 from app.personas import get_persona
+from app.reasoning import choose_reasoning_effort
 from app.subagents import launch_subagent_task
 from app.tools import execute_tool, get_tool_definitions
 from app.workspace import workspace
@@ -176,16 +177,24 @@ async def stream_chat_turn(
         if user_img_data_url
         else (model_override or cfg["default_model"])
     )
-    effort = (
+    configured_effort = (
         reasoning_effort_override
         if reasoning_effort_override is not None
         else cfg["reasoning_effort"]
+    )
+    effort, effort_label = choose_reasoning_effort(
+        user_message=user_message,
+        has_image=bool(user_img_data_url),
+        configured=configured_effort,
     )
     tools = get_tool_definitions(enable_search=enable_search, database=database)
 
     final_text_parts: list[str] = []
     generated_image_url: str | None = None
     tool_events_log: list[str] = []
+
+    if effort_label:
+        yield _sse("status", {"text": effort_label})
 
     try:
         for _ in range(4):
@@ -265,6 +274,7 @@ async def stream_chat_turn(
                         title=d_args.get("title") or "后台任务",
                         goal=d_args.get("goal") or user_message,
                         model_override=None,
+                        effort_override=d_args.get("effort"),
                     )
                     yield _sse("task_started", {"task": task})
                     result_str = json.dumps(

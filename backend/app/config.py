@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     subagent_reasoning_effort: str = "low"
     vision_model: str = ""
     image_model: str = "dall-e-3"
-    reasoning_effort: str = "low"
+    reasoning_effort: str = "auto"
     stt_model: str = "whisper-1"
     tts_model: str = "tts-1"
     tts_voice: str = "alloy"

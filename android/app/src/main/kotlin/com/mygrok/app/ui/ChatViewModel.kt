@@ -74,6 +74,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private var streamJob: Job? = null
     private var eventStreamJob: Job? = null
+    private val pendingBgMessages = mutableListOf<MessageItem>()
     var voiceModeActive: Boolean = false
 
     init {
@@ -159,13 +160,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     val shouldAppend = reportMsg != null &&
                                         (s.currentConversationId == null || s.currentConversationId == ev.task.conversationId) &&
                                         s.messages.none { it.id == reportMsg.id }
+                                    val nextMsgs = if (shouldAppend && reportMsg != null) {
+                                        if (s.isStreaming) {
+                                            if (pendingBgMessages.none { it.id == reportMsg.id }) {
+                                                pendingBgMessages.add(reportMsg)
+                                            }
+                                            s.messages
+                                        } else {
+                                            s.messages + reportMsg
+                                        }
+                                    } else {
+                                        s.messages
+                                    }
                                     val speak = if (voiceModeActive || s.settings.autoSpeak) {
                                         ev.spokenSummary.ifBlank { "后台任务「${ev.task.title}」已完成。" }
                                     } else {
                                         s.pendingSpokenText
                                     }
                                     s.copy(
-                                        messages = if (shouldAppend) s.messages + reportMsg!! else s.messages,
+                                        messages = nextMsgs,
                                         subagentToast = "已完成：${ev.task.title}（点此查看）",
                                         pendingSpokenText = speak
                                     )
@@ -417,14 +430,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 s.messages
             }
+            val flushed = flushPendingBgMessagesLocked(s.currentConversationId, updatedMessages)
             s.copy(
                 isStreaming = false,
                 streamingMessageId = null,
                 liveStatus = null,
-                messages = updatedMessages
+                messages = flushed
             )
         }
         _streamingText.value = ""
+    }
+
+    private fun flushPendingBgMessagesLocked(
+        convId: String?,
+        base: List<MessageItem>
+    ): List<MessageItem> {
+        if (pendingBgMessages.isEmpty()) return base
+        val toAdd = pendingBgMessages.filter { m ->
+            (convId == null || m.conversationId.isBlank() || m.conversationId == convId) &&
+                base.none { it.id == m.id }
+        }
+        pendingBgMessages.clear()
+        return if (toAdd.isEmpty()) base else base + toAdd
     }
 
     fun sendMessage(overridePrompt: String? = null) {
@@ -532,25 +559,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             _streamingText.value = finalText
                             _uiState.update { s ->
+                                val updated = s.messages.map { m ->
+                                    if (m.id == assistantLocalId) {
+                                        m.copy(
+                                            conversationId = ev.message?.conversationId ?: m.conversationId,
+                                            content = finalText,
+                                            imageUrl = finalImage,
+                                            toolEvents = finalTools,
+                                            createdAt = ev.message?.createdAt ?: m.createdAt
+                                        )
+                                    } else {
+                                        m
+                                    }
+                                }
                                 s.copy(
                                     isStreaming = false,
                                     streamingMessageId = null,
                                     liveStatus = null,
                                     pendingSpokenText = if (voiceModeActive || s.settings.autoSpeak) finalText else s.pendingSpokenText,
                                     // Keep the exact same local id so LazyColumn never destroys/flashes the bubble
-                                    messages = s.messages.map { m ->
-                                        if (m.id == assistantLocalId) {
-                                            m.copy(
-                                                conversationId = ev.message?.conversationId ?: m.conversationId,
-                                                content = finalText,
-                                                imageUrl = finalImage,
-                                                toolEvents = finalTools,
-                                                createdAt = ev.message?.createdAt ?: m.createdAt
-                                            )
-                                        } else {
-                                            m
-                                        }
-                                    }
+                                    messages = flushPendingBgMessagesLocked(s.currentConversationId, updated)
                                 )
                             }
                             _streamingText.value = ""
@@ -559,16 +587,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         is StreamEvent.Error -> {
                             val partial = contentBuilder.toString()
                             _uiState.update { s ->
+                                val base = if (partial.isNotEmpty()) {
+                                    s.messages.map { m -> if (m.id == assistantLocalId) m.copy(content = partial) else m }
+                                } else {
+                                    s.messages
+                                }
                                 s.copy(
                                     isStreaming = false,
                                     streamingMessageId = null,
                                     liveStatus = null,
                                     errorBanner = ev.message,
-                                    messages = if (partial.isNotEmpty()) {
-                                        s.messages.map { m -> if (m.id == assistantLocalId) m.copy(content = partial) else m }
-                                    } else {
-                                        s.messages
-                                    }
+                                    messages = flushPendingBgMessagesLocked(s.currentConversationId, base)
                                 )
                             }
                             _streamingText.value = ""
@@ -578,16 +607,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { err ->
                 val partial = contentBuilder.toString()
                 _uiState.update { s ->
+                    val base = if (partial.isNotEmpty()) {
+                        s.messages.map { m -> if (m.id == assistantLocalId) m.copy(content = partial) else m }
+                    } else {
+                        s.messages
+                    }
                     s.copy(
                         isStreaming = false,
                         streamingMessageId = null,
                         liveStatus = null,
                         errorBanner = "请求中断: ${err.message}",
-                        messages = if (partial.isNotEmpty()) {
-                            s.messages.map { m -> if (m.id == assistantLocalId) m.copy(content = partial) else m }
-                        } else {
-                            s.messages
-                        }
+                        messages = flushPendingBgMessagesLocked(s.currentConversationId, base)
                     )
                 }
                 _streamingText.value = ""

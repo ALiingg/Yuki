@@ -31,6 +31,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "properties": {
                     "title": {"type": "string", "description": "简短的任务标题（4-12字），用于显示在手机顶部灵动岛"},
                     "goal": {"type": "string", "description": "给后台子智能体的完整、清晰的任务目标与要求"},
+                    "effort": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "description": "可选子智能体思考等级：常规执行/巡检/续期/搜资料填 low（默认），复杂多源交叉调研可升至 medium",
+                        "default": "low",
+                    },
                 },
                 "required": ["title", "goal"],
             },

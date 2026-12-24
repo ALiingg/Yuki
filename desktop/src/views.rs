@@ -870,23 +870,29 @@ impl YukiDesktopApp {
                 .min_h_0()
                 .w_full()
                 .overflow_y_scroll()
+                .track_scroll(&self.chat_scroll)
                 .px_8()
                 .py_5()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .children(self.messages.iter().enumerate().map(|(idx, m)| {
-                    let is_active = self.is_streaming
-                        && active_id.as_deref() == Some(m.id.as_str());
-                    render_message_row(
-                        p,
-                        idx,
-                        m,
-                        &self.image_cache,
-                        is_active,
-                        if is_active { live_status.as_deref() } else { None },
-                    )
-                }))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_5()
+                        .flex_shrink_0()
+                        .children(self.messages.iter().enumerate().map(|(idx, m)| {
+                            let is_active = self.is_streaming
+                                && active_id.as_deref() == Some(m.id.as_str());
+                            render_message_row(
+                                p,
+                                idx,
+                                m,
+                                &self.image_cache,
+                                is_active,
+                                if is_active { live_status.as_deref() } else { None },
+                            )
+                        })),
+                )
                 .into_any_element()
         };
 
@@ -1639,7 +1645,8 @@ impl YukiDesktopApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let efforts = [
-            ("low", "low（低思考 · 推荐）"),
+            ("auto", "auto（自适应 · 推荐）"),
+            ("low", "low（低思考）"),
             ("medium", "medium（中等）"),
             ("high", "high（深度）"),
             ("none", "关闭"),
@@ -1983,6 +1990,7 @@ fn render_message_row(
             .w_full()
             .max_w(px(860.))
             .mx_auto()
+            .flex_shrink_0()
             .flex()
             .justify_end()
             .child(
@@ -2084,6 +2092,7 @@ fn render_message_row(
         .w_full()
         .max_w(px(860.))
         .mx_auto()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .items_start();

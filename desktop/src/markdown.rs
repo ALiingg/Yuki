@@ -219,7 +219,7 @@ pub fn render_markdown(p: &ArgusPalette, msg_idx: usize, raw: &str) -> impl Into
         }
     }
 
-    div().w_full().flex().flex_col().gap_2p5().children(els)
+    div().w_full().flex_shrink_0().flex().flex_col().gap_2p5().children(els)
 }
 
 fn render_table(

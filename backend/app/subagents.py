@@ -88,6 +88,7 @@ async def _run_subagent_worker(
     title: str,
     goal: str,
     model_override: str | None = None,
+    effort_override: str | None = None,
 ) -> None:
     cfg = database.effective_config()
     oai = AsyncOpenAI(
@@ -96,10 +97,13 @@ async def _run_subagent_worker(
     )
     model = model_override or cfg.get("subagent_model") or cfg["default_model"]
     effort = (
-        cfg.get("subagent_reasoning_effort")
+        effort_override
+        or cfg.get("subagent_reasoning_effort")
         or cfg.get("reasoning_effort")
         or "low"
     ).strip().lower()
+    if effort == "auto":
+        effort = "low"
     tools = get_tool_definitions(
         enable_search=True, include_delegate=False, database=database
     )
@@ -263,6 +267,7 @@ def launch_subagent_task(
     title: str,
     goal: str,
     model_override: str | None = None,
+    effort_override: str | None = None,
 ) -> dict[str, Any]:
     task = database.create_subagent_task(
         conversation_id=conversation_id,
@@ -278,6 +283,7 @@ def launch_subagent_task(
             title=title,
             goal=goal,
             model_override=model_override,
+            effort_override=effort_override,
         )
     )
     return task

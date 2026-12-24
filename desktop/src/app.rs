@@ -49,6 +49,7 @@ pub struct YukiDesktopApp {
 
     // Chat state
     pub main_window: AnyWindowHandle,
+    pub chat_scroll: ScrollHandle,
     pub personas: Vec<PersonaItem>,
     pub conversations: Vec<ConversationItem>,
     pub current_conv_id: Option<String>,
@@ -57,6 +58,7 @@ pub struct YukiDesktopApp {
     pub streaming_msg_id: Option<String>,
     pub stream_gen: u64,
     pub active_stream_handle: Option<tokio::task::JoinHandle<()>>,
+    pub pending_bg_messages: Vec<MessageItem>,
     pub live_status: Option<String>,
     pub chat_input: Entity<InputState>,
     pub _chat_input_sub: Subscription,
@@ -176,6 +178,7 @@ impl YukiDesktopApp {
             },
             banner: None,
             main_window: window.window_handle(),
+            chat_scroll: ScrollHandle::new(),
             personas: vec![
                 PersonaItem {
                     id: "grok".into(),
@@ -200,6 +203,7 @@ impl YukiDesktopApp {
             streaming_msg_id: None,
             stream_gen: 0,
             active_stream_handle: None,
+            pending_bg_messages: Vec::new(),
             live_status: None,
             chat_input,
             _chat_input_sub: chat_input_sub,
@@ -517,9 +521,8 @@ impl YukiDesktopApp {
                                 if let Some(msg) = message {
                                     let same = app.current_conv_id.is_none()
                                         || app.current_conv_id.as_deref() == Some(cid.as_str());
-                                    if same && !app.messages.iter().any(|m| m.id == msg.id) {
-                                        app.messages.push(msg);
-                                        app.ensure_message_images_loaded(cx);
+                                    if same {
+                                        app.push_or_defer_bg_message(msg, cx);
                                     }
                                 }
                                 app.refresh_conversations(cx);
@@ -541,13 +544,13 @@ impl YukiDesktopApp {
                                     let same = app.current_conv_id.is_none()
                                         || app.current_conv_id.as_deref()
                                             == Some(conversation_id.as_str());
-                                    if same && !app.messages.iter().any(|m| m.id == msg.id) {
+                                    if same {
                                         if app.current_conv_id.is_none()
                                             && !conversation_id.is_empty()
                                         {
                                             app.current_conv_id = Some(conversation_id);
                                         }
-                                        app.messages.push(msg);
+                                        app.push_or_defer_bg_message(msg, cx);
                                     }
                                 }
                                 app.refresh_conversations(cx);
@@ -570,22 +573,36 @@ impl YukiDesktopApp {
         self.tasks.insert(0, task);
     }
 
+    fn is_chat_near_bottom(&self) -> bool {
+        let max_y: f32 = self.chat_scroll.max_offset().y.into();
+        let cur_y: f32 = (-self.chat_scroll.offset().y).into();
+        max_y <= 1.0 || (max_y - cur_y) <= 110.0
+    }
+
+    pub fn scroll_chat_to_bottom(&self, force: bool) {
+        if force || self.is_chat_near_bottom() {
+            self.chat_scroll.scroll_to_bottom();
+        }
+    }
+
     // ── Chat Actions ────────────────────────────────────────────────────────
 
     pub fn start_new_chat(&mut self, cx: &mut Context<Self>) {
+        if self.is_streaming {
+            self.interrupt_stream(cx);
+        }
+        self.pending_bg_messages.clear();
         self.current_conv_id = None;
         self.messages.clear();
-        self.is_streaming = false;
-        self.streaming_msg_id = None;
-        self.live_status = None;
         cx.notify();
     }
 
     pub fn select_conversation(&mut self, conv_id: String, cx: &mut Context<Self>) {
+        if self.is_streaming {
+            self.interrupt_stream(cx);
+        }
+        self.pending_bg_messages.clear();
         self.current_conv_id = Some(conv_id.clone());
-        self.is_streaming = false;
-        self.streaming_msg_id = None;
-        self.live_status = None;
         cx.notify();
 
         let client = self.client.clone();
@@ -600,6 +617,7 @@ impl YukiDesktopApp {
                 let _ = this.update(cx, |app, cx| {
                     app.messages = msgs;
                     app.ensure_message_images_loaded(cx);
+                    app.scroll_chat_to_bottom(true);
                     cx.notify();
                 });
             }
@@ -650,6 +668,42 @@ impl YukiDesktopApp {
         .detach();
     }
 
+    fn push_or_defer_bg_message(&mut self, msg: MessageItem, cx: &mut Context<Self>) {
+        if self.messages.iter().any(|m| m.id == msg.id)
+            || self.pending_bg_messages.iter().any(|m| m.id == msg.id)
+        {
+            return;
+        }
+        if self.is_streaming {
+            self.pending_bg_messages.push(msg);
+        } else {
+            self.messages.push(msg);
+            self.ensure_message_images_loaded(cx);
+            self.scroll_chat_to_bottom(false);
+        }
+    }
+
+    fn flush_pending_bg_messages(&mut self, cx: &mut Context<Self>) {
+        if self.pending_bg_messages.is_empty() {
+            return;
+        }
+        let queued = std::mem::take(&mut self.pending_bg_messages);
+        let mut added = false;
+        for msg in queued {
+            let same = self.current_conv_id.is_none()
+                || msg.conversation_id.is_empty()
+                || self.current_conv_id.as_deref() == Some(msg.conversation_id.as_str());
+            if same && !self.messages.iter().any(|m| m.id == msg.id) {
+                self.messages.push(msg);
+                added = true;
+            }
+        }
+        if added {
+            self.ensure_message_images_loaded(cx);
+            self.scroll_chat_to_bottom(false);
+        }
+    }
+
     pub fn interrupt_stream(&mut self, cx: &mut Context<Self>) {
         self.stream_gen = self.stream_gen.wrapping_add(1);
         if let Some(handle) = self.active_stream_handle.take() {
@@ -665,6 +719,7 @@ impl YukiDesktopApp {
         }
         self.is_streaming = false;
         self.live_status = None;
+        self.flush_pending_bg_messages(cx);
         cx.notify();
     }
 
@@ -741,6 +796,7 @@ impl YukiDesktopApp {
         self.is_streaming = true;
         self.streaming_msg_id = Some(ai_id.clone());
         self.live_status = Some("Yuki 正在思考…".into());
+        self.scroll_chat_to_bottom(true);
         cx.notify();
 
         let client = self.client.clone();
@@ -770,18 +826,21 @@ impl YukiDesktopApp {
                                 if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
                                     m.tool_events.push(s);
                                 }
+                                app.scroll_chat_to_bottom(false);
                             }
                             ChatStreamEvent::Delta(chunk) => {
                                 app.live_status = None;
                                 if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
                                     m.content.push_str(&chunk);
                                 }
+                                app.scroll_chat_to_bottom(false);
                             }
                             ChatStreamEvent::Image { url } => {
                                 if let Some(m) = app.messages.iter_mut().find(|m| m.id == ai_id) {
                                     m.image_url = Some(url);
                                 }
                                 app.ensure_message_images_loaded(cx);
+                                app.scroll_chat_to_bottom(false);
                             }
                             ChatStreamEvent::TaskStarted(t) => {
                                 app.upsert_task(t);
@@ -806,6 +865,8 @@ impl YukiDesktopApp {
                                     }
                                     app.ensure_message_images_loaded(cx);
                                 }
+                                app.flush_pending_bg_messages(cx);
+                                app.scroll_chat_to_bottom(false);
                                 app.refresh_conversations(cx);
                                 cx.notify();
                                 return false;
@@ -815,6 +876,7 @@ impl YukiDesktopApp {
                                 app.streaming_msg_id = None;
                                 app.active_stream_handle = None;
                                 app.live_status = None;
+                                app.flush_pending_bg_messages(cx);
                                 app.set_banner(format!("对话出错：{err}"), true, cx);
                                 return false;
                             }
@@ -833,6 +895,7 @@ impl YukiDesktopApp {
                     app.streaming_msg_id = None;
                     app.active_stream_handle = None;
                     app.live_status = None;
+                    app.flush_pending_bg_messages(cx);
                     cx.notify();
                 }
             });

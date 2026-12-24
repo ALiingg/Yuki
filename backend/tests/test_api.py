@@ -25,7 +25,7 @@ def test_health_admin_and_personas():
         r = client.get("/health")
         assert r.status_code == 200
         assert r.json()["status"] == "ok"
-        assert r.json()["reasoning_effort"] == "low"
+        assert r.json()["reasoning_effort"] == "auto"
 
         admin = client.get("/admin")
         assert admin.status_code == 200
@@ -33,7 +33,8 @@ def test_health_admin_and_personas():
 
         ov = client.get("/api/admin/overview")
         assert ov.status_code == 200
-        assert ov.json()["config"]["reasoning_effort"] == "low"
+        assert ov.json()["config"]["reasoning_effort"] == "auto"
+        assert ov.json()["config"]["subagent_model"] == "gpt-6.2-sol"
 
         upd = client.put("/api/admin/settings", json={"reasoning_effort": "medium"})
         assert upd.status_code == 200
@@ -200,3 +201,22 @@ def test_senmaas_cred_status_never_leaks_secrets():
         else:
             os.environ["YUKI_SSH_DIR"] = prev_ssh
         os.remove(path)
+
+
+def test_auto_reasoning_effort_router():
+    from app.reasoning import choose_reasoning_effort
+
+    e_low, _ = choose_reasoning_effort("好的", configured="auto")
+    assert e_low == "low"
+
+    e_exec, _ = choose_reasoning_effort("帮我续期一下 SenMaaS 凭证", configured="auto")
+    assert e_exec == "low"
+
+    e_med, _ = choose_reasoning_effort("帮我排查一下这个 SQL 为什么慢查询很严重，怎么建索引优化", configured="auto")
+    assert e_med == "medium"
+
+    e_high, _ = choose_reasoning_effort("帮我深度分析一下这个微服务架构设计和分布式事务权衡方案", configured="auto")
+    assert e_high == "high"
+
+    e_fixed, _ = choose_reasoning_effort("好的", configured="high")
+    assert e_fixed == "high"

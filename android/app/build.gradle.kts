@@ -21,8 +21,8 @@ android {
     applicationId = "com.mygrok.app"
     minSdk = 26
     targetSdk = 35
-    versionCode = 10001
-    versionName = "1.0.1"
+    versionCode = 10002
+    versionName = "1.0.2"
   }
 
   signingConfigs {
@@ -97,4 +97,5 @@ dependencies {
   androidTestImplementation(libs.androidx.test.runner)
   androidTestImplementation(libs.androidx.test.espresso.core)
 }
+
 
