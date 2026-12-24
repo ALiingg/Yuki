@@ -220,10 +220,18 @@ class Database:
                 ("session_id", "ALTER TABLE conversations ADD COLUMN session_id TEXT NOT NULL DEFAULT ''"),
                 ("project_id", "ALTER TABLE conversations ADD COLUMN project_id TEXT NOT NULL DEFAULT 'general'"),
                 ("model_override", "ALTER TABLE conversations ADD COLUMN model_override TEXT NOT NULL DEFAULT ''"),
+                ("codex_thread_id", "ALTER TABLE conversations ADD COLUMN codex_thread_id TEXT NOT NULL DEFAULT ''"),
             ]
             for col_name, ddl in conv_migrations:
                 if col_name not in conv_cols:
                     conn.execute(ddl)
+
+            sess_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(subagent_sessions)").fetchall()
+            }
+            if "codex_thread_id" not in sess_cols:
+                conn.execute("ALTER TABLE subagent_sessions ADD COLUMN codex_thread_id TEXT NOT NULL DEFAULT ''")
 
             # Ensure pinned Master Bot "Yuki" always exists
             master = conn.execute(
@@ -265,6 +273,8 @@ class Database:
         ov = self.get_runtime_settings()
         return {
             "default_model": ov.get("default_model") or settings.default_model,
+            "engine_mode": (ov.get("engine_mode") or "codex").strip().lower(),
+            "codex_model": ov.get("codex_model") or "",
             "subagent_model": ov.get("subagent_model") or settings.subagent_model,
             "subagent_reasoning_effort": ov.get(
                 "subagent_reasoning_effort", settings.subagent_reasoning_effort
@@ -1188,6 +1198,20 @@ class Database:
                 "SELECT * FROM project_blackboards ORDER BY updated_at DESC LIMIT 30"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def set_conversation_codex_thread(self, conv_id: str, thread_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE conversations SET codex_thread_id = ? WHERE id = ?",
+                ((thread_id or "").strip(), conv_id),
+            )
+
+    def set_session_codex_thread(self, session_id: str, thread_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE subagent_sessions SET codex_thread_id = ? WHERE id = ?",
+                ((thread_id or "").strip(), session_id),
+            )
 
     def delete_subagent_task(self, task_id: str) -> bool:
         with self.connect() as conn:

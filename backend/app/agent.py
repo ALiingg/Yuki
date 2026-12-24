@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from openai import AsyncOpenAI, BadRequestError
 
 from app.automemory import schedule_auto_memory
+from app.codex_runtime import get_codex_status, stream_codex_turn
 from app.config import settings
 from app.db import Database
 from app.personas import get_persona
@@ -273,6 +274,87 @@ async def stream_chat_turn(
 
     if effort_label:
         yield _sse("status", {"text": effort_label})
+
+    # Native Codex App-Server Runtime (OpenClaw-style direct integration)
+    if cfg.get("engine_mode", "codex") == "codex" and get_codex_status().get("logged_in"):
+        existing_tid = (conv.get("codex_thread_id") or "").strip()
+        codex_prompt = user_message + attachment_llm_context
+        if not existing_tid and len(history) > 1:
+            prior_lines = []
+            for hm in history[-9:-1]:
+                role_lbl = "用户" if hm["role"] == "user" else bot_display_name
+                prior_lines.append(f"[{role_lbl}] {hm['content'][:600]}")
+            if prior_lines:
+                codex_prompt = (
+                    "【前序历史对话上下文（仅用于衔接）】\n"
+                    + "\n".join(prior_lines)
+                    + "\n\n【用户最新消息】\n"
+                    + codex_prompt
+                )
+        codex_model_override = (cfg.get("codex_model") or "").strip() or None
+        codex_dev_instructions = (
+            system_content
+            + "\n\n【Codex 原生运行环境提示】你当前正运行在 10400 的原生 Codex 引擎中，可直接调用原生终端/文件/联网工具，"
+            "同时也已挂载 `yuki_swarm` MCP 服务器（含 delegate_task / create_bot / message_peer / handoff_task / "
+            "blackboard_read / blackboard_update / save_memory / search_memory / senmaas_* 等工具）。"
+        )
+        try:
+            async for cev in stream_codex_turn(
+                prompt=codex_prompt,
+                developer_instructions=codex_dev_instructions,
+                thread_id=existing_tid or None,
+                model=codex_model_override,
+                effort=effort,
+                cwd="/app/project",
+                image_data_url=user_img_data_url,
+                conversation_id=conversation_id,
+                sender_name=bot_display_name,
+                sender_session_id=conv.get("session_id") or "",
+                project_id=conv.get("project_id") or "general",
+            ):
+                ctype = cev.get("type")
+                if ctype == "thread" and cev.get("thread_id"):
+                    database.set_conversation_codex_thread(conversation_id, cev["thread_id"])
+                elif ctype == "status" and cev.get("text"):
+                    tool_events_log.append(cev["text"])
+                    yield _sse("status", {"text": cev["text"]})
+                elif ctype == "delta" and cev.get("text"):
+                    final_text_parts.append(cev["text"])
+                    yield _sse("delta", {"text": cev["text"]})
+                elif ctype == "error":
+                    yield _sse("error", {"message": cev.get("message") or "Codex 执行失败"})
+                    return
+                elif ctype == "done":
+                    if cev.get("thread_id"):
+                        database.set_conversation_codex_thread(conversation_id, cev["thread_id"])
+                    if not final_text_parts and cev.get("text"):
+                        final_text_parts.append(cev["text"])
+                        yield _sse("delta", {"text": cev["text"]})
+
+            assistant_text = "".join(final_text_parts).strip()
+            saved = database.add_message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=assistant_text,
+                image_url=generated_image_url,
+                tool_events=tool_events_log,
+                message_id=message_id,
+            )
+            if is_worker_bot and conv.get("session_id"):
+                wsid = conv["session_id"]
+                s_obj = database.get_or_create_subagent_session(
+                    wsid, conv.get("project_id") or "general", conv["title"]
+                )
+                hist = list(s_obj.get("history") or [])
+                hist.append({"role": "user", "content": user_message[:1500]})
+                hist.append({"role": "assistant", "content": assistant_text[:3000]})
+                database.update_subagent_session(wsid, history=hist[-12:], inc_turn=True)
+            schedule_auto_memory(database, user_message, assistant_text)
+            yield _sse("done", {"message": saved})
+            return
+        except Exception as exc:
+            yield _sse("error", {"message": str(exc)})
+            return
 
     try:
         while True:

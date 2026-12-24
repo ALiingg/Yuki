@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from openai import AsyncOpenAI, BadRequestError
 
+from app.codex_runtime import get_codex_status, stream_codex_turn
 from app.config import settings
 from app.db import Database
 from app.personas import get_persona
@@ -643,7 +644,102 @@ async def _run_subagent_worker(
             last_call_sig = ""
             same_sig_streak = 0
             rework_count = 0
-            while True:
+            use_codex = cfg.get("engine_mode", "codex") == "codex" and get_codex_status().get("logged_in")
+
+            if use_codex:
+                codex_tid = (sess.get("codex_thread_id") or "").strip()
+                codex_model = (cfg.get("codex_model") or "").strip() or None
+                cur_prompt = user_turn_text
+                while True:
+                    live_msgs = _LIVE_INBOX.pop(session_id, [])
+                    if live_msgs:
+                        cur_prompt += "\n\n【主脑 / 队友实时追加指令】\n" + "\n".join(f"- {m}" for m in live_msgs)
+                    turn_parts: list[str] = []
+                    codex_err: str | None = None
+                    async for cev in stream_codex_turn(
+                        prompt=cur_prompt,
+                        developer_instructions=system_prompt,
+                        thread_id=codex_tid or None,
+                        model=codex_model,
+                        effort=effort,
+                        cwd="/app/project",
+                        conversation_id=conversation_id,
+                        sender_name=my_bot_name,
+                        sender_session_id=session_id,
+                        project_id=project_id,
+                    ):
+                        ctype = cev.get("type")
+                        if ctype == "thread" and cev.get("thread_id"):
+                            codex_tid = cev["thread_id"]
+                            database.set_session_codex_thread(session_id, codex_tid)
+                            database.set_conversation_codex_thread(bot_conv_id, codex_tid)
+                        elif ctype == "status" and cev.get("text"):
+                            tool_log.append(cev["text"])
+                            upd_c = database.update_subagent_task(
+                                task_id,
+                                progress_text=cev["text"],
+                                steps=tool_log[-40:],
+                            )
+                            if upd_c:
+                                event_bus.publish("task_update", {"task": upd_c})
+                        elif ctype == "delta" and cev.get("text"):
+                            turn_parts.append(cev["text"])
+                        elif ctype == "error":
+                            codex_err = cev.get("message") or "Codex 子智能体执行错误"
+                        elif ctype == "done":
+                            if cev.get("thread_id"):
+                                codex_tid = cev["thread_id"]
+                                database.set_session_codex_thread(session_id, codex_tid)
+                                database.set_conversation_codex_thread(bot_conv_id, codex_tid)
+                            if not turn_parts and cev.get("text"):
+                                turn_parts.append(cev["text"])
+                    if codex_err and not turn_parts:
+                        raise RuntimeError(codex_err)
+                    final_answer = "".join(turn_parts).strip()
+                    if _LIVE_INBOX.get(session_id):
+                        cur_prompt = "【继续处理新收到的实时追加指令】"
+                        continue
+                    if rework_count < 2 and (acceptance_criteria.strip() or tool_log):
+                        verify_step = "Verifying evidence against acceptance criteria…"
+                        upd_v = database.update_subagent_task(
+                            task_id, progress_text=verify_step, steps=tool_log[-40:] + [verify_step]
+                        )
+                        if upd_v:
+                            event_bus.publish("task_update", {"task": upd_v})
+                        verdict = await _verify_subagent_result(
+                            oai=oai,
+                            model=cfg["default_model"],
+                            title=title,
+                            goal=goal,
+                            acceptance_criteria=acceptance_criteria,
+                            final_answer=final_answer,
+                            tool_log=tool_log,
+                        )
+                        if not verdict.get("passed", True):
+                            rework_count += 1
+                            missing_txt = verdict.get("missing") or "缺少可验证证据"
+                            rework_ins = verdict.get("rework_instruction") or "请立即补充核查并提供真实命令输出或回执证据。"
+                            tool_log.append(f"Verified ✗ {missing_txt} → 自动打回重做（第 {rework_count} 次）")
+                            upd_r = database.update_subagent_task(
+                                task_id,
+                                progress_text=f"验收未通过，自动打回重做（第 {rework_count} 次）：{missing_txt}",
+                                steps=tool_log[-40:],
+                                rework_count=rework_count,
+                            )
+                            if upd_r:
+                                event_bus.publish("task_update", {"task": upd_r})
+                            cur_prompt = (
+                                f"【主脑 Yuki 自动验收打回 · 第 {rework_count} 次】\n"
+                                f"未达标原因：{missing_txt}\n"
+                                f"请立刻补做并给出真实证据：{rework_ins}"
+                            )
+                            continue
+                        tool_log.append("Verified ✓ 通过主脑验收")
+                        upd_ok = database.update_subagent_task(task_id, steps=tool_log[-40:])
+                        if upd_ok:
+                            event_bus.publish("task_update", {"task": upd_ok})
+                    break
+            while not use_codex:
                 # Drain any live steering messages sent mid-execution
                 live_msgs = _LIVE_INBOX.pop(session_id, [])
                 if live_msgs:
@@ -865,7 +961,7 @@ async def _run_subagent_worker(
 
             # If we hit the round cap while still calling tools, force a final
             # no-tool synthesis call so real tool evidence is NEVER lost.
-            if ended_with_tool_calls or not final_answer:
+            if (not use_codex) and (ended_with_tool_calls or not final_answer):
                 upd = database.update_subagent_task(
                     task_id, progress_text=f"[{session_id}] 正在整理工具证据并输出最终报告…"
                 )
@@ -1022,44 +1118,78 @@ async def _run_subagent_worker(
                     f"- 已归档路径：{report_path}\n\n"
                     f"【子智能体执行回报】\n{final_answer}"
                 )
-                brain_kwargs: dict[str, Any] = {
-                    "model": brain_model,
-                    "messages": [
-                        {"role": "system", "content": takeover_prompt},
-                        {"role": "user", "content": takeover_user},
-                    ],
-                    "stream": True,
-                }
-                if brain_effort and brain_effort not in ("none", "off", "disabled"):
-                    try:
-                        brain_stream = await oai.chat.completions.create(
-                            **brain_kwargs, reasoning_effort=brain_effort
-                        )
-                    except BadRequestError:
-                        brain_stream = await oai.chat.completions.create(**brain_kwargs)
-                else:
-                    brain_stream = await oai.chat.completions.create(**brain_kwargs)
-
                 takeover_parts: list[str] = []
                 sent_header = False
-                async for ch in brain_stream:
-                    if not ch.choices:
-                        continue
-                    delta = getattr(ch.choices[0].delta, "content", None) or ""
-                    if not delta:
-                        continue
-                    takeover_parts.append(delta)
-                    if can_stream_takeover:
-                        chunk_out = (header_prefix + delta) if not sent_header else delta
-                        sent_header = True
-                        event_bus.publish(
-                            "takeover_delta",
-                            {
-                                "conversation_id": conversation_id,
-                                "message_id": takeover_msg_id,
-                                "delta": chunk_out,
-                            },
-                        )
+                if use_codex:
+                    master_tid = ((conv or {}).get("codex_thread_id") or "").strip() or None
+                    codex_model_tk = (cfg.get("codex_model") or "").strip() or None
+                    async for cev in stream_codex_turn(
+                        prompt=takeover_user,
+                        developer_instructions=takeover_prompt,
+                        thread_id=master_tid,
+                        model=codex_model_tk,
+                        effort=brain_effort,
+                        cwd="/app/project",
+                        conversation_id=conversation_id,
+                        sender_name="Yuki",
+                        project_id=project_id,
+                    ):
+                        ctype = cev.get("type")
+                        if ctype == "thread" and cev.get("thread_id") and conversation_id:
+                            database.set_conversation_codex_thread(conversation_id, cev["thread_id"])
+                        elif ctype == "delta" and cev.get("text"):
+                            delta = cev["text"]
+                            takeover_parts.append(delta)
+                            if can_stream_takeover:
+                                chunk_out = (header_prefix + delta) if not sent_header else delta
+                                sent_header = True
+                                event_bus.publish(
+                                    "takeover_delta",
+                                    {
+                                        "conversation_id": conversation_id,
+                                        "message_id": takeover_msg_id,
+                                        "delta": chunk_out,
+                                    },
+                                )
+                        elif ctype == "done" and cev.get("thread_id") and conversation_id:
+                            database.set_conversation_codex_thread(conversation_id, cev["thread_id"])
+                else:
+                    brain_kwargs: dict[str, Any] = {
+                        "model": brain_model,
+                        "messages": [
+                            {"role": "system", "content": takeover_prompt},
+                            {"role": "user", "content": takeover_user},
+                        ],
+                        "stream": True,
+                    }
+                    if brain_effort and brain_effort not in ("none", "off", "disabled"):
+                        try:
+                            brain_stream = await oai.chat.completions.create(
+                                **brain_kwargs, reasoning_effort=brain_effort
+                            )
+                        except BadRequestError:
+                            brain_stream = await oai.chat.completions.create(**brain_kwargs)
+                    else:
+                        brain_stream = await oai.chat.completions.create(**brain_kwargs)
+
+                    async for ch in brain_stream:
+                        if not ch.choices:
+                            continue
+                        delta = getattr(ch.choices[0].delta, "content", None) or ""
+                        if not delta:
+                            continue
+                        takeover_parts.append(delta)
+                        if can_stream_takeover:
+                            chunk_out = (header_prefix + delta) if not sent_header else delta
+                            sent_header = True
+                            event_bus.publish(
+                                "takeover_delta",
+                                {
+                                    "conversation_id": conversation_id,
+                                    "message_id": takeover_msg_id,
+                                    "delta": chunk_out,
+                                },
+                            )
                 takeover_text = "".join(takeover_parts).strip()
             except Exception as exc:
                 logger.warning("Main brain takeover failed for task %s: %s", task_id, exc)

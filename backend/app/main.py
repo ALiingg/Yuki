@@ -9,6 +9,12 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from app.agent import stream_chat_turn
+from app.codex_runtime import (
+    INTERNAL_TOOL_TOKEN,
+    get_codex_status,
+    logout_codex,
+    start_codex_device_login,
+)
 from app.config import settings
 from app.db import db
 from app.infra import full_infra_health_report, get_docker_logs, list_docker_containers
@@ -148,6 +154,8 @@ class WorkspaceWriteReq(BaseModel):
 
 class RuntimeSettingsReq(BaseModel):
     default_model: str | None = None
+    engine_mode: str | None = None
+    codex_model: str | None = None
     subagent_model: str | None = None
     subagent_reasoning_effort: str | None = None
     vision_model: str | None = None
@@ -236,9 +244,13 @@ async def admin_console():
 @app.get("/health")
 async def health() -> dict[str, Any]:
     cfg = db.effective_config()
+    cx_stat = get_codex_status()
     return {
         "status": "ok",
         "default_model": cfg["default_model"],
+        "engine_mode": cfg["engine_mode"],
+        "codex_installed": cx_stat["installed"],
+        "codex_logged_in": cx_stat["logged_in"],
         "reasoning_effort": cfg["reasoning_effort"],
         "auth_enabled": bool(settings.app_auth_token),
         "search_backend": (
@@ -476,6 +488,154 @@ async def list_blackboards() -> list[dict[str, Any]]:
 @app.get("/api/blackboards/{project_id}", dependencies=[Depends(verify_auth)])
 async def get_blackboard(project_id: str) -> dict[str, Any]:
     return db.get_blackboard(project_id)
+
+
+# --- Native Codex CLI Runtime & Device-Code Login ---
+
+
+@app.get("/api/codex/status", dependencies=[Depends(verify_auth)])
+async def codex_status_api() -> dict[str, Any]:
+    cfg = db.effective_config()
+    return {
+        "engine_mode": cfg["engine_mode"],
+        "codex_model": cfg.get("codex_model", ""),
+        **get_codex_status(),
+    }
+
+
+@app.post("/api/codex/login/start", dependencies=[Depends(verify_auth)])
+async def codex_login_start_api() -> dict[str, Any]:
+    return await start_codex_device_login()
+
+
+@app.post("/api/codex/logout", dependencies=[Depends(verify_auth)])
+async def codex_logout_api() -> dict[str, Any]:
+    return await logout_codex()
+
+
+class InternalToolReq(BaseModel):
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    conversation_id: str = "yuki-master"
+    sender_name: str = "Yuki"
+    sender_session_id: str = ""
+    project_id: str = "general"
+
+
+@app.post("/api/internal/tool", include_in_schema=False)
+async def internal_tool_bridge(
+    req: InternalToolReq,
+    x_yuki_internal_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    if not x_yuki_internal_token or x_yuki_internal_token != INTERNAL_TOOL_TOKEN:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    from app.subagents import (
+        ensure_worker_bot,
+        handoff_subagent_task,
+        resolve_session_target,
+        send_message_to_subagent,
+        send_peer_message,
+    )
+    from app.tools import execute_tool
+
+    name = req.name
+    args = req.arguments or {}
+    cid = req.conversation_id or "yuki-master"
+    if name == "create_bot":
+        sid, pid, _ = resolve_session_target(
+            database=db,
+            session_id=args.get("session_id"),
+            project_id=args.get("project_id"),
+            title=args.get("name") or "新成员",
+        )
+        bot = ensure_worker_bot(
+            database=db,
+            session_id=sid,
+            project_id=pid,
+            bot_name=args.get("name") or "",
+            bot_role=args.get("role_desc") or "",
+            bot_avatar=args.get("avatar") or "",
+        )
+        return {"output": json.dumps({"created": True, "bot": bot}, ensure_ascii=False)}
+    if name == "delegate_task":
+        task = launch_subagent_task(
+            database=db,
+            conversation_id=cid,
+            title=args.get("title") or "后台任务",
+            goal=args.get("goal") or "",
+            effort_override=args.get("effort"),
+            session_id=args.get("session_id"),
+            project_id=args.get("project_id"),
+            resume_task_id=args.get("resume_task_id"),
+            bot_name=args.get("bot_name"),
+            bot_role=args.get("bot_role"),
+            bot_avatar=args.get("bot_avatar"),
+            acceptance_criteria=args.get("acceptance_criteria") or "",
+            depends_on=args.get("depends_on"),
+        )
+        return {"output": json.dumps({"delegated": True, "task": task}, ensure_ascii=False)}
+    if name == "subagent_status":
+        snap = get_subagent_status_snapshot(
+            database=db,
+            session_id=str(args.get("session_id") or ""),
+            task_id=str(args.get("task_id") or ""),
+            project_id=str(args.get("project_id") or ""),
+        )
+        return {"output": json.dumps(snap, ensure_ascii=False)}
+    if name == "send_subagent_message":
+        res = send_message_to_subagent(
+            database=db,
+            conversation_id=cid,
+            session_id=str(args.get("session_id") or ""),
+            message=str(args.get("message") or ""),
+            title=str(args.get("title") or ""),
+        )
+        return {"output": json.dumps(res, ensure_ascii=False)}
+    if name == "cancel_subagent_task":
+        res = cancel_subagent_task(
+            database=db,
+            task_id=str(args.get("task_id") or ""),
+            session_id=str(args.get("session_id") or ""),
+        )
+        return {"output": json.dumps(res, ensure_ascii=False)}
+    if name == "message_peer":
+        res = send_peer_message(
+            database=db,
+            sender_name=req.sender_name or "Yuki",
+            sender_session_id=req.sender_session_id or "yuki-master",
+            parent_conversation_id=cid,
+            target_bot=str(args.get("target_bot") or ""),
+            message=str(args.get("message") or ""),
+            project_id=req.project_id or "general",
+        )
+        return {"output": json.dumps(res, ensure_ascii=False)}
+    if name == "handoff_task":
+        res = handoff_subagent_task(
+            database=db,
+            sender_name=req.sender_name or "Yuki",
+            parent_conversation_id=cid,
+            project_id=req.project_id or "general",
+            title=str(args.get("title") or "协作任务"),
+            goal=str(args.get("goal") or ""),
+            target_bot=str(args.get("target_bot") or ""),
+            bot_role=str(args.get("bot_role") or ""),
+            bot_avatar=str(args.get("bot_avatar") or "orbit"),
+            acceptance_criteria=str(args.get("acceptance_criteria") or ""),
+        )
+        return {"output": json.dumps(res, ensure_ascii=False)}
+
+    oai = AsyncOpenAI(
+        api_key=settings.openai_api_key or "not-set",
+        base_url=settings.openai_base_url,
+    )
+    out_str, _ = await execute_tool(
+        name=name,
+        arguments_json=json.dumps(args, ensure_ascii=False),
+        database=db,
+        openai_client=oai,
+        source=req.sender_name or "codex",
+    )
+    return {"output": out_str}
 
 
 @app.post("/api/turns/{conv_id}/cancel", dependencies=[Depends(verify_auth)])

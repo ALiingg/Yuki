@@ -393,5 +393,16 @@ def test_swarm2_blackboard_traces_and_dag():
         assert t2["status"] == "queued"
         assert t2["depends_on"] == [t1["id"]]
         assert len(app_main.db.list_queued_tasks()) == 1
+
+        # 4. Codex status & engine_mode switch
+        cs = client.get("/api/codex/status")
+        assert cs.status_code == 200
+        assert cs.json()["engine_mode"] in ("codex", "api")
+        sw = client.put("/api/admin/settings", json={"engine_mode": "api"})
+        assert sw.status_code == 200
+        assert sw.json()["engine_mode"] == "api"
+        sw2 = client.put("/api/admin/settings", json={"engine_mode": "codex"})
+        assert sw2.status_code == 200
+        assert sw2.json()["engine_mode"] == "codex"
     finally:
         os.remove(path)

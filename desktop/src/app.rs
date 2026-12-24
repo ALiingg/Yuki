@@ -8,9 +8,9 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 
 use crate::api::{
-    BgEvent, ChatStreamEvent, ConversationItem, DesktopConfig, MemoryItem, MessageItem,
-    PersonaItem, RuntimeConfigResp, SubagentTaskItem, UploadedFileItem, WorkspaceFileItem,
-    YukiClient,
+    BgEvent, ChatStreamEvent, CodexStatusResp, ConversationItem, DesktopConfig, MemoryItem,
+    MessageItem, PersonaItem, RuntimeConfigResp, SubagentTaskItem, UploadedFileItem,
+    WorkspaceFileItem, YukiClient,
 };
 use crate::motion::IconMotions;
 use crate::platform::{
@@ -126,6 +126,8 @@ pub struct YukiDesktopApp {
     pub set_token_input: Entity<InputState>,
     pub set_model_input: Entity<InputState>,
     pub set_effort: String,
+    pub set_engine_mode: String,
+    pub codex_status: CodexStatusResp,
 
     // Auto-updater (GitHub Releases)
     pub update_status: UpdateStatus,
@@ -236,9 +238,10 @@ impl YukiDesktopApp {
             online: false,
             runtime_cfg: RuntimeConfigResp {
                 default_model: "gpt-6.3-astra".into(),
+                engine_mode: "codex".into(),
                 vision_model: String::new(),
                 image_model: String::new(),
-                reasoning_effort: "low".into(),
+                reasoning_effort: "auto".into(),
                 searxng_url: String::new(),
             },
             banner: None,
@@ -309,7 +312,9 @@ impl YukiDesktopApp {
             set_url_input,
             set_token_input,
             set_model_input,
-            set_effort: "low".into(),
+            set_effort: "auto".into(),
+            set_engine_mode: "codex".into(),
+            codex_status: CodexStatusResp::default(),
             update_status: UpdateStatus::Idle,
             update_dismissed: false,
             _keystroke_sub: keystroke_sub,
@@ -2105,6 +2110,7 @@ impl YukiDesktopApp {
     // ── Settings Actions ────────────────────────────────────────────────────
 
     pub fn refresh_runtime_settings(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.refresh_codex_status(cx);
         let client = self.client.clone();
         let cfg = self.config.clone();
         let rt = self.rt.clone();
@@ -2119,10 +2125,13 @@ impl YukiDesktopApp {
                 let _ = this.update(cx, |app, cx| {
                     app.runtime_cfg = rc.clone();
                     app.set_effort = if rc.reasoning_effort.is_empty() {
-                        "low".into()
+                        "auto".into()
                     } else {
                         rc.reasoning_effort.clone()
                     };
+                    if !rc.engine_mode.is_empty() {
+                        app.set_engine_mode = rc.engine_mode.clone();
+                    }
                     if let Some(wh) = win_h {
                         let _ = wh.update(cx, |_, win, cx| {
                             model_input.update(cx, |s, cx| s.set_value(rc.default_model, win, cx));
@@ -2135,6 +2144,81 @@ impl YukiDesktopApp {
         .detach();
     }
 
+    pub fn refresh_codex_status(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.get_codex_status(&cfg).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(st)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if !st.engine_mode.is_empty() {
+                        app.set_engine_mode = st.engine_mode.clone();
+                    }
+                    app.codex_status = st;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_codex_device_login(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.start_codex_login(&cfg).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(st) => {
+                        let code = st.user_code.clone();
+                        app.codex_status = st;
+                        if !code.is_empty() {
+                            app.set_banner(format!("设备码已生成：{code}，请在浏览器打开链接授权"), false, cx);
+                        } else {
+                            app.set_banner("正在向 OpenAI 请求 Codex 设备码…", false, cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(e) => app.set_banner(format!("启动 Codex 登录失败：{e}"), true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn logout_codex_account(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.logout_codex(&cfg).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(st)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.codex_status = st;
+                    app.set_banner("已退出 10400 Codex 登录", false, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn switch_engine_mode(&mut self, mode: String, cx: &mut Context<Self>) {
+        self.set_engine_mode = mode;
+        self.save_all_settings(cx);
+    }
+
     pub fn save_all_settings(&mut self, cx: &mut Context<Self>) {
         self.config.server_url = self.set_url_input.read(cx).value().trim().to_string();
         self.config.auth_token = self.set_token_input.read(cx).value().trim().to_string();
@@ -2142,13 +2226,14 @@ impl YukiDesktopApp {
 
         let model = self.set_model_input.read(cx).value().trim().to_string();
         let effort = self.set_effort.clone();
+        let engine = self.set_engine_mode.clone();
         let client = self.client.clone();
         let cfg = self.config.clone();
         let rt = self.rt.clone();
         let (tx, rx) = async_channel::bounded(1);
         rt.spawn(async move {
             let _ = tx
-                .send(client.update_runtime_settings(&cfg, &model, &effort).await)
+                .send(client.update_runtime_settings(&cfg, &model, &effort, &engine).await)
                 .await;
         });
         cx.spawn(async move |this, cx| {

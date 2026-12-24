@@ -195,10 +195,12 @@ pub struct SubagentTaskItem {
     pub rework_count: u32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct RuntimeConfigResp {
     #[serde(default)]
     pub default_model: String,
+    #[serde(default)]
+    pub engine_mode: String,
     #[serde(default)]
     pub vision_model: String,
     #[serde(default)]
@@ -207,6 +209,30 @@ pub struct RuntimeConfigResp {
     pub reasoning_effort: String,
     #[serde(default)]
     pub searxng_url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CodexStatusResp {
+    #[serde(default)]
+    pub engine_mode: String,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub logged_in: bool,
+    #[serde(default)]
+    pub auth_detail: String,
+    #[serde(default)]
+    pub login_in_progress: bool,
+    #[serde(default)]
+    pub verification_url: String,
+    #[serde(default)]
+    pub user_code: String,
+    #[serde(default)]
+    pub login_message: String,
+    #[serde(default)]
+    pub last_error: String,
 }
 
 #[derive(Clone, Debug)]
@@ -577,10 +603,12 @@ impl YukiClient {
         cfg: &DesktopConfig,
         default_model: &str,
         reasoning_effort: &str,
+        engine_mode: &str,
     ) -> Result<RuntimeConfigResp> {
         let body = serde_json::json!({
             "default_model": default_model,
-            "reasoning_effort": reasoning_effort
+            "reasoning_effort": reasoning_effort,
+            "engine_mode": engine_mode
         });
         let resp = Self::apply_auth(
             self.http
@@ -590,6 +618,30 @@ impl YukiClient {
         )
         .send()
         .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn get_codex_status(&self, cfg: &DesktopConfig) -> Result<CodexStatusResp> {
+        let resp = Self::apply_auth(self.http.get(Self::url(cfg, "/api/codex/status")), cfg)
+            .send()
+            .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn start_codex_login(&self, cfg: &DesktopConfig) -> Result<CodexStatusResp> {
+        let resp = Self::apply_auth(
+            self.http.post(Self::url(cfg, "/api/codex/login/start")),
+            cfg,
+        )
+        .send()
+        .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn logout_codex(&self, cfg: &DesktopConfig) -> Result<CodexStatusResp> {
+        let resp = Self::apply_auth(self.http.post(Self::url(cfg, "/api/codex/logout")), cfg)
+            .send()
+            .await?;
         Ok(resp.error_for_status()?.json().await?)
     }
 

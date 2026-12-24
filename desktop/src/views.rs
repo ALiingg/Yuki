@@ -2545,7 +2545,196 @@ impl YukiDesktopApp {
                             ),
                     ),
             )
+            .child(self.render_codex_settings_card(p, cx))
             .child(self.render_update_settings_card(p, cx))
+    }
+
+    fn render_codex_settings_card(
+        &self,
+        p: &ArgusPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let cs = &self.codex_status;
+        let is_codex = self.set_engine_mode != "api";
+        let status_label = if cs.logged_in {
+            format!("已登录 · {}", if cs.version.is_empty() { "Codex CLI" } else { &cs.version })
+        } else if cs.login_in_progress {
+            "等待浏览器设备码授权中…".to_string()
+        } else if cs.installed {
+            format!("未登录 · {}", if cs.version.is_empty() { "Codex CLI" } else { &cs.version })
+        } else {
+            "未检测到 Codex CLI".to_string()
+        };
+        let status_col = if cs.logged_in { p.success } else { p.ink_3 };
+        let url_open = cs.verification_url.clone();
+        let code_copy = cs.user_code.clone();
+
+        div()
+            .w_full()
+            .max_w(px(640.))
+            .p_5()
+            .rounded(px(12.))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.border_strong)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.ink)
+                            .child("推理引擎 · 10400 原生 Codex（OpenClaw 模式）"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status_col)
+                            .child(status_label),
+                    ),
+            )
+            .child({
+                let modes: [(&str, &str); 2] = [
+                    ("codex", "Codex 原生引擎（推荐）"),
+                    ("api", "SenMaaS API"),
+                ];
+                div()
+                    .flex()
+                    .gap_2()
+                    .children(modes.iter().enumerate().map(|(i, &(val, lbl))| {
+                        let active = (val == "codex" && is_codex) || (val == "api" && !is_codex);
+                        let mode_s = val.to_string();
+                        div()
+                            .id(("eng-pill", i))
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .bg(if active { p.accent_soft } else { p.layer })
+                            .border_1()
+                            .border_color(if active {
+                                Hsla::from(p.accent)
+                            } else {
+                                p.border
+                            })
+                            .text_size(px(12.))
+                            .text_color(if active { p.accent } else { p.ink_2 })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.switch_engine_mode(mode_s.clone(), cx);
+                            }))
+                            .child(lbl)
+                    }))
+            })
+            .when(!cs.user_code.is_empty() && !cs.logged_in, |el| {
+                let u_clone = url_open.clone();
+                let c_clone = code_copy.clone();
+                el.child(
+                    div()
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(p.layer)
+                        .border_1()
+                        .border_color(Hsla::from(p.accent))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.ink_2)
+                                .child("请在浏览器打开验证页面并输入设备码："),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(p.card_bg)
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.accent)
+                                        .child(cs.user_code.clone()),
+                                )
+                                .child(
+                                    Button::new("codex-copy-code")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("复制设备码")
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                c_clone.clone(),
+                                            ));
+                                        }),
+                                )
+                                .when(!u_clone.is_empty(), |row| {
+                                    row.child(
+                                        Button::new("codex-open-url")
+                                            .primary()
+                                            .xsmall()
+                                            .label("打开授权页面")
+                                            .on_click(move |_, _, _| {
+                                                #[cfg(windows)]
+                                                let _ = std::process::Command::new("cmd")
+                                                    .args(["/C", "start", "", &u_clone])
+                                                    .spawn();
+                                            }),
+                                    )
+                                }),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .when(!cs.logged_in, |el| {
+                        el.child(
+                            Button::new("codex-login-btn")
+                                .primary()
+                                .small()
+                                .label(if cs.login_in_progress {
+                                    "重新获取设备码"
+                                } else {
+                                    "设备码登录 Codex"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_codex_device_login(cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("codex-refresh-btn")
+                            .ghost()
+                            .small()
+                            .label("刷新登录状态")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_codex_status(cx);
+                            })),
+                    )
+                    .when(cs.logged_in, |el| {
+                        el.child(
+                            Button::new("codex-logout-btn")
+                                .ghost()
+                                .small()
+                                .label("退出 Codex 登录")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.logout_codex_account(cx);
+                                })),
+                        )
+                    }),
+            )
     }
 
     fn render_update_banner(
