@@ -526,10 +526,18 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
 }
 
 private val inlineTokenRegex = Regex(
-    """(\[([^\]]+)\]\((https?://[^)\s]+)\)|\*\*([^*]+?)\*\*|`([^`]+?)`|~~([^~]+?)~~|\*([^*\n]+?)\*)"""
+    """(\[([^\]]+)\]\((https?://[^)\s]+)\)|\*\*(.+?)\*\*|`([^`]+?)`|~~([^~]+?)~~|\*([^*\n]+?)\*|(https?://[^\s<>"'，。；：、）】》]+))"""
 )
 
 private fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
+    appendInlineMarkdown(text, 0)
+}
+
+private fun AnnotatedString.Builder.appendInlineMarkdown(text: String, depth: Int) {
+    if (depth >= 4) {
+        append(text)
+        return
+    }
     var cursor = 0
     for (match in inlineTokenRegex.findAll(text)) {
         if (match.range.first > cursor) {
@@ -541,6 +549,7 @@ private fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedS
         val code = match.groups[5]?.value
         val strike = match.groups[6]?.value
         val italic = match.groups[7]?.value
+        val bareUrl = match.groups[8]?.value
 
         when {
             linkLabel != null && linkUrl != null -> {
@@ -552,13 +561,13 @@ private fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedS
                         fontWeight = FontWeight.Medium
                     )
                 ) {
-                    append(linkLabel)
+                    appendInlineMarkdown(linkLabel, depth + 1)
                 }
                 pop()
             }
             bold != null -> {
                 withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = Color.White)) {
-                    append(bold)
+                    appendInlineMarkdown(bold, depth + 1)
                 }
             }
             code != null -> {
@@ -580,8 +589,24 @@ private fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedS
             }
             italic != null -> {
                 withStyle(SpanStyle(fontStyle = FontStyle.Italic, color = Color(0xFFE5E7EB))) {
-                    append(italic)
+                    appendInlineMarkdown(italic, depth + 1)
                 }
+            }
+            bareUrl != null -> {
+                val cleanUrl = bareUrl.trimEnd('.', ',', ';', ':', '!', '?')
+                val trailing = bareUrl.substring(cleanUrl.length)
+                pushStringAnnotation(tag = "URL", annotation = cleanUrl)
+                withStyle(
+                    SpanStyle(
+                        color = GrokAccent,
+                        textDecoration = TextDecoration.Underline,
+                        fontWeight = FontWeight.Medium
+                    )
+                ) {
+                    append(cleanUrl)
+                }
+                pop()
+                if (trailing.isNotEmpty()) append(trailing)
             }
             else -> append(match.value)
         }

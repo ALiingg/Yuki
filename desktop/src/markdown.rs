@@ -331,34 +331,104 @@ fn render_table(
         .children(body_rows)
 }
 
-fn render_inline(p: &ArgusPalette, uid: usize, input: &str) -> AnyElement {
-    let mut plain = String::with_capacity(input.len());
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let mut link_ranges: Vec<Range<usize>> = Vec::new();
-    let mut link_urls: Vec<String> = Vec::new();
+fn find_balanced_paren_end(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return Some(idx);
+                }
+                depth -= 1;
+            }
+            '\n' | ' ' | '\t' => return None,
+            _ => {}
+        }
+    }
+    None
+}
 
+fn parse_inline_into(
+    p: &ArgusPalette,
+    input: &str,
+    bold: bool,
+    italic: bool,
+    depth: u8,
+    plain: &mut String,
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+    link_ranges: &mut Vec<Range<usize>>,
+    link_urls: &mut Vec<String>,
+) {
     let bytes = input.as_bytes();
     let mut i = 0;
+    let mut run_start = plain.len();
+
+    let flush_plain_run = |run_start: &mut usize,
+                           plain: &String,
+                           highlights: &mut Vec<(Range<usize>, HighlightStyle)>| {
+        let end = plain.len();
+        if end > *run_start && (bold || italic) {
+            highlights.push((
+                *run_start..end,
+                HighlightStyle {
+                    font_weight: if bold { Some(FontWeight::BOLD) } else { None },
+                    font_style: if italic { Some(FontStyle::Italic) } else { None },
+                    ..Default::default()
+                },
+            ));
+        }
+        *run_start = end;
+    };
 
     while i < bytes.len() {
-        // 1. Markdown Link: [label](url)
+        // 1. Markdown Link: [label](url) (also supports nested **[label](url)** and [**label**](url))
         if bytes[i] == b'[' {
             if let Some(close_br) = input[i + 1..].find(']') {
                 let br_end = i + 1 + close_br;
                 if bytes.get(br_end + 1) == Some(&b'(') {
-                    if let Some(close_pa) = input[br_end + 2..].find(')') {
+                    if let Some(close_pa) = find_balanced_paren_end(&input[br_end + 2..]) {
                         let pa_end = br_end + 2 + close_pa;
-                        let label = &input[i + 1..br_end];
+                        let raw_label = &input[i + 1..br_end];
                         let url = input[br_end + 2..pa_end].trim();
-                        if url.starts_with("http://") || url.starts_with("https://") {
+                        if !raw_label.is_empty()
+                            && !raw_label.contains('\n')
+                            && (url.starts_with("http://") || url.starts_with("https://"))
+                        {
+                            flush_plain_run(&mut run_start, plain, highlights);
+                            let mut label_bold = bold;
+                            let mut label_italic = italic;
+                            let mut clean_label = raw_label;
+                            if clean_label.len() > 4
+                                && clean_label.starts_with("**")
+                                && clean_label.ends_with("**")
+                            {
+                                label_bold = true;
+                                clean_label = &clean_label[2..clean_label.len() - 2];
+                            } else if clean_label.len() > 2
+                                && clean_label.starts_with('*')
+                                && clean_label.ends_with('*')
+                            {
+                                label_italic = true;
+                                clean_label = &clean_label[1..clean_label.len() - 1];
+                            }
                             let start = plain.len();
-                            plain.push_str(label);
+                            plain.push_str(clean_label);
                             let end = plain.len();
                             highlights.push((
                                 start..end,
                                 HighlightStyle {
                                     color: Some(Hsla::from(p.accent)),
-                                    font_weight: Some(FontWeight::MEDIUM),
+                                    font_weight: Some(if label_bold {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    }),
+                                    font_style: if label_italic {
+                                        Some(FontStyle::Italic)
+                                    } else {
+                                        None
+                                    },
                                     underline: Some(UnderlineStyle {
                                         thickness: px(1.),
                                         color: Some(Hsla::from(p.accent)),
@@ -370,6 +440,7 @@ fn render_inline(p: &ArgusPalette, uid: usize, input: &str) -> AnyElement {
                             link_ranges.push(start..end);
                             link_urls.push(url.to_string());
                             i = pa_end + 1;
+                            run_start = plain.len();
                             continue;
                         }
                     }
@@ -377,22 +448,25 @@ fn render_inline(p: &ArgusPalette, uid: usize, input: &str) -> AnyElement {
             }
         }
 
-        // 2. Bold: **text**
-        if input[i..].starts_with("**") {
+        // 2. Bold: **text** (recursively parses links & inline code inside!)
+        if depth < 4 && input[i..].starts_with("**") {
             if let Some(rel_end) = input[i + 2..].find("**") {
                 let content = &input[i + 2..i + 2 + rel_end];
                 if !content.is_empty() && !content.contains('\n') {
-                    let start = plain.len();
-                    plain.push_str(content);
-                    let end = plain.len();
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
-                            font_weight: Some(FontWeight::BOLD),
-                            ..Default::default()
-                        },
-                    ));
+                    flush_plain_run(&mut run_start, plain, highlights);
+                    parse_inline_into(
+                        p,
+                        content,
+                        true,
+                        italic,
+                        depth + 1,
+                        plain,
+                        highlights,
+                        link_ranges,
+                        link_urls,
+                    );
                     i = i + 2 + rel_end + 2;
+                    run_start = plain.len();
                     continue;
                 }
             }
@@ -403,6 +477,7 @@ fn render_inline(p: &ArgusPalette, uid: usize, input: &str) -> AnyElement {
             if let Some(rel_end) = input[i + 1..].find('`') {
                 let code = &input[i + 1..i + 1 + rel_end];
                 if !code.is_empty() && !code.contains('\n') {
+                    flush_plain_run(&mut run_start, plain, highlights);
                     let start = plain.len();
                     plain.push(' ');
                     plain.push_str(code);
@@ -413,12 +488,121 @@ fn render_inline(p: &ArgusPalette, uid: usize, input: &str) -> AnyElement {
                         HighlightStyle {
                             color: Some(Hsla::from(p.accent)),
                             background_color: Some(p.accent_soft),
+                            font_weight: if bold { Some(FontWeight::BOLD) } else { None },
                             ..Default::default()
                         },
                     ));
                     i = i + 1 + rel_end + 1;
+                    run_start = plain.len();
                     continue;
                 }
+            }
+        }
+
+        // 4. Strikethrough: ~~text~~
+        if input[i..].starts_with("~~") {
+            if let Some(rel_end) = input[i + 2..].find("~~") {
+                let content = &input[i + 2..i + 2 + rel_end];
+                if !content.is_empty() && !content.contains('\n') {
+                    flush_plain_run(&mut run_start, plain, highlights);
+                    let start = plain.len();
+                    plain.push_str(content);
+                    let end = plain.len();
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(Hsla::from(p.ink_3)),
+                            strikethrough: Some(StrikethroughStyle {
+                                thickness: px(1.),
+                                color: Some(Hsla::from(p.ink_3)),
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                    i = i + 2 + rel_end + 2;
+                    run_start = plain.len();
+                    continue;
+                }
+            }
+        }
+
+        // 5. Italic: *text* (single asterisk, not **)
+        if depth < 4
+            && bytes[i] == b'*'
+            && !input[i..].starts_with("**")
+            && bytes.get(i + 1).map(|&b| b != b' ' && b != b'\t').unwrap_or(false)
+        {
+            if let Some(rel_end) = input[i + 1..].find('*') {
+                let content = &input[i + 1..i + 1 + rel_end];
+                if !content.is_empty() && !content.contains('\n') && !content.ends_with(' ') {
+                    flush_plain_run(&mut run_start, plain, highlights);
+                    parse_inline_into(
+                        p,
+                        content,
+                        bold,
+                        true,
+                        depth + 1,
+                        plain,
+                        highlights,
+                        link_ranges,
+                        link_urls,
+                    );
+                    i = i + 1 + rel_end + 1;
+                    run_start = plain.len();
+                    continue;
+                }
+            }
+        }
+
+        // 6. Bare http(s):// URL
+        if input[i..].starts_with("https://") || input[i..].starts_with("http://") {
+            let rest = &input[i..];
+            let end_rel = rest
+                .char_indices()
+                .find(|(_, c)| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '<' | '>' | '"' | '\'' | '，' | '。' | '；' | '：' | '、' | '）' | '】' | '》'
+                        )
+                })
+                .map(|(idx, _)| idx)
+                .unwrap_or(rest.len());
+            let mut url = &rest[..end_rel];
+            while let Some(last) = url.chars().last() {
+                if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
+                    url = &url[..url.len() - last.len_utf8()];
+                } else {
+                    break;
+                }
+            }
+            if url.len() > 10 {
+                flush_plain_run(&mut run_start, plain, highlights);
+                let start = plain.len();
+                plain.push_str(url);
+                let end = plain.len();
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        color: Some(Hsla::from(p.accent)),
+                        font_weight: Some(if bold {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        }),
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(Hsla::from(p.accent)),
+                            wavy: false,
+                        }),
+                        ..Default::default()
+                    },
+                ));
+                link_ranges.push(start..end);
+                link_urls.push(url.to_string());
+                i += url.len();
+                run_start = plain.len();
+                continue;
             }
         }
 
@@ -427,6 +611,27 @@ fn render_inline(p: &ArgusPalette, uid: usize, input: &str) -> AnyElement {
         plain.push(ch);
         i += ch.len_utf8();
     }
+
+    flush_plain_run(&mut run_start, plain, highlights);
+}
+
+fn render_inline(p: &ArgusPalette, uid: usize, input: &str) -> AnyElement {
+    let mut plain = String::with_capacity(input.len());
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut link_ranges: Vec<Range<usize>> = Vec::new();
+    let mut link_urls: Vec<String> = Vec::new();
+
+    parse_inline_into(
+        p,
+        input,
+        false,
+        false,
+        0,
+        &mut plain,
+        &mut highlights,
+        &mut link_ranges,
+        &mut link_urls,
+    );
 
     let styled = StyledText::new(plain).with_highlights(highlights);
     if link_ranges.is_empty() {
