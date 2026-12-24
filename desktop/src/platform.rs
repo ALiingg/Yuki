@@ -71,6 +71,15 @@ pub fn read_clipboard_image() -> Option<EncodedImage> {
     encode_dynamic_image(DynamicImage::ImageRgba8(rgba), label).ok()
 }
 
+pub fn is_image_path(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif")
+}
+
 pub fn load_image_file(path: &Path) -> anyhow::Result<EncodedImage> {
     let img = image::open(path)?;
     let label = path
@@ -88,6 +97,9 @@ mod win_impl {
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
         DeleteObject, GetDC, ReleaseDC,
     };
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::Controls::Dialogs::{
@@ -97,8 +109,8 @@ mod win_impl {
         MOD_ALT, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_SPACE,
     };
     use windows::Win32::UI::Shell::{
-        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW, Shell_NotifyIconW,
+        DragQueryFileW, HDROP, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -270,6 +282,65 @@ mod win_impl {
             let _ = DeleteObject(mask_bmp.into());
             icon
         }
+    }
+
+    pub fn pick_any_file_dialog() -> Option<String> {
+        let mut buf = vec![0u16; 1024];
+        let filter: Vec<u16> =
+            "所有文件 (*.*)\0*.*\0文档与代码 (*.md;*.txt;*.py;*.json;*.yaml;*.pdf;*.csv;*.log)\0*.md;*.txt;*.py;*.json;*.yaml;*.yml;*.pdf;*.csv;*.log\0图片文件 (*.png;*.jpg;*.jpeg;*.webp)\0*.png;*.jpg;*.jpeg;*.webp\0\0"
+                .encode_utf16()
+                .collect();
+        let title = to_wide("选择要上传给 Yuki 的文件或图片");
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            lpstrTitle: PCWSTR(title.as_ptr()),
+            Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+        if !ok {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]);
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    /// Reads file paths copied in Windows File Explorer (CF_HDROP = 15) on Ctrl+V.
+    pub fn read_clipboard_files() -> Vec<String> {
+        const CF_HDROP_FMT: u32 = 15;
+        let mut out = Vec::new();
+        unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP_FMT).is_err() {
+                return out;
+            }
+            if OpenClipboard(None).is_err() {
+                return out;
+            }
+            if let Ok(handle) = GetClipboardData(CF_HDROP_FMT) {
+                let hdrop = HDROP(handle.0 as *mut std::ffi::c_void);
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                for idx in 0..count.min(10) {
+                    let len = DragQueryFileW(hdrop, idx, None);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let got = DragQueryFileW(hdrop, idx, Some(&mut buf));
+                    if got > 0 {
+                        let p = String::from_utf16_lossy(&buf[..got as usize]);
+                        if Path::new(&p).is_file() {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+            let _ = CloseClipboard();
+        }
+        out
     }
 
     pub fn bind_main_window_icon() {
@@ -541,8 +612,8 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    bind_main_window_icon, hide_to_tray, pick_image_file_dialog, show_tray_notification,
-    start_tray_and_hotkey,
+    bind_main_window_icon, hide_to_tray, pick_any_file_dialog, pick_image_file_dialog,
+    read_clipboard_files, show_tray_notification, start_tray_and_hotkey,
 };
 
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
@@ -610,6 +681,14 @@ pub fn hide_to_tray() {}
 #[cfg(not(windows))]
 pub fn pick_image_file_dialog() -> Option<String> {
     None
+}
+#[cfg(not(windows))]
+pub fn pick_any_file_dialog() -> Option<String> {
+    None
+}
+#[cfg(not(windows))]
+pub fn read_clipboard_files() -> Vec<String> {
+    Vec::new()
 }
 #[cfg(not(windows))]
 pub fn show_tray_notification(_title: &str, _body: &str) {}

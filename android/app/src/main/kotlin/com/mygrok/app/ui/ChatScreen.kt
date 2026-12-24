@@ -47,12 +47,12 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Psychology
-import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
@@ -116,6 +116,7 @@ import com.mygrok.app.data.MemoryItem
 import com.mygrok.app.data.MessageItem
 import com.mygrok.app.data.ReminderItem
 import com.mygrok.app.data.SubagentTaskItem
+import com.mygrok.app.data.UploadedFileItem
 import com.mygrok.app.ui.components.BOT_ICON_KEYS
 import com.mygrok.app.ui.components.BotVectorBadge
 import com.mygrok.app.ui.components.GrokVoiceLivePanel
@@ -161,7 +162,6 @@ fun ChatScreen(
     var showCreateBotDialog by remember { mutableStateOf(false) }
     var showHubSheet by remember { mutableStateOf(false) }
     var hubInitialTab by remember { mutableIntStateOf(0) }
-    var showPersonaMenu by remember { mutableStateOf(false) }
 
     val runningTasks = remember(state.subagentTasks) {
         state.subagentTasks.filter { it.status == "running" }
@@ -187,6 +187,12 @@ fun ChatScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) viewModel.attachImage(uri)
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.attachFile(uri)
     }
 
     val audioPermissionLauncher = rememberLauncherForActivityResult(
@@ -383,55 +389,27 @@ fun ChatScreen(
                         }
                     },
                     title = {
-                        val activePersona = state.personas.firstOrNull { it.id == state.settings.personaId }
-                            ?: state.personas.first()
-                        Box {
-                            Surface(
-                                shape = RoundedCornerShape(22.dp),
-                                color = GrokSurfaceElevated,
-                                modifier = Modifier
-                                    .border(1.dp, GrokBorder, RoundedCornerShape(22.dp))
-                                    .clickable { showPersonaMenu = true }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        Icons.Default.AutoAwesome,
-                                        contentDescription = null,
-                                        tint = GrokAccent,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = activePersona.name,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = GrokTextPrimary
-                                    )
-                                }
-                            }
-                            DropdownMenu(
-                                expanded = showPersonaMenu,
-                                onDismissRequest = { showPersonaMenu = false },
-                                containerColor = GrokSurfaceElevated
-                            ) {
-                                state.personas.forEach { p ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Column {
-                                                Text(p.name, color = GrokTextPrimary, fontWeight = FontWeight.SemiBold)
-                                                Text(p.tagline, color = GrokTextSecondary, fontSize = 12.sp)
-                                            }
-                                        },
-                                        onClick = {
-                                            viewModel.selectPersona(p.id)
-                                            showPersonaMenu = false
-                                        }
-                                    )
-                                }
-                            }
+                        val activeBot = state.conversations.firstOrNull { it.id == state.currentConversationId }
+                        val titleName = activeBot?.title?.ifBlank { "Yuki" } ?: "Yuki"
+                        val roleSub = activeBot?.roleDesc?.ifBlank {
+                            if (activeBot.kind == "master") "主脑 · 总控与陪伴" else "专属执行助手"
+                        } ?: "主脑 · 总控与陪伴"
+                        Column {
+                            Text(
+                                text = titleName,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = GrokTextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = roleSub,
+                                fontSize = 11.sp,
+                                color = GrokTextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     },
                     actions = {
@@ -644,16 +622,18 @@ fun ChatScreen(
                     inputText = state.inputText,
                     placeholder = composerPlaceholder,
                     attachedImageUri = state.attachedImageUri,
-                    enableSearch = state.settings.enableSearch,
+                    attachedFiles = state.attachedFiles,
+                    uploadingFile = state.uploadingFile,
                     isStreaming = state.isStreaming,
                     isVoiceActive = voiceState.isActive,
                     onInputChange = { viewModel.updateInput(it) },
+                    onPickFile = { filePicker.launch(arrayOf("*/*")) },
+                    onRemoveFile = { viewModel.removeAttachedFile(it) },
                     onPickImage = {
                         photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
                     onClearImage = { viewModel.clearAttachedImage() },
                     onToggleVoice = { toggleVoiceMode() },
-                    onToggleSearch = { viewModel.toggleSearch() },
                     onSend = { viewModel.sendMessage() },
                     onStop = { viewModel.stopStreaming() }
                 )
@@ -950,19 +930,22 @@ private fun MessageBubble(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FloatingPillComposer(
     inputText: String,
     placeholder: String = "问 Yuki 任何事…",
     attachedImageUri: android.net.Uri?,
-    enableSearch: Boolean,
+    attachedFiles: List<UploadedFileItem>,
+    uploadingFile: Boolean,
     isStreaming: Boolean,
     isVoiceActive: Boolean,
     onInputChange: (String) -> Unit,
+    onPickFile: () -> Unit,
+    onRemoveFile: (Int) -> Unit,
     onPickImage: () -> Unit,
     onClearImage: () -> Unit,
     onToggleVoice: () -> Unit,
-    onToggleSearch: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit
 ) {
@@ -1012,6 +995,72 @@ private fun FloatingPillComposer(
                     }
                 }
 
+                if (attachedFiles.isNotEmpty() || uploadingFile) {
+                    FlowRow(
+                        modifier = Modifier.padding(bottom = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        attachedFiles.forEachIndexed { idx, f ->
+                            val sizeStr = when {
+                                f.size >= 1024L * 1024L -> String.format("%.1f MB", f.size.toDouble() / (1024.0 * 1024.0))
+                                f.size >= 1024L -> String.format("%.1f KB", f.size.toDouble() / 1024.0)
+                                else -> "${f.size} B"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = GrokSurfaceElevated,
+                                modifier = Modifier.border(1.dp, GrokBorder, RoundedCornerShape(10.dp))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        Icons.Default.Description,
+                                        contentDescription = null,
+                                        tint = GrokAccent,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = "${f.filename} · $sizeStr",
+                                        color = GrokTextPrimary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 180.dp)
+                                    )
+                                    IconButton(
+                                        onClick = { onRemoveFile(idx) },
+                                        modifier = Modifier.size(20.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = "移除文件",
+                                            tint = GrokTextSecondary,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (uploadingFile) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = GrokAccent.copy(alpha = 0.14f)
+                            ) {
+                                Text(
+                                    text = "正在上传文件…",
+                                    color = GrokAccent,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1048,7 +1097,7 @@ private fun FloatingPillComposer(
                         )
                     }
 
-                    val hasDraft = inputText.isNotBlank() || attachedImageUri != null
+                    val hasDraft = inputText.isNotBlank() || attachedImageUri != null || attachedFiles.isNotEmpty()
                     val showStopOnly = isStreaming && !hasDraft
                     IconButton(
                         onClick = if (showStopOnly) onStop else onSend,
@@ -1068,31 +1117,18 @@ private fun FloatingPillComposer(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.padding(top = 2.dp)
                 ) {
-                    FilterChip(
-                        selected = enableSearch,
-                        onClick = onToggleSearch,
-                        shape = RoundedCornerShape(16.dp),
-                        label = { Text("联网", fontSize = 12.sp) },
-                        leadingIcon = {
-                            Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(14.dp))
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = GrokAccent.copy(alpha = 0.2f),
-                            selectedLabelColor = GrokAccent,
-                            selectedLeadingIconColor = GrokAccent,
-                            containerColor = GrokSurfaceElevated,
-                            labelColor = GrokTextSecondary
-                        )
-                    )
+                    IconButton(onClick = onPickFile, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.Description, contentDescription = "上传文件", tint = GrokTextSecondary, modifier = Modifier.size(19.dp))
+                    }
                     IconButton(onClick = onPickImage, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Default.Image, contentDescription = "发图", tint = GrokTextSecondary, modifier = Modifier.size(19.dp))
                     }
                     Spacer(Modifier.weight(1f))
                     Text(
-                        text = if (isVoiceActive) "持续倾听中" else "支持后台子智能体",
+                        text = if (isVoiceActive) "持续倾听中" else "支持上传文件与后台子智能体",
                         color = if (isVoiceActive) GrokAccent else GrokTextSecondary.copy(alpha = 0.7f),
                         fontSize = 11.sp
                     )

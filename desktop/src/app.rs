@@ -9,12 +9,13 @@ use gpui_kit::*;
 
 use crate::api::{
     BgEvent, ChatStreamEvent, ConversationItem, DesktopConfig, MemoryItem, MessageItem,
-    PersonaItem, RuntimeConfigResp, SubagentTaskItem, WorkspaceFileItem, YukiClient,
+    PersonaItem, RuntimeConfigResp, SubagentTaskItem, UploadedFileItem, WorkspaceFileItem,
+    YukiClient,
 };
 use crate::motion::IconMotions;
 use crate::platform::{
-    EncodedImage, PlatformEvent, load_image_file, pick_image_file_dialog, read_clipboard_image,
-    show_tray_notification,
+    EncodedImage, PlatformEvent, is_image_path, load_image_file, pick_any_file_dialog,
+    read_clipboard_files, read_clipboard_image, show_tray_notification,
 };
 use crate::theme::{ArgusPalette, sync_gpui_theme};
 use crate::updater::{
@@ -81,6 +82,8 @@ pub struct YukiDesktopApp {
     pub _chat_input_sub: Subscription,
     pub attached_image: Option<EncodedImage>,
     pub attached_preview: Option<Arc<gpui_kit::Image>>,
+    pub attached_files: Vec<UploadedFileItem>,
+    pub uploading_file: bool,
     pub image_cache: HashMap<String, Arc<gpui_kit::Image>>,
     pub image_loading: HashSet<String>,
 
@@ -245,6 +248,8 @@ impl YukiDesktopApp {
             _chat_input_sub: chat_input_sub,
             attached_image: None,
             attached_preview: None,
+            attached_files: Vec::new(),
+            uploading_file: false,
             image_cache: HashMap::new(),
             image_loading: HashSet::new(),
             show_new_bot_form: false,
@@ -353,33 +358,98 @@ impl YukiDesktopApp {
         false
     }
 
-    pub fn pick_local_image(&mut self, cx: &mut Context<Self>) {
+    pub fn paste_clipboard_smart(&mut self, cx: &mut Context<Self>) -> bool {
+        let files = read_clipboard_files();
+        if !files.is_empty() {
+            for p in files {
+                self.attach_local_file_path(p, cx);
+            }
+            return true;
+        }
+        self.paste_clipboard_image(cx)
+    }
+
+    pub fn pick_and_attach_any_file(&mut self, cx: &mut Context<Self>) {
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let res = pick_image_file_dialog()
-                .map(|p| load_image_file(&PathBuf::from(p)));
-            let _ = tx.send_blocking(res);
+            let _ = tx.send_blocking(pick_any_file_dialog());
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Some(res)) = rx.recv().await {
-                let _ = this.update(cx, |app, cx| match res {
-                    Ok(enc) => {
-                        let preview = Arc::new(gpui_kit::Image::from_bytes(
-                            ImageFormat::Png,
-                            enc.png_preview.clone(),
-                        ));
-                        let label = enc.label.clone();
-                        app.attached_image = Some(enc);
-                        app.attached_preview = Some(preview);
-                        app.set_banner(format!("已选择图片：{label}"), false, cx);
-                    }
-                    Err(e) => {
-                        app.set_banner(format!("读取图片失败：{e}"), true, cx);
-                    }
+            if let Ok(Some(path)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.attach_local_file_path(path, cx);
                 });
             }
         })
         .detach();
+    }
+
+    pub fn attach_local_file_path(&mut self, path: String, cx: &mut Context<Self>) {
+        if is_image_path(&path) {
+            let p_clone = path.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = tx.send_blocking(load_image_file(&PathBuf::from(&p_clone)));
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(res) = rx.recv().await {
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(enc) => {
+                            let preview = Arc::new(gpui_kit::Image::from_bytes(
+                                ImageFormat::Png,
+                                enc.png_preview.clone(),
+                            ));
+                            let label = enc.label.clone();
+                            app.attached_image = Some(enc);
+                            app.attached_preview = Some(preview);
+                            app.set_banner(format!("已附加图片：{label}"), false, cx);
+                        }
+                        Err(e) => {
+                            app.set_banner(format!("读取图片失败：{e}"), true, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+
+        self.uploading_file = true;
+        cx.notify();
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let pb = PathBuf::from(&path);
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.upload_file(&cfg, &pb).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.uploading_file = false;
+                    match res {
+                        Ok(item) => {
+                            let name = item.filename.clone();
+                            app.attached_files.push(item);
+                            app.set_banner(format!("已上传附件：{name}"), false, cx);
+                        }
+                        Err(e) => {
+                            app.set_banner(format!("上传文件失败：{e}"), true, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn remove_attached_file(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.attached_files.len() {
+            self.attached_files.remove(idx);
+            cx.notify();
+        }
     }
 
     pub fn clear_attached_image(&mut self, cx: &mut Context<Self>) {
@@ -1233,7 +1303,7 @@ impl YukiDesktopApp {
 
     pub fn send_chat_from_input(&mut self, cx: &mut Context<Self>) {
         let text = self.chat_input.read(cx).value().trim().to_string();
-        if text.is_empty() && self.attached_image.is_none() {
+        if text.is_empty() && self.attached_image.is_none() && self.attached_files.is_empty() {
             return;
         }
         let input = self.chat_input.clone();
@@ -1241,7 +1311,11 @@ impl YukiDesktopApp {
             input.update(cx, |s, cx| s.set_value("", win, cx));
         });
         let effective = if text.is_empty() {
-            "请帮我看看这张图".to_string()
+            if !self.attached_files.is_empty() {
+                "我上传了以下文件，请帮我查看或处理".to_string()
+            } else {
+                "请帮我看看这张图".to_string()
+            }
         } else {
             text
         };
@@ -1254,13 +1328,17 @@ impl YukiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         let text = self.chat_input.read(cx).value().trim().to_string();
-        if text.is_empty() && self.attached_image.is_none() {
+        if text.is_empty() && self.attached_image.is_none() && self.attached_files.is_empty() {
             return;
         }
         self.chat_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         let effective = if text.is_empty() {
-            "请帮我看看这张图".to_string()
+            if !self.attached_files.is_empty() {
+                "我上传了以下文件，请帮我查看或处理".to_string()
+            } else {
+                "请帮我看看这张图".to_string()
+            }
         } else {
             text
         };
@@ -1288,16 +1366,34 @@ impl YukiDesktopApp {
         let attached = self.attached_image.take();
         let attached_preview = self.attached_preview.take();
         let img_data_url = attached.as_ref().map(|e| e.data_url.clone());
+        let attachments = std::mem::take(&mut self.attached_files);
 
         if let (Some(url), Some(prev)) = (&img_data_url, attached_preview) {
             self.image_cache.insert(url.clone(), prev);
         }
 
+        let display_prompt = if attachments.is_empty() {
+            prompt.clone()
+        } else {
+            let lines: Vec<String> = attachments
+                .iter()
+                .map(|a| {
+                    let sz = if a.size >= 1024 {
+                        format!("{:.1} KB", a.size as f64 / 1024.0)
+                    } else {
+                        format!("{} B", a.size)
+                    };
+                    format!("📎 {} ({}) -> {}", a.filename, sz, a.path)
+                })
+                .collect();
+            format!("{prompt}\n\n{}", lines.join("\n"))
+        };
+
         let user_msg = MessageItem {
             id: user_id,
             conversation_id: conv_id.clone().unwrap_or_default(),
             role: "user".into(),
-            content: prompt.clone(),
+            content: display_prompt,
             image_url: img_data_url.clone(),
             tool_events: Vec::new(),
         };
@@ -1320,7 +1416,7 @@ impl YukiDesktopApp {
         let (tx, rx) = async_channel::unbounded::<ChatStreamEvent>();
         let join = rt.spawn(async move {
             client
-                .stream_chat(&cfg, conv_id, prompt, img_data_url, tx)
+                .stream_chat(&cfg, conv_id, prompt, img_data_url, attachments, tx)
                 .await;
         });
 

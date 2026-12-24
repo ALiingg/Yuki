@@ -91,7 +91,7 @@ impl Render for YukiDesktopApp {
                 if ks.modifiers.control && !ks.modifiers.shift && ks.key.eq_ignore_ascii_case("v")
                     && this.active_page == NavPage::Chat
                 {
-                    if this.paste_clipboard_image(cx) {
+                    if this.paste_clipboard_smart(cx) {
                         cx.stop_propagation();
                     }
                 }
@@ -1287,6 +1287,77 @@ impl YukiDesktopApp {
                                 ),
                         )
                     })
+                    .when(!self.attached_files.is_empty() || self.uploading_file, |el| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .pt_2()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .children(self.attached_files.iter().enumerate().map(|(fi, f)| {
+                                    let sz = if f.size >= 1024 {
+                                        format!("{:.1} KB", f.size as f64 / 1024.0)
+                                    } else {
+                                        format!("{} B", f.size)
+                                    };
+                                    div()
+                                        .id(("att-file-chip", fi))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(8.))
+                                        .bg(p.layer)
+                                        .border_1()
+                                        .border_color(p.border_strong)
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Icon::new(IconName::File)
+                                                .size(px(13.))
+                                                .text_color(p.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.ink)
+                                                .child(f.filename.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(p.ink_3)
+                                                .child(sz),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("att-file-rm", fi))
+                                                .px_1()
+                                                .cursor_pointer()
+                                                .text_size(px(12.))
+                                                .text_color(p.ink_3)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_attached_file(fi, cx);
+                                                }))
+                                                .child("×"),
+                                        )
+                                }))
+                                .when(self.uploading_file, |el| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(8.))
+                                            .bg(p.accent_soft)
+                                            .text_size(px(11.5))
+                                            .text_color(p.accent)
+                                            .child("正在上传文件…"),
+                                    )
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .px_3()
@@ -1324,114 +1395,34 @@ impl YukiDesktopApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
+                            .child({
+                                let hbg = p.hover_strong;
                                 div()
+                                    .id("composer-attach-file-btn")
+                                    .size(px(28.))
+                                    .rounded(px(7.))
+                                    .bg(p.layer)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hbg))
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
-                                    .children(self.personas.iter().enumerate().map(|(i, per)| {
-                                        let active = self.config.persona_id == per.id;
-                                        let pid = per.id.clone();
-                                        div()
-                                            .id(("persona-chip", i))
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(99.))
-                                            .cursor_pointer()
-                                            .bg(if active { p.accent_soft } else { p.layer })
-                                            .border_1()
-                                            .border_color(if active {
-                                                Hsla::from(p.accent)
-                                            } else {
-                                                p.border
-                                            })
-                                            .text_size(px(11.5))
-                                            .text_color(if active { p.accent } else { p.ink_2 })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.config.persona_id = pid.clone();
-                                                let _ = this.config.save();
-                                                cx.notify();
-                                            }))
-                                            .child(per.name.clone())
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_and_attach_any_file(cx);
                                     }))
                                     .child(
-                                        div()
-                                            .id("toggle-search-chip")
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(99.))
-                                            .cursor_pointer()
-                                            .bg(if self.config.enable_search {
-                                                p.success_soft
-                                            } else {
-                                                p.layer
-                                            })
-                                            .border_1()
-                                            .border_color(if self.config.enable_search {
-                                                Hsla::from(p.success)
-                                            } else {
-                                                p.border
-                                            })
-                                            .text_size(px(11.5))
-                                            .text_color(if self.config.enable_search {
-                                                p.success
-                                            } else {
-                                                p.ink_3
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.config.enable_search =
-                                                    !this.config.enable_search;
-                                                let _ = this.config.save();
-                                                cx.notify();
-                                            }))
-                                            .child(if self.config.enable_search {
-                                                "联网已开"
-                                            } else {
-                                                "联网已关"
-                                            }),
+                                        Icon::new(IconName::File)
+                                            .size(px(15.))
+                                            .text_color(p.ink_2),
                                     )
-                                    .child(
-                                        div()
-                                            .id("pick-img-chip")
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(99.))
-                                            .cursor_pointer()
-                                            .bg(p.layer)
-                                            .border_1()
-                                            .border_color(p.border)
-                                            .text_size(px(11.5))
-                                            .text_color(p.ink_2)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.pick_local_image(cx);
-                                            }))
-                                            .child("选图"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("paste-img-chip")
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(99.))
-                                            .cursor_pointer()
-                                            .bg(p.layer)
-                                            .border_1()
-                                            .border_color(p.border)
-                                            .text_size(px(11.5))
-                                            .text_color(p.ink_2)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if !this.paste_clipboard_image(cx) {
-                                                    this.set_banner("剪贴板里当前没有图片", false, cx);
-                                                }
-                                            }))
-                                            .child("贴截图"),
-                                    ),
-                            )
+                            })
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(p.ink_3)
-                                    .child("Ctrl+V 贴截图 · Alt+Space 呼出 · Enter 发送 · Shift+Enter 换行"),
+                                    .child("Ctrl+V 贴文件/截图 · Alt+Space 呼出 · Enter 发送 · Shift+Enter 换行"),
                             ),
                     ),
             );

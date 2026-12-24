@@ -7,12 +7,14 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -405,17 +407,59 @@ class MyGrokApi {
         }
     }.flowOn(Dispatchers.IO)
 
+    suspend fun uploadFile(
+        settings: AppSettings,
+        filename: String,
+        bytes: ByteArray
+    ): UploadedFileItem = withContext(Dispatchers.IO) {
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart(
+                "file",
+                filename.ifBlank { "file.bin" },
+                bytes.toRequestBody("application/octet-stream".toMediaType())
+            )
+            .build()
+        val req = Request.Builder()
+            .url("${baseUrl(settings)}/api/uploads")
+            .withAuth(settings)
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val respBody = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $respBody")
+            json.decodeFromString<UploadedFileItem>(respBody)
+        }
+    }
+
     fun streamChat(
         settings: AppSettings,
         conversationId: String?,
         message: String,
-        imageBase64: String?
+        imageBase64: String?,
+        attachments: List<UploadedFileItem> = emptyList()
     ): Flow<StreamEvent> = flow {
         val payload = buildJsonObject {
             if (!conversationId.isNullOrBlank()) put("conversation_id", conversationId)
             put("message", message)
             put("persona", settings.personaId)
             if (!imageBase64.isNullOrBlank()) put("image_base64", imageBase64)
+            if (attachments.isNotEmpty()) {
+                putJsonArray("attachments") {
+                    attachments.forEach { att ->
+                        addJsonObject {
+                            put("path", att.path)
+                            put("abs_path", att.absPath)
+                            put("filename", att.filename)
+                            put("size", att.size)
+                            put("sha256", att.sha256)
+                            put("url", att.url)
+                            put("is_text", att.isText)
+                            put("text_preview", att.textPreview)
+                        }
+                    }
+                }
+            }
             if (settings.modelOverride.isNotBlank()) put("model", settings.modelOverride)
             put("enable_search", settings.enableSearch)
         }.toString()

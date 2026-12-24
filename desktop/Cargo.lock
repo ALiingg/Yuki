@@ -5994,6 +5994,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -9039,7 +9040,7 @@ dependencies = [
 
 [[package]]
 name = "yuki-desktop"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "anyhow",
  "arboard",

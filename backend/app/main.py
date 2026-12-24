@@ -104,6 +104,7 @@ class ChatStreamReq(BaseModel):
     message: str = Field(..., min_length=1)
     persona: str = "grok"
     image_base64: str | None = None
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
     model: str | None = None
     reasoning_effort: str | None = None
     enable_search: bool = True
@@ -337,6 +338,33 @@ async def delete_workspace_file(path: str = Query(..., min_length=1)) -> dict[st
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+# --- File Uploads (shared across Yuki, Haru, and all subagents) ---
+
+
+@app.post("/api/uploads", dependencies=[Depends(verify_auth)])
+async def upload_file(file: UploadFile = File(...)) -> dict[str, Any]:
+    data = await file.read()
+    max_bytes = 50 * 1024 * 1024  # 50 MB
+    if len(data) > max_bytes:
+        raise HTTPException(status_code=413, detail="文件超过 50MB 上限")
+    return workspace.save_upload(file.filename or "file.bin", data)
+
+
+@app.get("/api/uploads/{subpath:path}", dependencies=[Depends(verify_auth)])
+async def download_uploaded_file(subpath: str) -> Response:
+    try:
+        target = workspace._safe_resolve(f"uploads/{subpath}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="Uploaded file not found")
+    return Response(
+        content=target.read_bytes(),
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{target.name}"'},
+    )
+
+
 # --- Personas & Conversations ---
 
 
@@ -419,6 +447,7 @@ async def chat_stream(req: ChatStreamReq) -> StreamingResponse:
         user_message=req.message,
         persona_id=req.persona,
         image_base64=req.image_base64,
+        attachments=req.attachments,
         model_override=req.model,
         enable_search=req.enable_search,
         reasoning_effort_override=req.reasoning_effort,

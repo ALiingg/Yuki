@@ -1,9 +1,20 @@
+import hashlib
 import os
+import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from app.config import settings
+
+_TEXT_EXTS = {
+    ".txt", ".md", ".py", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
+    ".env", ".csv", ".tsv", ".log", ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd",
+    ".sql", ".xml", ".html", ".htm", ".css", ".js", ".ts", ".tsx", ".jsx", ".rs",
+    ".go", ".java", ".kt", ".kts", ".c", ".h", ".cpp", ".hpp", ".rb", ".php",
+    ".dockerfile", ".gitignore", ".properties", ".gradle",
+}
 
 
 DEFAULT_FILES: dict[str, str] = {
@@ -39,6 +50,7 @@ class WorkspaceManager:
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "notes").mkdir(exist_ok=True)
         (self.root / "reports").mkdir(exist_ok=True)
+        (self.root / "uploads").mkdir(exist_ok=True)
         for rel, content in DEFAULT_FILES.items():
             target = self.root / rel
             if not target.exists():
@@ -115,6 +127,52 @@ class WorkspaceManager:
             return False
         target.unlink()
         return True
+
+    def save_upload(self, filename: str, data: bytes) -> dict[str, Any]:
+        raw_name = Path((filename or "file.bin").replace("\\", "/")).name
+        safe_name = re.sub(r"[^\w.\-\u4e00-\u9fff]+", "_", raw_name).strip("._")
+        if not safe_name:
+            safe_name = "file.bin"
+        if len(safe_name) > 90:
+            stem = Path(safe_name).stem[:72]
+            suffix = Path(safe_name).suffix[:16]
+            safe_name = f"{stem}{suffix}"
+
+        date_dir = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        short_id = uuid.uuid4().hex[:8]
+        rel = f"uploads/{date_dir}/{short_id}_{safe_name}"
+        target = self._safe_resolve(rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+        sha = hashlib.sha256(data).hexdigest()
+        ext = Path(safe_name).suffix.lower()
+        is_text = False
+        text_preview = ""
+        if len(data) <= 512 * 1024 and b"\x00" not in data[:8192]:
+            if ext in _TEXT_EXTS or raw_name.lower() in ("dockerfile", "makefile", ".env"):
+                is_text = True
+            else:
+                try:
+                    data[:8192].decode("utf-8")
+                    is_text = True
+                except UnicodeDecodeError:
+                    is_text = False
+        if is_text:
+            decoded = data.decode("utf-8", errors="replace")
+            text_preview = decoded[:10000]
+
+        sub = rel.removeprefix("uploads/")
+        return {
+            "path": rel,
+            "abs_path": str(target),
+            "filename": raw_name,
+            "size": len(data),
+            "sha256": sha,
+            "url": f"/api/uploads/{sub}",
+            "is_text": is_text,
+            "text_preview": text_preview,
+        }
 
     def get_context_snippet(self, max_chars: int = 1200) -> str:
         """Return compact SOUL.md + USER.md context for Yuki's prompt."""

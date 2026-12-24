@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,6 +19,7 @@ import com.mygrok.app.data.ReminderItem
 import com.mygrok.app.data.SettingsStore
 import com.mygrok.app.data.StreamEvent
 import com.mygrok.app.data.SubagentTaskItem
+import com.mygrok.app.data.UploadedFileItem
 import com.mygrok.app.notify.YukiNotifier
 import com.mygrok.app.update.AppUpdater
 import com.mygrok.app.update.UpdateState
@@ -47,6 +49,8 @@ data class ChatUiState(
     val inputText: String = "",
     val attachedImageUri: Uri? = null,
     val attachedImageBase64: String? = null,
+    val attachedFiles: List<UploadedFileItem> = emptyList(),
+    val uploadingFile: Boolean = false,
     val isStreaming: Boolean = false,
     val streamingMessageId: String? = null,
     val streamingConvIds: Set<String> = emptySet(),
@@ -686,6 +690,69 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(attachedImageUri = null, attachedImageBase64 = null) }
     }
 
+    fun attachFile(uri: Uri) {
+        val resolver = getApplication<Application>().contentResolver
+        val mime = resolver.getType(uri).orEmpty()
+        if (mime.startsWith("image/")) {
+            attachImage(uri)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(uploadingFile = true, errorBanner = null) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    var filename = "file"
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) {
+                                val name = c.getString(idx)
+                                if (!name.isNullOrBlank()) filename = name
+                            }
+                        }
+                    }
+                    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IllegalStateException("无法读取所选文件")
+                    if (bytes.size > 50 * 1024 * 1024) {
+                        throw IllegalStateException("文件过大（上限 50MB）")
+                    }
+                    api.uploadFile(_uiState.value.settings, filename, bytes)
+                }
+            }
+            result.onSuccess { uploaded ->
+                _uiState.update {
+                    it.copy(
+                        uploadingFile = false,
+                        attachedFiles = it.attachedFiles + uploaded
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        uploadingFile = false,
+                        errorBanner = "上传文件失败: ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun removeAttachedFile(index: Int) {
+        _uiState.update { s ->
+            if (index in s.attachedFiles.indices) {
+                s.copy(attachedFiles = s.attachedFiles.filterIndexed { i, _ -> i != index })
+            } else {
+                s
+            }
+        }
+    }
+
+    private fun formatFileSize(size: Long): String = when {
+        size >= 1024L * 1024L -> String.format("%.1f MB", size.toDouble() / (1024.0 * 1024.0))
+        size >= 1024L -> String.format("%.1f KB", size.toDouble() / 1024.0)
+        else -> "$size B"
+    }
+
     private fun encodeUriToBase64(uri: Uri): String? {
         return runCatching {
             val resolver = getApplication<Application>().contentResolver
@@ -779,15 +846,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         val text = (overridePrompt ?: state.inputText).trim()
         val imgB64 = state.attachedImageBase64
-        if (text.isEmpty() && imgB64 == null) return
+        val files = state.attachedFiles
+        if (text.isEmpty() && imgB64 == null && files.isEmpty()) return
 
         val botName = state.conversations.firstOrNull { it.id == state.currentConversationId }?.title ?: "Yuki"
-        val effectivePrompt = text.ifEmpty { "请帮我分析这张图片" }
+        val effectivePrompt = text.ifEmpty {
+            if (files.isNotEmpty()) "请查看并处理我上传的文件" else "请帮我分析这张图片"
+        }
+        val displayContent = if (files.isNotEmpty()) {
+            val attLines = files.joinToString("\n") { f ->
+                "📎 ${f.filename} (${formatFileSize(f.size)}) -> ${f.path}"
+            }
+            "$effectivePrompt\n$attLines"
+        } else {
+            effectivePrompt
+        }
         val userMsg = MessageItem(
             id = "local-user-${UUID.randomUUID()}",
             conversationId = state.currentConversationId.orEmpty(),
             role = "user",
-            content = effectivePrompt,
+            content = displayContent,
             imageUrl = imgB64
         )
         val assistantLocalId = "local-ai-${UUID.randomUUID()}"
@@ -818,6 +896,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 inputText = if (overridePrompt == null) "" else it.inputText,
                 attachedImageUri = null,
                 attachedImageBase64 = null,
+                attachedFiles = emptyList(),
                 messages = it.messages + userMsg + assistantPlaceholder,
                 isStreaming = true,
                 streamingMessageId = assistantLocalId,
@@ -836,7 +915,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     settings = state.settings,
                     conversationId = state.currentConversationId,
                     message = effectivePrompt,
-                    imageBase64 = imgB64
+                    imageBase64 = imgB64,
+                    attachments = files
                 ).collect { ev ->
                     val streamKey = findStreamKeyByGen(myGen) ?: return@collect
                     val st = activeStreams[streamKey] ?: return@collect
@@ -924,6 +1004,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     val updated = s.messages.map { m ->
                                         if (m.id == assistantLocalId) {
                                             m.copy(
+                                                id = ev.message?.id?.ifBlank { m.id } ?: m.id,
                                                 conversationId = ev.message?.conversationId ?: m.conversationId,
                                                 content = finalText,
                                                 imageUrl = finalImage,

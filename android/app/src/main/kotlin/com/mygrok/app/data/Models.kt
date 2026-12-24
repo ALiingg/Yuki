@@ -152,3 +152,15 @@ data class ActiveTurnItem(
     @SerialName("tool_events") val toolEvents: List<String> = emptyList(),
     @SerialName("image_url") val imageUrl: String? = null
 )
+
+@Serializable
+data class UploadedFileItem(
+    val path: String = "",
+    @SerialName("abs_path") val absPath: String = "",
+    val filename: String = "",
+    val size: Long = 0L,
+    val sha256: String = "",
+    val url: String = "",
+    @SerialName("is_text") val isText: Boolean = false,
+    @SerialName("text_preview") val textPreview: String = ""
+)

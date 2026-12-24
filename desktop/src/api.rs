@@ -247,6 +247,26 @@ pub enum BgEvent {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadedFileItem {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub abs_path: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub is_text: bool,
+    #[serde(default)]
+    pub text_preview: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ActiveTurnItem {
     #[serde(default)]
@@ -599,12 +619,36 @@ impl YukiClient {
         Ok(())
     }
 
+    pub async fn upload_file(
+        &self,
+        cfg: &DesktopConfig,
+        local_path: &std::path::Path,
+    ) -> Result<UploadedFileItem> {
+        let bytes = tokio::fs::read(local_path).await?;
+        let fname = local_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file.bin".to_string());
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(fname);
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let resp = Self::apply_auth(
+            self.http
+                .post(Self::url(cfg, "/api/uploads"))
+                .multipart(form),
+            cfg,
+        )
+        .send()
+        .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
     pub async fn stream_chat(
         &self,
         cfg: &DesktopConfig,
         conversation_id: Option<String>,
         message: String,
         image_base64: Option<String>,
+        attachments: Vec<UploadedFileItem>,
         tx: async_channel::Sender<ChatStreamEvent>,
     ) {
         let mut payload = serde_json::json!({
@@ -615,6 +659,9 @@ impl YukiClient {
         });
         if let Some(img) = image_base64 {
             payload["image_base64"] = serde_json::Value::String(img);
+        }
+        if !attachments.is_empty() {
+            payload["attachments"] = serde_json::to_value(&attachments).unwrap_or_default();
         }
 
         let resp = match Self::apply_auth(

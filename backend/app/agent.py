@@ -107,6 +107,7 @@ async def stream_chat_turn(
     user_message: str,
     persona_id: str = "grok",
     image_base64: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
     model_override: str | None = None,
     enable_search: bool = True,
     reasoning_effort_override: str | None = None,
@@ -126,7 +127,38 @@ async def stream_chat_turn(
     is_worker_bot = conv.get("kind") == "worker"
     yield _sse("meta", {"conversation_id": conversation_id, "persona": persona_id})
 
-    # 2. Persist user message
+    # 2. Persist user message (with compact attachment summary if files were uploaded)
+    att_list = attachments or []
+    user_display_content = user_message
+    attachment_llm_context = ""
+    if att_list:
+        summary_lines = []
+        detail_blocks = []
+        for att in att_list:
+            fname = str(att.get("filename") or "file")
+            rel_p = str(att.get("path") or "")
+            abs_p = str(att.get("abs_path") or (f"/app/workspace/{rel_p}" if rel_p else ""))
+            sz = int(att.get("size") or 0)
+            sz_str = f"{sz / 1024:.1f} KB" if sz >= 1024 else f"{sz} B"
+            sha = str(att.get("sha256") or "")[:16]
+            summary_lines.append(f"📎 {fname} ({sz_str}) -> {rel_p}")
+            block = (
+                f"### 上传文件：{fname}\n"
+                f"- 工作区路径：`{rel_p}`\n"
+                f"- 容器绝对路径：`{abs_p}`\n"
+                f"- 大小：{sz_str} | SHA256前缀：`{sha}`\n"
+            )
+            preview = str(att.get("text_preview") or "")
+            if preview:
+                block += f"\n```text\n{preview[:8000]}\n```\n"
+            detail_blocks.append(block)
+        if "📎 " not in user_display_content:
+            user_display_content = f"{user_display_content}\n\n" + "\n".join(summary_lines)
+        attachment_llm_context = (
+            "\n\n【本轮用户上传的真实文件（已保存在 10400 工作区，Yuki 与所有子智能体均可直接通过 workspace_read 或 host_shell_exec 访问绝对路径）】\n"
+            + "\n".join(detail_blocks)
+        )
+
     user_img_data_url = (
         image_base64
         if (image_base64 and image_base64.startswith("data:"))
@@ -135,7 +167,7 @@ async def stream_chat_turn(
     database.add_message(
         conversation_id=conversation_id,
         role="user",
-        content=user_message,
+        content=user_display_content,
         image_url=user_img_data_url,
     )
 
@@ -206,19 +238,21 @@ async def stream_chat_turn(
     # 4. Build history messages
     history = database.list_messages(conversation_id, limit=24)
     oai_messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
-    for msg in history:
+    for idx_m, msg in enumerate(history):
+        is_latest_user = idx_m == len(history) - 1 and msg["role"] == "user"
+        msg_text = (msg["content"] + attachment_llm_context) if (is_latest_user and attachment_llm_context) else msg["content"]
         if msg["role"] == "user" and msg.get("image_url"):
             oai_messages.append(
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": msg["content"] or "请帮我看看这张图"},
+                        {"type": "text", "text": msg_text or "请帮我看看这张图"},
                         {"type": "image_url", "image_url": {"url": msg["image_url"]}},
                     ],
                 }
             )
         else:
-            oai_messages.append({"role": msg["role"], "content": msg["content"]})
+            oai_messages.append({"role": msg["role"], "content": msg_text})
 
     # 5. Stream with up to 6 tool-call rounds (Master Yuki = brain; Worker Bot = direct execution)
     oai = client or _build_client()

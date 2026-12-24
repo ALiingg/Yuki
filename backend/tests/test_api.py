@@ -331,3 +331,27 @@ def test_persistent_subagent_sessions_and_orchestration():
         assert snap["session"]["history_messages"] == 2
     finally:
         os.remove(path)
+
+
+def test_file_upload_and_download():
+    client, path, _ws = _make_client()
+    try:
+        md_bytes = "# 魁北克城行程\n- 12月27日出发\n".encode("utf-8")
+        r = client.post(
+            "/api/uploads",
+            files={"file": ("trip_plan.md", md_bytes, "text/markdown")},
+        )
+        assert r.status_code == 200
+        info = r.json()
+        assert info["filename"] == "trip_plan.md"
+        assert info["path"].startswith("uploads/")
+        assert info["is_text"] is True
+        assert "魁北克城行程" in info["text_preview"]
+        assert info["size"] == len(md_bytes)
+        assert len(info["sha256"]) == 64
+
+        dl = client.get(info["url"])
+        assert dl.status_code == 200
+        assert dl.content == md_bytes
+    finally:
+        os.remove(path)
