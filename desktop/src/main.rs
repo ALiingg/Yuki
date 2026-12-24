@@ -5,6 +5,7 @@ mod app;
 mod icons;
 mod markdown;
 mod motion;
+mod pc_bridge;
 mod platform;
 mod theme;
 mod updater;

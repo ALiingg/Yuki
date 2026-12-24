@@ -6,6 +6,10 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DesktopConfig {
     pub server_url: String,
@@ -16,6 +20,9 @@ pub struct DesktopConfig {
     /// Target frame rate cap: 0 = auto (follow monitor Hz), or explicit 60 / 120 / 240.
     #[serde(default)]
     pub target_fps: u32,
+    /// Allow 10400 Yuki & subagents to access this Windows PC via reverse bridge (no SSH).
+    #[serde(default = "default_true")]
+    pub pc_bridge_enabled: bool,
 }
 
 impl Default for DesktopConfig {
@@ -27,6 +34,7 @@ impl Default for DesktopConfig {
             enable_search: true,
             dark_mode: None,
             target_fps: 0,
+            pc_bridge_enabled: true,
         }
     }
 }

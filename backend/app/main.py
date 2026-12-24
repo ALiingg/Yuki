@@ -16,6 +16,7 @@ from app.codex_runtime import (
     logout_codex,
     start_codex_device_login,
 )
+from app.pc_bridge import get_pc_status, pc_command_stream, submit_pc_job_result
 from app.config import settings
 from app.db import db
 from app.infra import full_infra_health_report, get_docker_logs, list_docker_containers
@@ -512,6 +513,37 @@ async def codex_login_start_api() -> dict[str, Any]:
 @app.post("/api/codex/logout", dependencies=[Depends(verify_auth)])
 async def codex_logout_api() -> dict[str, Any]:
     return await logout_codex()
+
+
+# --- Windows PC Companion Bridge (Zero-SSH Reverse Channel) ---
+
+
+@app.get("/api/pc/status", dependencies=[Depends(verify_auth)])
+async def pc_status_api() -> dict[str, Any]:
+    return get_pc_status()
+
+
+@app.get("/api/pc/stream", dependencies=[Depends(verify_auth)])
+async def pc_stream_api(
+    hostname: str = "Windows-PC",
+    username: str = "",
+    os_name: str = "windows",
+) -> StreamingResponse:
+    return StreamingResponse(
+        pc_command_stream(hostname=hostname, username=username, os_name=os_name),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/pc/result/{job_id}", dependencies=[Depends(verify_auth)])
+async def pc_result_api(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    ok = submit_pc_job_result(job_id, payload)
+    return {"ok": ok}
 
 
 class InternalToolReq(BaseModel):

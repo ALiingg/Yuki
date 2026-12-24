@@ -2546,7 +2546,82 @@ impl YukiDesktopApp {
                     ),
             )
             .child(self.render_codex_settings_card(p, cx))
+            .child(self.render_pc_bridge_settings_card(p, cx))
             .child(self.render_update_settings_card(p, cx))
+    }
+
+    fn render_pc_bridge_settings_card(
+        &self,
+        p: &ArgusPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let enabled = self.config.pc_bridge_enabled;
+        let connected = self.is_pc_bridge_connected();
+        let host = crate::pc_bridge::local_hostname();
+        let status_txt = if !enabled {
+            "已暂停".to_string()
+        } else if connected {
+            format!("已连接 · {host}")
+        } else {
+            "正在连接 10400…".to_string()
+        };
+        let status_col = if enabled && connected { p.success } else { p.ink_3 };
+
+        div()
+            .w_full()
+            .max_w(px(640.))
+            .p_5()
+            .rounded(px(12.))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.border_strong)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.ink)
+                            .child("本机电脑访问桥接（免 SSH）"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status_col)
+                            .child(status_txt),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.ink_2)
+                    .child("由桌面端直接与 10400 保持反向通道：授权 Yuki 与子机器人读写本机文件、静默执行 PowerShell、截取当前屏幕与打开软件/网页。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("pc-bridge-toggle")
+                            .primary()
+                            .small()
+                            .label(if enabled {
+                                "暂停本机访问"
+                            } else {
+                                "开启本机访问"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_pc_bridge(cx);
+                            })),
+                    ),
+            )
     }
 
     fn render_codex_settings_card(

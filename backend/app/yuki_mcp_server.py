@@ -59,6 +59,12 @@ EXPOSED_TOOL_NAMES = {
     "senmaas_prod_logs",
     "senmaas_archive_set_limit",
     "senmaas_ssh_exec",
+    "pc_exec",
+    "pc_read_file",
+    "pc_write_file",
+    "pc_list_dir",
+    "pc_screenshot",
+    "pc_open",
 }
 
 

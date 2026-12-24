@@ -296,7 +296,8 @@ async def stream_chat_turn(
             system_content
             + "\n\n【Codex 原生运行环境提示】你当前正运行在 10400 的原生 Codex 引擎中，可直接调用原生终端/文件/联网工具，"
             "同时也已挂载 `yuki_swarm` MCP 服务器（含 delegate_task / create_bot / message_peer / handoff_task / "
-            "blackboard_read / blackboard_update / save_memory / search_memory / senmaas_* 等工具）。"
+            "blackboard_read / blackboard_update / save_memory / search_memory / senmaas_*，以及直接访问用户当前 Windows 个人电脑的 "
+            "pc_exec / pc_read_file / pc_write_file / pc_list_dir / pc_screenshot / pc_open 工具，无需 SSH，直接通过 Yuki 桌面端桥接执行）。"
         )
         try:
             async for cev in stream_codex_turn(

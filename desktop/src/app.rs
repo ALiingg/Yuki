@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -132,6 +133,8 @@ pub struct YukiDesktopApp {
     // Auto-updater (GitHub Releases)
     pub update_status: UpdateStatus,
     pub update_dismissed: bool,
+    pub pc_bridge_enabled_flag: Arc<AtomicBool>,
+    pub pc_bridge_connected_flag: Arc<AtomicBool>,
     pub _keystroke_sub: Subscription,
 }
 
@@ -225,6 +228,15 @@ impl YukiDesktopApp {
                 .placeholder("默认模型名")
         });
 
+        let pc_bridge_enabled_flag = Arc::new(AtomicBool::new(config.pc_bridge_enabled));
+        let pc_bridge_connected_flag = Arc::new(AtomicBool::new(false));
+        crate::pc_bridge::spawn_pc_bridge(
+            rt.clone(),
+            config.clone(),
+            pc_bridge_enabled_flag.clone(),
+            pc_bridge_connected_flag.clone(),
+        );
+
         let mut app = Self {
             rt,
             client: YukiClient::new(),
@@ -317,6 +329,8 @@ impl YukiDesktopApp {
             codex_status: CodexStatusResp::default(),
             update_status: UpdateStatus::Idle,
             update_dismissed: false,
+            pc_bridge_enabled_flag,
+            pc_bridge_connected_flag,
             _keystroke_sub: keystroke_sub,
         };
 
@@ -2219,6 +2233,23 @@ impl YukiDesktopApp {
             }
         })
         .detach();
+    }
+
+    pub fn toggle_pc_bridge(&mut self, cx: &mut Context<Self>) {
+        let next = !self.config.pc_bridge_enabled;
+        self.config.pc_bridge_enabled = next;
+        let _ = self.config.save();
+        self.pc_bridge_enabled_flag.store(next, Ordering::Relaxed);
+        if next {
+            self.set_banner("已开启本机 Windows 电脑访问桥接（免 SSH）", false, cx);
+        } else {
+            self.set_banner("已暂停本机 Windows 电脑访问桥接", false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn is_pc_bridge_connected(&self) -> bool {
+        self.pc_bridge_connected_flag.load(Ordering::Relaxed)
     }
 
     pub fn switch_engine_mode(&mut self, mode: String, cx: &mut Context<Self>) {

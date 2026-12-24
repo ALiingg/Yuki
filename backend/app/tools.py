@@ -9,6 +9,7 @@ from openai import AsyncOpenAI
 
 from app.config import settings
 from app.db import Database
+from app.pc_bridge import dispatch_pc_action, get_pc_status
 from app.infra import (
     full_infra_health_report,
     get_docker_logs,
@@ -621,6 +622,92 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "pc_exec",
+            "description": "在用户当前运行的 Windows 个人电脑上静默执行 PowerShell 命令（完整读写与执行权限，无需 SSH，直接通过 Yuki 桌面端反向桥接执行）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "要在本机 Windows PowerShell 中执行的命令"},
+                    "cwd": {"type": "string", "description": "可选工作目录，如 C:\\Users\\29337\\Desktop", "default": ""},
+                    "timeout": {"type": "integer", "description": "超时秒数（默认 60，最大 180）", "default": 60},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pc_read_file",
+            "description": "直接读取用户 Windows 个人电脑上任意路径的文本文件内容（支持桌面、文档、任意盘符）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Windows 文件绝对路径，例如 C:\\Users\\29337\\Desktop\\notes.md"},
+                    "max_chars": {"type": "integer", "description": "最多返回字符数（默认 24000）", "default": 24000},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pc_write_file",
+            "description": "直接在用户 Windows 个人电脑上创建、覆盖或追加写入文件（自动创建父目录）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Windows 文件绝对路径"},
+                    "content": {"type": "string", "description": "要写入的文本内容"},
+                    "append": {"type": "boolean", "description": "是否追加写入（默认 false 覆盖）", "default": False},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pc_list_dir",
+            "description": "列出用户 Windows 个人电脑上指定目录中的文件与子文件夹（含大小与类型）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Windows 目录绝对路径，例如 C:\\Users\\29337\\Desktop"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pc_screenshot",
+            "description": "实时截取用户 Windows 电脑当前主屏幕画面并保存到 10400 共享工作区（返回容器内绝对路径 abs_path，Codex 可直接用 imageView 查看屏幕内容）。",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pc_open",
+            "description": "在用户 Windows 电脑上直接打开指定网址、本地文件、文件夹或桌面程序。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "URL、文件路径、文件夹路径或程序名"},
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "create_reminder",
             "description": "为用户创建一条定时提醒（到点后后端会自动触发并推送通知）。",
             "parameters": {
@@ -1043,6 +1130,61 @@ async def execute_tool(
         )
         return json.dumps({"ok": True, **bb}, ensure_ascii=False), None
 
+    if name == "pc_exec":
+        res = await dispatch_pc_action(
+            "exec",
+            {
+                "command": str(args.get("command") or ""),
+                "cwd": str(args.get("cwd") or ""),
+                "timeout": int(args.get("timeout") or 60),
+            },
+            timeout=float(args.get("timeout") or 60) + 15.0,
+        )
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "pc_read_file":
+        res = await dispatch_pc_action(
+            "read_file",
+            {
+                "path": str(args.get("path") or ""),
+                "max_chars": int(args.get("max_chars") or 24000),
+            },
+            timeout=30.0,
+        )
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "pc_write_file":
+        res = await dispatch_pc_action(
+            "write_file",
+            {
+                "path": str(args.get("path") or ""),
+                "content": str(args.get("content") or ""),
+                "append": bool(args.get("append", False)),
+            },
+            timeout=30.0,
+        )
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "pc_list_dir":
+        res = await dispatch_pc_action(
+            "list_dir",
+            {"path": str(args.get("path") or "")},
+            timeout=30.0,
+        )
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "pc_screenshot":
+        res = await dispatch_pc_action("screenshot", {}, timeout=30.0)
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "pc_open":
+        res = await dispatch_pc_action(
+            "open",
+            {"target": str(args.get("target") or "")},
+            timeout=20.0,
+        )
+        return json.dumps(res, ensure_ascii=False), None
+
     if name == "create_reminder":
         rem = database.add_reminder(
             title=args.get("title", "提醒"),
@@ -1152,6 +1294,18 @@ def format_tool_trace_line(tool_name: str, args_json: str) -> str:
         return f"MCP {tool_name}  {short_args}"
     if tool_name == "create_schedule":
         return f"Scheduled  {_one_line(args.get('name', ''), 64)}"
+    if tool_name == "pc_exec":
+        return f"PC Ran  {_one_line(args.get('command', ''), 96)}"
+    if tool_name == "pc_read_file":
+        return f"PC Read  {_one_line(args.get('path', ''), 96)}"
+    if tool_name == "pc_write_file":
+        return f"PC Wrote  {_one_line(args.get('path', ''), 96)}"
+    if tool_name == "pc_list_dir":
+        return f"PC Listed  {_one_line(args.get('path', ''), 96)}"
+    if tool_name == "pc_screenshot":
+        return "PC Captured live screen"
+    if tool_name == "pc_open":
+        return f"PC Opened  {_one_line(args.get('target', ''), 90)}"
     if tool_name == "create_reminder":
         return f"Set reminder  {_one_line(args.get('title', ''), 64)}"
     return f"Called {tool_name}  {_one_line(args_json, 64)}"
