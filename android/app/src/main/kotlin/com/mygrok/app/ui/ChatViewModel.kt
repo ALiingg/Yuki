@@ -296,8 +296,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                             s.messages.map { m ->
                                                 if (m.id == finalMsg.id || m.id == ev.messageId) finalMsg else m
                                             }
+                                        } else if (hadTakeover) {
+                                            val dupTail = s.messages.lastOrNull()?.let {
+                                                it.role == "assistant" && it.content == finalMsg.content
+                                            } == true
+                                            if (dupTail) s.messages else s.messages + finalMsg
                                         } else {
-                                            s.messages + finalMsg
+                                            s.messages
                                         }
                                     } else {
                                         s.messages

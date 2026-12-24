@@ -9039,7 +9039,7 @@ dependencies = [
 
 [[package]]
 name = "yuki-desktop"
-version = "1.0.16"
+version = "1.0.17"
 dependencies = [
  "anyhow",
  "arboard",

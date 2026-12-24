@@ -725,21 +725,34 @@ impl YukiDesktopApp {
                                     if app.active_streams.contains_key(&conversation_id) {
                                         continue;
                                     }
-                                    app.active_takeovers.remove(&conversation_id);
+                                    let had_takeover =
+                                        app.active_takeovers.remove(&conversation_id).is_some();
                                     let same = app.current_conv_id.is_none()
                                         || app.current_conv_id.as_deref()
                                             == Some(conversation_id.as_str());
                                     if same {
                                         if let Some(msg) = message {
-                                            if let Some(existing) =
-                                                app.messages.iter_mut().find(|m| m.id == msg.id || m.id == message_id)
-                                            {
+                                            if let Some(existing) = app.messages.iter_mut().find(
+                                                |m| m.id == msg.id || m.id == message_id,
+                                            ) {
                                                 *existing = msg;
-                                            } else {
-                                                app.messages.push(msg);
+                                                app.ensure_message_images_loaded(cx);
+                                                need_scroll = true;
+                                            } else if had_takeover {
+                                                let dup_tail = app
+                                                    .messages
+                                                    .last()
+                                                    .map(|m| {
+                                                        m.role == "assistant"
+                                                            && m.content == msg.content
+                                                    })
+                                                    .unwrap_or(false);
+                                                if !dup_tail {
+                                                    app.messages.push(msg);
+                                                    app.ensure_message_images_loaded(cx);
+                                                    need_scroll = true;
+                                                }
                                             }
-                                            app.ensure_message_images_loaded(cx);
-                                            need_scroll = true;
                                         }
                                     }
                                     app.refresh_conversations(cx);
@@ -1448,6 +1461,9 @@ impl YukiDesktopApp {
                                                         .iter_mut()
                                                         .find(|m| m.id == ai_id)
                                                     {
+                                                        if !sv.id.is_empty() {
+                                                            m.id = sv.id;
+                                                        }
                                                         if !sv.content.is_empty() {
                                                             m.content = sv.content;
                                                         }
