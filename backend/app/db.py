@@ -822,6 +822,21 @@ class Database:
             cur = conn.execute("DELETE FROM subagent_tasks WHERE id = ?", (task_id,))
             return cur.rowcount > 0
 
+    def fail_orphaned_running_tasks(self) -> int:
+        now = _utc_now()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE subagent_tasks
+                SET status = 'failed',
+                    progress_text = '服务重启已中止',
+                    updated_at = ?
+                WHERE status = 'running'
+                """,
+                (now,),
+            )
+            return cur.rowcount
+
     # --- MCP Servers ---
 
     def _deserialize_mcp(self, row: sqlite3.Row) -> dict[str, Any]:

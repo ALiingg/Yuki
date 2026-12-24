@@ -11,6 +11,8 @@ from openai import AsyncOpenAI, BadRequestError
 
 from app.config import settings
 from app.db import Database
+from app.personas import get_persona
+from app.reasoning import choose_reasoning_effort
 from app.tools import execute_tool, get_tool_definitions
 from app.workspace import workspace
 
@@ -213,9 +215,9 @@ async def _run_subagent_worker(
         if not final_answer:
             final_answer = f"「{title}」后台任务已执行完成。"
 
-        # Auto-archive report to Yuki's workspace/reports/
+        # Auto-archive full raw report to Yuki's workspace/reports/
+        report_path = f"reports/{date_prefix}-{_safe_report_slug(title)}.md"
         try:
-            report_path = f"reports/{date_prefix}-{_safe_report_slug(title)}.md"
             workspace.write_file(
                 report_path,
                 f"# {title}\n\n- 时间：{now_local}\n- 任务目标：{goal}\n\n---\n\n{final_answer}\n",
@@ -223,15 +225,82 @@ async def _run_subagent_worker(
         except Exception as exc:
             logger.warning("Failed to archive subagent report to workspace: %s", exc)
 
+        # Main Brain Yuki Takeover: synthesize subagent findings in Yuki's own persona & context
+        takeover_text = ""
+        try:
+            updated_progress = database.update_subagent_task(
+                task_id, progress_text="Yuki 主脑正在接管整理结论…"
+            )
+            if updated_progress:
+                event_bus.publish("task_update", {"task": updated_progress})
+
+            conv = database.get_conversation(conversation_id) if conversation_id else None
+            persona = get_persona(conv["persona"] if conv else "grok")
+            recent_msgs = database.list_messages(conversation_id, limit=8) if conversation_id else []
+            history_lines = []
+            for rm in recent_msgs[-6:]:
+                who = "用户" if rm["role"] == "user" else "Yuki"
+                history_lines.append(f"{who}：{rm['content'][:260]}")
+            history_ctx = "\n".join(history_lines)
+
+            brain_model = cfg["default_model"]
+            brain_effort, _ = choose_reasoning_effort(
+                f"{title}\n{goal}\n{final_answer[:600]}",
+                configured=cfg.get("reasoning_effort", "auto"),
+            )
+            takeover_prompt = (
+                f"{persona.system_prompt}\n\n"
+                f"当前时间：{now_local}\n"
+                "【接管汇报指令】：你刚才派给后台子智能体（gpt-6.2-sol）的执行任务已经完成了。"
+                "现在请你以你自己的主脑身份和人格口吻**接管结果并主动汇报给用户**：\n"
+                "1. 先用自然亲切的一句话自然承接（不要生硬套模板或原样照搬机器日志）。\n"
+                "2. 提炼保留所有关键数据、状态、表格、链接与核心结论，不要丢重要信息。\n"
+                "3. 结合你们刚才的上下文，动脑给出你的分析判断和清晰可执行的下一步建议（如果子智能体遇到权限/工具卡点，明确告诉用户原因和下一步该怎么配合推进）。\n"
+                "4. 直接输出给用户的最终回复（Markdown 格式，简洁有力）。"
+            )
+            takeover_user = (
+                f"【最近对话上下文】\n{history_ctx or '（无）'}\n\n"
+                f"【后台子智能体已完成任务】\n"
+                f"- 任务标题：{title}\n"
+                f"- 任务目标：{goal}\n"
+                f"- 已归档路径：{report_path}\n\n"
+                f"【子智能体执行回报】\n{final_answer}"
+            )
+            brain_kwargs: dict[str, Any] = {
+                "model": brain_model,
+                "messages": [
+                    {"role": "system", "content": takeover_prompt},
+                    {"role": "user", "content": takeover_user},
+                ],
+                "stream": False,
+            }
+            if brain_effort and brain_effort not in ("none", "off", "disabled"):
+                try:
+                    brain_resp = await oai.chat.completions.create(
+                        **brain_kwargs, reasoning_effort=brain_effort
+                    )
+                except BadRequestError:
+                    brain_resp = await oai.chat.completions.create(**brain_kwargs)
+            else:
+                brain_resp = await oai.chat.completions.create(**brain_kwargs)
+            takeover_text = (brain_resp.choices[0].message.content or "").strip()
+        except Exception as exc:
+            logger.warning("Main brain takeover failed for task %s: %s", task_id, exc)
+
         completed_task = database.update_subagent_task(
             task_id,
             status="done",
-            progress_text="已完成（已归档至工作区）",
+            progress_text="已完成 · Yuki 已接管汇报",
             result=final_answer,
             image_url=generated_image_url,
         )
 
-        report_content = f"【后台子智能体已完成 · {title}】\n\n{final_answer}"
+        report_content = (
+            f"【后台子智能体已完成 · {title}】\n\n{takeover_text}"
+            if takeover_text
+            else f"【后台子智能体已完成 · {title}】\n\n{final_answer}"
+        )
+        spoken_body = takeover_text or final_answer
         saved_msg = None
         if conversation_id and database.get_conversation(conversation_id):
             saved_msg = database.add_message(
@@ -239,7 +308,7 @@ async def _run_subagent_worker(
                 role="assistant",
                 content=report_content,
                 image_url=generated_image_url,
-                tool_events=[f"子智能体完成：{title}"] + tool_log[-2:],
+                tool_events=[f"Yuki 主脑已接管汇报：{title}"] + tool_log[-2:],
             )
 
         event_bus.publish(
@@ -247,7 +316,7 @@ async def _run_subagent_worker(
             {
                 "task": completed_task,
                 "message": saved_msg,
-                "spoken_summary": f"刚才交给后台处理的{title}已经完成了。{final_answer[:90]}",
+                "spoken_summary": f"刚才交给后台处理的{title}已经完成了。{spoken_body[:90]}",
             },
         )
     except Exception as exc:

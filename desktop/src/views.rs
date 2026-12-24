@@ -720,59 +720,65 @@ impl YukiDesktopApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(self.conversations.iter().enumerate().map(|(i, conv)| {
-                        let selected = self.current_conv_id.as_deref() == Some(conv.id.as_str());
-                        let cid = conv.id.clone();
-                        let cid_del = conv.id.clone();
-                        let hbg = p.hover;
-                        let sbg = p.layer_strong;
+                    .child(
                         div()
-                            .id(("conv-row", i))
                             .w_full()
-                            .px_2p5()
-                            .py_2()
-                            .rounded(px(7.))
-                            .cursor_pointer()
-                            .bg(if selected { sbg } else { Hsla::transparent_black() })
-                            .border_1()
-                            .border_color(if selected { p.border_strong } else { Hsla::transparent_black() })
-                            .hover(move |s| s.bg(if selected { sbg } else { hbg }))
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
                             .gap_1()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_conversation(cid.clone(), cx);
-                            }))
-                            .child(
+                            .flex_shrink_0()
+                            .children(self.conversations.iter().enumerate().map(|(i, conv)| {
+                                let selected = self.current_conv_id.as_deref() == Some(conv.id.as_str());
+                                let cid = conv.id.clone();
+                                let cid_del = conv.id.clone();
+                                let hbg = p.hover;
+                                let sbg = p.layer_strong;
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_size(px(12.5))
-                                    .text_color(if selected { p.ink } else { p.ink_2 })
-                                    .child(conv.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .id(("conv-del", i))
-                                    .px_1()
-                                    .rounded(px(4.))
-                                    .text_size(px(12.))
-                                    .text_color(p.ink_3)
-                                    .hover(|s| s.text_color(rgb(0xff6a5c)))
+                                    .id(("conv-row", i))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .px_2p5()
+                                    .py_2()
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .bg(if selected { sbg } else { Hsla::transparent_black() })
+                                    .border_1()
+                                    .border_color(if selected { p.border_strong } else { Hsla::transparent_black() })
+                                    .hover(move |s| s.bg(if selected { sbg } else { hbg }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.delete_conversation(cid_del.clone(), cx);
+                                        this.select_conversation(cid.clone(), cx);
                                     }))
-                                    .child("×"),
-                            )
-                    })),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.5))
+                                            .text_color(if selected { p.ink } else { p.ink_2 })
+                                            .child(conv.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("conv-del", i))
+                                            .px_1()
+                                            .rounded(px(4.))
+                                            .text_size(px(12.))
+                                            .text_color(p.ink_3)
+                                            .hover(|s| s.text_color(rgb(0xff6a5c)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.delete_conversation(cid_del.clone(), cx);
+                                            }))
+                                            .child("×"),
+                                    )
+                            })),
+                    ),
             );
 
         // Message stream or welcome view
@@ -1201,42 +1207,49 @@ impl YukiDesktopApp {
                             .border_1()
                             .border_color(p.border)
                             .p_2()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .children(self.ws_files.iter().enumerate().map(|(i, f)| {
-                                let active =
-                                    self.ws_active_path.as_deref() == Some(f.path.as_str());
-                                let fp = f.path.clone();
-                                let hbg = p.hover;
-                                let abg = p.accent_soft;
+                            .child(
                                 div()
-                                    .id(("ws-file", i))
-                                    .px_2p5()
-                                    .py_2()
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .bg(if active { abg } else { Hsla::transparent_black() })
-                                    .hover(move |s| s.bg(if active { abg } else { hbg }))
+                                    .w_full()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_workspace_file(fp.clone(), window, cx);
-                                    }))
-                                    .child(
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .children(self.ws_files.iter().enumerate().map(|(i, f)| {
+                                        let active =
+                                            self.ws_active_path.as_deref() == Some(f.path.as_str());
+                                        let fp = f.path.clone();
+                                        let hbg = p.hover;
+                                        let abg = p.accent_soft;
                                         div()
-                                            .text_size(px(12.5))
-                                            .text_color(if active { p.accent } else { p.ink })
-                                            .child(f.path.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(p.ink_3)
-                                            .child(format!("{}B", f.size)),
-                                    )
-                            })),
+                                            .id(("ws-file", i))
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .px_2p5()
+                                            .py_2()
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .bg(if active { abg } else { Hsla::transparent_black() })
+                                            .hover(move |s| s.bg(if active { abg } else { hbg }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_workspace_file(fp.clone(), window, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(if active { p.accent } else { p.ink })
+                                                    .child(f.path.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(p.ink_3)
+                                                    .child(format!("{}B", f.size)),
+                                            )
+                                    })),
+                            ),
                     )
                     .child(
                         div()
@@ -1371,93 +1384,101 @@ impl YukiDesktopApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(self.memories.iter().enumerate().map(|(i, m)| {
-                        let mid = m.id.clone();
-                        let mid_del = m.id.clone();
-                        let next_pin = !m.pinned;
+                    .child(
                         div()
-                            .id(("mem-card", i))
                             .w_full()
-                            .rounded(px(8.))
-                            .bg(p.card_bg)
-                            .border_1()
-                            .border_color(if m.pinned {
-                                Hsla::from(p.accent)
-                            } else {
-                                p.border
-                            })
-                            .p_3()
                             .flex()
-                            .items_start()
-                            .justify_between()
-                            .gap_3()
-                            .child(
+                            .flex_col()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .children(self.memories.iter().enumerate().map(|(i, m)| {
+                                let mid = m.id.clone();
+                                let mid_del = m.id.clone();
+                                let next_pin = !m.pinned;
                                 div()
-                                    .flex_1()
+                                    .id(("mem-card", i))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .rounded(px(8.))
+                                    .bg(p.card_bg)
+                                    .border_1()
+                                    .border_color(if m.pinned {
+                                        Hsla::from(p.accent)
+                                    } else {
+                                        p.border
+                                    })
+                                    .p_3()
                                     .flex()
-                                    .flex_col()
-                                    .gap_1()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap_3()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
-                                            .items_center()
-                                            .gap_2()
+                                            .flex_col()
+                                            .gap_1()
                                             .child(
                                                 div()
-                                                    .text_size(px(13.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.ink)
-                                                    .child(if m.pinned {
-                                                        format!("📌 {}", m.title)
-                                                    } else {
-                                                        m.title.clone()
-                                                    }),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(p.ink)
+                                                            .child(if m.pinned {
+                                                                format!("📌 {}", m.title)
+                                                            } else {
+                                                                m.title.clone()
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded(px(99.))
+                                                            .bg(p.accent_soft)
+                                                            .text_size(px(10.5))
+                                                            .text_color(p.accent)
+                                                            .child(m.category.clone()),
+                                                    ),
                                             )
                                             .child(
                                                 div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded(px(99.))
-                                                    .bg(p.accent_soft)
-                                                    .text_size(px(10.5))
-                                                    .text_color(p.accent)
-                                                    .child(m.category.clone()),
+                                                    .text_size(px(13.))
+                                                    .text_color(p.ink_2)
+                                                    .child(m.content.clone()),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(13.))
-                                            .text_color(p.ink_2)
-                                            .child(m.content.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_1p5()
-                                    .child(
-                                        Button::new(("mem-pin", i))
-                                            .ghost()
-                                            .xsmall()
-                                            .label(if m.pinned { "取消置顶" } else { "置顶" })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_pin_memory(mid.clone(), next_pin, cx);
-                                            })),
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .gap_1p5()
+                                            .child(
+                                                Button::new(("mem-pin", i))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label(if m.pinned { "取消置顶" } else { "置顶" })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_pin_memory(mid.clone(), next_pin, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("mem-del", i))
+                                                    .danger()
+                                                    .xsmall()
+                                                    .label("删除")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.delete_memory(mid_del.clone(), cx);
+                                                    })),
+                                            ),
                                     )
-                                    .child(
-                                        Button::new(("mem-del", i))
-                                            .danger()
-                                            .xsmall()
-                                            .label("删除")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.delete_memory(mid_del.clone(), cx);
-                                            })),
-                                    ),
-                            )
-                    })),
+                            })),
+                    ),
             )
     }
 
@@ -1534,105 +1555,112 @@ impl YukiDesktopApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(self.tasks.iter().enumerate().map(|(i, t)| {
-                        let tid = t.id.clone();
-                        let running = t.status == "running";
-                        let done = t.status == "done";
-                        let status_color = if running {
-                            p.accent
-                        } else if done {
-                            p.success
-                        } else {
-                            p.danger
-                        };
+                    .child(
                         div()
-                            .id(("task-card", i))
                             .w_full()
-                            .rounded(px(8.))
-                            .bg(p.card_bg)
-                            .border_1()
-                            .border_color(if running {
-                                Hsla::from(p.accent)
-                            } else {
-                                p.border
-                            })
-                            .overflow_hidden()
                             .flex()
                             .flex_col()
-                            .when(running, |el| {
-                                el.child(progress_sweep_bar(("task-sweep", i), p.accent))
-                            })
-                            .child(
+                            .gap_2p5()
+                            .flex_shrink_0()
+                            .children(self.tasks.iter().enumerate().map(|(i, t)| {
+                                let tid = t.id.clone();
+                                let running = t.status == "running";
+                                let done = t.status == "done";
+                                let status_color = if running {
+                                    p.accent
+                                } else if done {
+                                    p.success
+                                } else {
+                                    p.danger
+                                };
+                                let body_md = if t.result.is_empty() {
+                                    t.goal.clone()
+                                } else {
+                                    t.result.clone()
+                                };
                                 div()
-                                    .p_3()
+                                    .id(("task-card", i))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .rounded(px(8.))
+                                    .bg(p.card_bg)
+                                    .border_1()
+                                    .border_color(if running {
+                                        Hsla::from(p.accent)
+                                    } else {
+                                        p.border
+                                    })
+                                    .overflow_hidden()
                                     .flex()
-                                    .items_start()
-                                    .justify_between()
-                                    .gap_3()
+                                    .flex_col()
+                                    .when(running, |el| {
+                                        el.child(progress_sweep_bar(("task-sweep", i), p.accent))
+                                    })
                                     .child(
                                         div()
-                                            .flex_1()
+                                            .p_3()
                                             .flex()
-                                            .flex_col()
-                                            .gap_1()
+                                            .items_start()
+                                            .justify_between()
+                                            .gap_3()
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .flex()
-                                                    .items_center()
+                                                    .flex_col()
                                                     .gap_2()
-                                                    .when(running, |el| {
-                                                        el.child(snowflake_emblem(
-                                                            ("task-snow", i),
-                                                            16.0,
-                                                            p.ink,
-                                                            p.accent,
-                                                            p.card_bg,
-                                                            true,
-                                                        ))
-                                                    })
                                                     .child(
                                                         div()
-                                                            .text_size(px(14.))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(p.ink)
-                                                            .child(t.title.clone()),
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .when(running, |el| {
+                                                                el.child(snowflake_emblem(
+                                                                    ("task-snow", i),
+                                                                    16.0,
+                                                                    p.ink,
+                                                                    p.accent,
+                                                                    p.card_bg,
+                                                                    true,
+                                                                ))
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(14.))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(p.ink)
+                                                                    .child(t.title.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px_2()
+                                                                    .py_0p5()
+                                                                    .rounded(px(99.))
+                                                                    .bg(p.layer_strong)
+                                                                    .text_size(px(11.))
+                                                                    .text_color(status_color)
+                                                                    .child(t.progress_text.clone()),
+                                                            ),
                                                     )
-                                                    .child(
-                                                        div()
-                                                            .px_2()
-                                                            .py_0p5()
-                                                            .rounded(px(99.))
-                                                            .bg(p.layer_strong)
-                                                            .text_size(px(11.))
-                                                            .text_color(status_color)
-                                                            .child(t.progress_text.clone()),
-                                                    ),
+                                                    .child(render_markdown(p, 5000 + i, &body_md)),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
-                                                    .text_color(p.ink_2)
-                                                    .child(if t.result.is_empty() {
-                                                        t.goal.clone()
-                                                    } else {
-                                                        t.result.clone()
-                                                    }),
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        Button::new(("task-del", i))
+                                                            .danger()
+                                                            .xsmall()
+                                                            .label("删除")
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.delete_task(tid.clone(), cx);
+                                                            })),
+                                                    ),
                                             ),
                                     )
-                                    .child(
-                                        Button::new(("task-del", i))
-                                            .danger()
-                                            .xsmall()
-                                            .label("删除")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.delete_task(tid.clone(), cx);
-                                            })),
-                                    ),
-                            )
-                    })),
+                            })),
+                    ),
             )
     }
 

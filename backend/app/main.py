@@ -36,6 +36,7 @@ ADMIN_HTML_PATH = Path(__file__).parent / "static" / "admin.html"
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     workspace.ensure_initialized()
+    db.fail_orphaned_running_tasks()
     start_scheduler()
     try:
         yield
