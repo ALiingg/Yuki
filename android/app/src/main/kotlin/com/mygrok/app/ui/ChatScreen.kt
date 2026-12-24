@@ -33,8 +33,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -1121,6 +1123,7 @@ private fun YukiHubSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var tabIndex by remember { mutableIntStateOf(initialTab) }
     var newMemText by remember { mutableStateOf("") }
+    var inspectedTask by remember { mutableStateOf<SubagentTaskItem?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1169,27 +1172,25 @@ private fun YukiHubSheet(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .border(1.dp, statusColor.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                                        .clickable { inspectedTask = task }
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalAlignment = Alignment.Top
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .padding(top = 5.dp)
                                                 .size(8.dp)
                                                 .clip(CircleShape)
                                                 .background(statusColor)
                                         )
                                         Spacer(Modifier.width(10.dp))
                                         Column(modifier = Modifier.weight(1f)) {
-                                            Text(task.title, color = GrokTextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                            Text(task.progressText, color = statusColor, fontSize = 12.sp)
-                                            if (task.result.isNotBlank()) {
-                                                Spacer(Modifier.height(6.dp))
-                                                MarkdownText(markdown = task.result)
-                                            }
+                                            Text(task.title, color = GrokTextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(task.progressText, color = statusColor, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         }
+                                        Text("详情 ›", color = GrokTextSecondary, fontSize = 11.sp)
+                                        Spacer(Modifier.width(4.dp))
                                         IconButton(onClick = { onDeleteTask(task.id) }, modifier = Modifier.size(30.dp)) {
                                             Icon(Icons.Default.Delete, contentDescription = "删除", tint = GrokTextSecondary, modifier = Modifier.size(16.dp))
                                         }
@@ -1290,5 +1291,47 @@ private fun YukiHubSheet(
             }
             Spacer(Modifier.height(16.dp))
         }
+    }
+
+    inspectedTask?.let { t ->
+        AlertDialog(
+            onDismissRequest = { inspectedTask = null },
+            containerColor = GrokSurface,
+            title = {
+                Column {
+                    Text(t.title, color = GrokTextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(t.progressText, color = GrokAccent, fontSize = 12.sp)
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(380.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (t.goal.isNotBlank()) {
+                        Surface(color = GrokSurfaceElevated, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text("任务目标", color = GrokTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(2.dp))
+                                Text(t.goal, color = GrokTextPrimary, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                    if (t.result.isNotBlank()) {
+                        MarkdownText(markdown = t.result)
+                    } else {
+                        Text("暂无输出结果", color = GrokTextSecondary, fontSize = 13.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { inspectedTask = null }) {
+                    Text("关闭", color = GrokAccent)
+                }
+            }
+        )
     }
 }

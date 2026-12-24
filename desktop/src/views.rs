@@ -1482,13 +1482,198 @@ impl YukiDesktopApp {
             )
     }
 
-    // ── 6. Background Subagents Page ────────────────────────────────────────
+    // ── 6. Background Subagents Page (Compact List + Click-to-Detail View) ──
 
     fn render_subagents_page(
         &self,
         p: &ArgusPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if let Some(sel_id) = self.selected_task_id.as_deref() {
+            if let Some(t) = self.tasks.iter().find(|x| x.id == sel_id).cloned() {
+                let tid = t.id.clone();
+                let running = t.status == "running";
+                let done = t.status == "done";
+                let status_color = if running {
+                    p.accent
+                } else if done {
+                    p.success
+                } else {
+                    p.danger
+                };
+                let copy_text = if t.result.is_empty() {
+                    t.goal.clone()
+                } else {
+                    t.result.clone()
+                };
+
+                return div()
+                    .size_full()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        Button::new("task-back-btn")
+                                            .ghost()
+                                            .small()
+                                            .label("← 返回列表")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.selected_task_id = None;
+                                                this.page_seq = this.page_seq.wrapping_add(1);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(running, |el| {
+                                        el.child(snowflake_emblem(
+                                            "task-detail-snow",
+                                            18.0,
+                                            p.ink,
+                                            p.accent,
+                                            p.window_bg,
+                                            true,
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(17.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.ink)
+                                            .child(t.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2p5()
+                                            .py_0p5()
+                                            .rounded(px(99.))
+                                            .bg(p.layer_strong)
+                                            .text_size(px(11.5))
+                                            .text_color(status_color)
+                                            .child(t.progress_text.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("task-detail-copy")
+                                            .ghost()
+                                            .small()
+                                            .label("复制全文")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_text.clone(),
+                                                ));
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("task-detail-del")
+                                            .danger()
+                                            .small()
+                                            .label("删除")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_task(tid.clone(), cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(running, |el| {
+                        el.child(progress_sweep_bar("task-detail-sweep", p.accent))
+                    })
+                    .child(
+                        div()
+                            .id("task-detail-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(920.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .rounded(px(8.))
+                                            .bg(p.layer)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .p_3()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.ink_2)
+                                                    .child("任务目标"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .line_height(px(20.))
+                                                    .text_color(p.ink)
+                                                    .child(t.goal.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .rounded(px(8.))
+                                            .bg(p.card_bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .p_4()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.ink_2)
+                                                    .child("执行结果"),
+                                            )
+                                            .child(if t.result.is_empty() {
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .text_color(p.ink_3)
+                                                    .child(if running {
+                                                        "后台子智能体正在执行中，完成后结果会自动显示在这里并由 Yuki 接管汇报…"
+                                                    } else {
+                                                        "暂无输出结果"
+                                                    })
+                                                    .into_any_element()
+                                            } else {
+                                                render_markdown(p, 5100, &t.result)
+                                                    .into_any_element()
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .into_any_element();
+            }
+        }
+
         div()
             .size_full()
             .p_5()
@@ -1514,7 +1699,7 @@ impl YukiDesktopApp {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(p.ink_2)
-                                    .child("异步并发执行，不打断主对话，完成后自动汇报并归档到工作区 reports/"),
+                                    .child("异步并发执行，点击任意任务查看完整执行报告（已自动归档至工作区 reports/）"),
                             ),
                     )
                     .child(
@@ -1560,10 +1745,11 @@ impl YukiDesktopApp {
                             .w_full()
                             .flex()
                             .flex_col()
-                            .gap_2p5()
+                            .gap_2()
                             .flex_shrink_0()
                             .children(self.tasks.iter().enumerate().map(|(i, t)| {
-                                let tid = t.id.clone();
+                                let tid_open = t.id.clone();
+                                let tid_del = t.id.clone();
                                 let running = t.status == "running";
                                 let done = t.status == "done";
                                 let status_color = if running {
@@ -1573,11 +1759,7 @@ impl YukiDesktopApp {
                                 } else {
                                     p.danger
                                 };
-                                let body_md = if t.result.is_empty() {
-                                    t.goal.clone()
-                                } else {
-                                    t.result.clone()
-                                };
+                                let hover_bg = p.hover;
                                 div()
                                     .id(("task-card", i))
                                     .w_full()
@@ -1590,17 +1772,25 @@ impl YukiDesktopApp {
                                     } else {
                                         p.border
                                     })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_task_id = Some(tid_open.clone());
+                                        this.page_seq = this.page_seq.wrapping_add(1);
+                                        cx.notify();
+                                    }))
                                     .when(running, |el| {
                                         el.child(progress_sweep_bar(("task-sweep", i), p.accent))
                                     })
                                     .child(
                                         div()
-                                            .p_3()
+                                            .px_3p5()
+                                            .py_2p5()
                                             .flex()
-                                            .items_start()
+                                            .items_center()
                                             .justify_between()
                                             .gap_3()
                                             .child(
@@ -1608,60 +1798,77 @@ impl YukiDesktopApp {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .flex()
-                                                    .flex_col()
-                                                    .gap_2()
+                                                    .items_center()
+                                                    .gap_2p5()
+                                                    .child(if running {
+                                                        snowflake_emblem(
+                                                            ("task-snow", i),
+                                                            16.0,
+                                                            p.ink,
+                                                            p.accent,
+                                                            p.card_bg,
+                                                            true,
+                                                        )
+                                                        .into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .size(px(8.))
+                                                            .rounded_full()
+                                                            .bg(status_color)
+                                                            .flex_shrink_0()
+                                                            .into_any_element()
+                                                    })
                                                     .child(
                                                         div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .when(running, |el| {
-                                                                el.child(snowflake_emblem(
-                                                                    ("task-snow", i),
-                                                                    16.0,
-                                                                    p.ink,
-                                                                    p.accent,
-                                                                    p.card_bg,
-                                                                    true,
-                                                                ))
-                                                            })
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(14.))
-                                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                                    .text_color(p.ink)
-                                                                    .child(t.title.clone()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .px_2()
-                                                                    .py_0p5()
-                                                                    .rounded(px(99.))
-                                                                    .bg(p.layer_strong)
-                                                                    .text_size(px(11.))
-                                                                    .text_color(status_color)
-                                                                    .child(t.progress_text.clone()),
-                                                            ),
+                                                            .text_size(px(13.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(p.ink)
+                                                            .child(t.title.clone()),
                                                     )
-                                                    .child(render_markdown(p, 5000 + i, &body_md)),
+                                                    .child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded(px(99.))
+                                                            .bg(p.layer_strong)
+                                                            .text_size(px(11.))
+                                                            .text_color(status_color)
+                                                            .child(t.progress_text.clone()),
+                                                    ),
                                             )
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.))
+                                                            .text_color(p.ink_3)
+                                                            .child("查看详情 ›"),
+                                                    )
                                                     .child(
                                                         Button::new(("task-del", i))
                                                             .danger()
                                                             .xsmall()
                                                             .label("删除")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.delete_task(tid.clone(), cx);
-                                                            })),
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.delete_task(
+                                                                        tid_del.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
                                                     ),
                                             ),
                                     )
                             })),
                     ),
             )
+            .into_any_element()
     }
 
     // ── 7. Settings Page ────────────────────────────────────────────────────

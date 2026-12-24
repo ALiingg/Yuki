@@ -83,6 +83,7 @@ pub struct YukiDesktopApp {
 
     // Subagents state
     pub tasks: Vec<SubagentTaskItem>,
+    pub selected_task_id: Option<String>,
     pub task_title_input: Entity<InputState>,
     pub task_goal_input: Entity<InputState>,
     pub task_toast: Option<String>,
@@ -222,6 +223,7 @@ impl YukiDesktopApp {
             mem_pinned_new: false,
             _mem_search_sub: mem_search_sub,
             tasks: Vec::new(),
+            selected_task_id: None,
             task_title_input,
             task_goal_input,
             task_toast: None,
@@ -1205,6 +1207,9 @@ impl YukiDesktopApp {
     }
 
     pub fn delete_task(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.selected_task_id.as_deref() == Some(id.as_str()) {
+            self.selected_task_id = None;
+        }
         let client = self.client.clone();
         let cfg = self.config.clone();
         let rt = self.rt.clone();
