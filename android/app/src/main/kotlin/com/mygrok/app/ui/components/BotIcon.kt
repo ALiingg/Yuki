@@ -21,6 +21,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -73,11 +74,14 @@ fun BotVectorBadge(
         modifier = Modifier
             .size(badgeSize)
             .clip(CircleShape)
-            .background(col.copy(alpha = if (highlighted || running) 0.22f else 0.14f))
-            .border(
-                width = if (highlighted || running) 1.5.dp else 1.dp,
-                color = col.copy(alpha = if (running) 0.35f else if (highlighted) 0.85f else 0.45f),
-                shape = CircleShape
+            .background(col.copy(alpha = if (highlighted || running) 0.20f else 0.14f))
+            .then(
+                if (running) Modifier
+                else Modifier.border(
+                    width = if (highlighted) 1.5.dp else 1.dp,
+                    color = col.copy(alpha = if (highlighted) 0.85f else 0.45f),
+                    shape = CircleShape
+                )
             ),
         contentAlignment = Alignment.Center
     ) {
@@ -88,23 +92,33 @@ fun BotVectorBadge(
                 initialValue = 0f,
                 targetValue = 360f,
                 animationSpec = infiniteRepeatable(
-                    animation = tween(1350, easing = LinearEasing),
+                    animation = tween(1600, easing = LinearEasing),
                     repeatMode = RepeatMode.Restart
                 ),
                 label = "bot_orbit_angle"
             )
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val sw = (size.minDimension * 0.085f).coerceIn(2f, 4f)
-                val inset = sw / 2f + 1f
-                drawArc(
-                    color = col,
-                    startAngle = angle - 90f,
-                    sweepAngle = 145f,
-                    useCenter = false,
-                    topLeft = Offset(inset, inset),
-                    size = Size(size.width - inset * 2f, size.height - inset * 2f),
-                    style = Stroke(width = sw, cap = StrokeCap.Round)
-                )
+                val sw = (size.minDimension * 0.082f).coerceIn(2f, 3.6f)
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val ringR = size.minDimension / 2f - sw / 2f - 0.5f
+                rotate(degrees = angle, pivot = Offset(cx, cy)) {
+                    drawCircle(
+                        brush = Brush.sweepGradient(
+                            colors = listOf(
+                                col.copy(alpha = 0.25f),
+                                col.copy(alpha = 0.45f),
+                                col,
+                                col.copy(alpha = 0.45f),
+                                col.copy(alpha = 0.25f)
+                            ),
+                            center = Offset(cx, cy)
+                        ),
+                        radius = ringR,
+                        center = Offset(cx, cy),
+                        style = Stroke(width = sw)
+                    )
+                }
             }
         }
     }

@@ -159,12 +159,28 @@ fun SnowflakeThinkingIcon(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
-                animation = tween(1600, easing = FastOutSlowInEasing),
+                animation = tween(1800, easing = LinearEasing),
                 repeatMode = RepeatMode.Restart
             ),
             label = "snow_angle"
         )
-        progress * 120f
+        progress * 60f
+    } else {
+        0f
+    }
+
+    val orbitAngle = if (thinking) {
+        val infinite = rememberInfiniteTransition(label = "snow_orbit")
+        val a by infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1800, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "orbit_val"
+        )
+        a
     } else {
         0f
     }
@@ -175,7 +191,7 @@ fun SnowflakeThinkingIcon(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
-                animation = tween(800, easing = FastOutSlowInEasing),
+                animation = tween(900, easing = FastOutSlowInEasing),
                 repeatMode = RepeatMode.Reverse
             ),
             label = "pulse_val"
@@ -189,19 +205,29 @@ fun SnowflakeThinkingIcon(
         val cx = this.size.width / 2f
         val cy = this.size.height / 2f
         val rFull = this.size.minDimension / 2f
-        val r = rFull * (0.76f + 0.08f * pulse)
+        val r = rFull * (0.72f + 0.04f * pulse)
         val strokeW = (rFull * 0.16f).coerceAtLeast(1.3.dp.toPx())
 
         if (thinking) {
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(tint.copy(alpha = 0.25f + 0.2f * pulse), Color.Transparent),
+            val ringSw = (rFull * 0.12f).coerceIn(1.3.dp.toPx(), 2.4.dp.toPx())
+            val ringR = rFull - ringSw * 0.6f
+            rotate(degrees = orbitAngle, pivot = Offset(cx, cy)) {
+                drawCircle(
+                    brush = Brush.sweepGradient(
+                        colors = listOf(
+                            tint.copy(alpha = 0.22f),
+                            tint.copy(alpha = 0.45f),
+                            tint,
+                            tint.copy(alpha = 0.45f),
+                            tint.copy(alpha = 0.22f)
+                        ),
+                        center = Offset(cx, cy)
+                    ),
+                    radius = ringR,
                     center = Offset(cx, cy),
-                    radius = rFull
-                ),
-                radius = rFull,
-                center = Offset(cx, cy)
-            )
+                    style = Stroke(width = ringSw)
+                )
+            }
         }
 
         rotate(degrees = angle, pivot = Offset(cx, cy)) {

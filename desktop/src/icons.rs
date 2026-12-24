@@ -362,8 +362,7 @@ pub fn bot_vector_badge_animated(
 
     let col = icon_color(key, is_dark);
     let hsla = Hsla::from(col);
-    let bg = hsla.opacity(if is_dark { 0.22 } else { 0.15 });
-    let border = hsla.opacity(if is_dark { 0.35 } else { 0.28 });
+    let bg = hsla.opacity(if is_dark { 0.20 } else { 0.13 });
     let icon_sz = (badge_px * 0.60).max(13.0);
 
     let phase = Rc::new(Cell::new(0.0f32));
@@ -374,8 +373,6 @@ pub fn bot_vector_badge_animated(
         .size(px(badge_px))
         .rounded(px(99.))
         .bg(bg)
-        .border_1()
-        .border_color(border)
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -389,24 +386,42 @@ pub fn bot_vector_badge_animated(
                     let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
                     let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
                     let r = f32::from(bounds.size.width).min(f32::from(bounds.size.height)) * 0.5
-                        - 1.2;
-                    let sw = (r * 0.16).clamp(1.6, 2.6);
-                    let start = -PI / 2.0 + t * 2.0 * PI;
-                    let sweep = PI * 0.85;
-                    let segs = 24;
-                    let mut pb = PathBuilder::stroke(px(sw));
+                        - 1.1;
+                    let sw = (r * 0.14).clamp(1.4, 2.3);
+                    let segs = 36usize;
+                    let step = (2.0 * PI) / segs as f32;
+                    let orbit = -PI / 2.0 + t * 2.0 * PI;
+
+                    // Continuous unbroken 360° circular ring track
+                    let mut track = PathBuilder::stroke(px(sw));
                     for i in 0..=segs {
-                        let a = start + sweep * (i as f32 / segs as f32);
+                        let a = (i as f32) * step;
                         let pt = point(px(cx + r * a.cos()), px(cy + r * a.sin()));
                         if i == 0 {
-                            pb.move_to(pt);
+                            track.move_to(pt);
                         } else {
-                            pb.line_to(pt);
+                            track.line_to(pt);
                         }
                     }
-                    let pulse = (PI * t).sin();
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, hsla.opacity(0.65 + 0.35 * pulse));
+                    if let Ok(path) = track.build() {
+                        window.paint_path(path, hsla.opacity(0.28));
+                    }
+
+                    // Smooth continuous luminous wave gliding seamlessly 360°
+                    for i in 0..segs {
+                        let a0 = (i as f32) * step;
+                        let a1 = a0 + step * 1.15;
+                        let amid = a0 + step * 0.5;
+                        let wave = ((1.0 + (amid - orbit).cos()) * 0.5).powf(2.4);
+                        if wave < 0.04 {
+                            continue;
+                        }
+                        let mut seg = PathBuilder::stroke(px(sw));
+                        seg.move_to(point(px(cx + r * a0.cos()), px(cy + r * a0.sin())));
+                        seg.line_to(point(px(cx + r * a1.cos()), px(cy + r * a1.sin())));
+                        if let Ok(path) = seg.build() {
+                            window.paint_path(path, hsla.opacity(0.75 * wave));
+                        }
                     }
                 },
             )
@@ -415,7 +430,7 @@ pub fn bot_vector_badge_animated(
         )
         .with_animation(
             id,
-            Animation::new(Duration::from_millis(1350)).repeat(),
+            Animation::new(Duration::from_millis(1600)).repeat(),
             move |el, delta| {
                 phase.set(delta);
                 el

@@ -285,6 +285,7 @@ fn paint_snowflake(
     bounds: Bounds<Pixels>,
     window: &mut Window,
     angle_rad: f32,
+    orbit_angle: f32,
     pulse: f32,
     arm_color: Hsla,
     accent: Hsla,
@@ -294,27 +295,45 @@ fn paint_snowflake(
     let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
     let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
     let r_full = f32::from(bounds.size.width).min(f32::from(bounds.size.height)) * 0.5;
-    let r = r_full * (0.76 + 0.08 * pulse);
-    let stroke_w = (r_full * 0.145).clamp(1.4, 3.8);
+    let r = r_full * (0.72 + 0.04 * pulse);
+    let stroke_w = (r_full * 0.145).clamp(1.4, 3.6);
 
-    // Soft breathing halo when thinking
+    // Continuous unbroken 360° outer ring with silky gliding luminous highlight
     if show_orbit {
-        let mut halo = PathBuilder::stroke(px((r_full * 0.11).max(1.2)));
-        let ring_r = r_full * (0.90 + 0.06 * pulse);
-        let segs = 24;
-        let arc_start = angle_rad * 1.4;
-        let arc_sweep = PI * 1.15;
+        let ring_r = r_full * 0.92;
+        let ring_sw = (r_full * 0.11).clamp(1.2, 2.2);
+        let segs = 36usize;
+        // Soft unbroken base track
+        let mut track = PathBuilder::stroke(px(ring_sw));
         for i in 0..=segs {
-            let a = arc_start + arc_sweep * (i as f32 / segs as f32);
+            let a = (i as f32 / segs as f32) * 2.0 * PI;
             let pt = point(px(cx + ring_r * a.cos()), px(cy + ring_r * a.sin()));
             if i == 0 {
-                halo.move_to(pt);
+                track.move_to(pt);
             } else {
-                halo.line_to(pt);
+                track.line_to(pt);
             }
         }
-        if let Ok(path) = halo.build() {
-            window.paint_path(path, Hsla { a: 0.45 + 0.4 * pulse, ..accent });
+        if let Ok(path) = track.build() {
+            window.paint_path(path, Hsla { a: 0.24, ..accent });
+        }
+
+        // Smooth continuous cosine-gradient highlight gliding seamlessly around the full circle
+        let step = (2.0 * PI) / segs as f32;
+        for i in 0..segs {
+            let a0 = (i as f32) * step;
+            let a1 = a0 + step * 1.15; // slight overlap avoids hairline gaps
+            let amid = a0 + step * 0.5;
+            let wave = ((1.0 + (amid - orbit_angle).cos()) * 0.5).powf(2.4);
+            if wave < 0.04 {
+                continue;
+            }
+            let mut seg = PathBuilder::stroke(px(ring_sw));
+            seg.move_to(point(px(cx + ring_r * a0.cos()), px(cy + ring_r * a0.sin())));
+            seg.line_to(point(px(cx + ring_r * a1.cos()), px(cy + ring_r * a1.sin())));
+            if let Ok(path) = seg.build() {
+                window.paint_path(path, Hsla { a: 0.78 * wave, ..accent });
+            }
         }
     }
 
@@ -390,7 +409,7 @@ pub fn snowflake_emblem(
         return canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                paint_snowflake(bounds, window, -PI / 2.0, 0.0, arm_h, acc_h, bg_h, false);
+                paint_snowflake(bounds, window, -PI / 2.0, 0.0, 0.0, arm_h, acc_h, bg_h, false);
             },
         )
         .size(px(size_px))
@@ -409,17 +428,18 @@ pub fn snowflake_emblem(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
                     let t = phase_paint.get();
-                    // Grok-style rhythmic spin: crisp ease_move 120° burst then gentle settle
-                    let angle = -PI / 2.0 + (2.0 * PI / 3.0) * ease_move(t);
-                    let pulse = (PI * t).sin();
-                    paint_snowflake(bounds, window, angle, pulse, arm_h, acc_h, bg_h, true);
+                    // Seamless continuous linear rotation: 60° crystal symmetry + full 360° luminous outer ring
+                    let angle = -PI / 2.0 + (PI / 3.0) * t;
+                    let orbit = -PI / 2.0 + 2.0 * PI * t;
+                    let pulse = 0.5 - 0.5 * (2.0 * PI * t).cos();
+                    paint_snowflake(bounds, window, angle, orbit, pulse, arm_h, acc_h, bg_h, true);
                 },
             )
             .size_full(),
         )
         .with_animation(
             id,
-            Animation::new(Duration::from_millis(1650)).repeat(),
+            Animation::new(Duration::from_millis(1800)).repeat(),
             move |el, delta| {
                 phase.set(delta);
                 el
