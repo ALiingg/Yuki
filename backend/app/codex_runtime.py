@@ -28,8 +28,28 @@ from app.workspace import workspace
 
 logger = logging.getLogger("mygrok.codex")
 
-# Ephemeral per-process token protecting /api/internal/tool on localhost
-INTERNAL_TOOL_TOKEN = secrets.token_urlsafe(24)
+# Container-local ephemeral token protecting /api/internal/tool on localhost
+_TOKEN_FILE = Path("/tmp/.yuki_internal_token")
+
+
+def _load_or_create_internal_token() -> str:
+    try:
+        if _TOKEN_FILE.exists():
+            t = _TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if len(t) >= 16:
+                return t
+        t = secrets.token_urlsafe(24)
+        _TOKEN_FILE.write_text(t, encoding="utf-8")
+        try:
+            os.chmod(_TOKEN_FILE, 0o600)
+        except Exception:
+            pass
+        return t
+    except Exception:
+        return secrets.token_urlsafe(24)
+
+
+INTERNAL_TOOL_TOKEN = _load_or_create_internal_token()
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _URL_RE = re.compile(r"https://[^\s\"'<>]+")
@@ -61,6 +81,8 @@ def ensure_codex_config() -> Path:
         '\n[mcp_servers.yuki_swarm]\n'
         'command = "python3"\n'
         'args = ["-m", "app.yuki_mcp_server"]\n'
+        'cwd = "/app"\n'
+        'env_vars = ["YUKI_INTERNAL_TOKEN", "YUKI_INTERNAL_API", "YUKI_ACTIVE_CONV_ID", "YUKI_ACTIVE_SENDER", "YUKI_ACTIVE_SESSION_ID", "YUKI_ACTIVE_PROJECT_ID"]\n'
     )
     if not cfg_path.exists():
         default_toml = (
@@ -74,6 +96,18 @@ def ensure_codex_config() -> Path:
         raw = cfg_path.read_text(encoding="utf-8", errors="replace")
         if "[mcp_servers.yuki_swarm]" not in raw:
             cfg_path.write_text(raw.rstrip() + "\n" + mcp_block, encoding="utf-8")
+        else:
+            if 'cwd = "/app"' not in raw:
+                raw = raw.replace(
+                    'args = ["-m", "app.yuki_mcp_server"]',
+                    'args = ["-m", "app.yuki_mcp_server"]\ncwd = "/app"',
+                )
+            if "env_vars = " not in raw:
+                raw = raw.replace(
+                    'cwd = "/app"',
+                    'cwd = "/app"\nenv_vars = ["YUKI_INTERNAL_TOKEN", "YUKI_INTERNAL_API", "YUKI_ACTIVE_CONV_ID", "YUKI_ACTIVE_SENDER", "YUKI_ACTIVE_SESSION_ID", "YUKI_ACTIVE_PROJECT_ID"]',
+                )
+            cfg_path.write_text(raw, encoding="utf-8")
     return cfg_path
 
 

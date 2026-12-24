@@ -16,7 +16,20 @@ import urllib.request
 from typing import Any
 
 INTERNAL_BASE = os.environ.get("YUKI_INTERNAL_API", "http://127.0.0.1:8000").rstrip("/")
-INTERNAL_TOKEN = os.environ.get("YUKI_INTERNAL_TOKEN", "")
+
+
+def _get_internal_token() -> str:
+    t = os.environ.get("YUKI_INTERNAL_TOKEN", "").strip()
+    if t:
+        return t
+    try:
+        with open("/tmp/.yuki_internal_token", "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+INTERNAL_TOKEN = _get_internal_token()
 ROLE_MODE = os.environ.get("YUKI_MCP_ROLE", "all")
 
 # Tools exposed through Yuki MCP (Codex already has native shell/file/web_search!)
