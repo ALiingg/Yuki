@@ -61,7 +61,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delegate_task",
-            "description": "【默认首选的执行派发工具】将任何动手执行类或耗时任务异步派发给麾下的专属小机器人（gpt-6.2-sol low）执行。同一项目线的连续任务请复用已有机器人的 session_id/project_id；若需要新岗位，只需填 bot_role 并按任务类型选 bot_avatar（bot_name 留空即自动随机分配类似 Yuki 的英文人名），系统会自动在左侧小队创建该成员并实时记录执行过程！",
+            "description": "【默认首选的执行派发工具】将任何动手执行类或耗时任务异步派发给麾下的专属小机器人（gpt-6.3-astra auto）执行。同一项目线的连续任务请复用已有机器人的 session_id/project_id；若需要新岗位，只需填 bot_role 并按任务类型选 bot_avatar（bot_name 留空即自动随机分配类似 Yuki 的英文人名），系统会自动在左侧小队创建该成员并实时记录执行过程！",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -587,7 +587,7 @@ def get_tool_definitions(
 ) -> list[dict[str, Any]]:
     tools = list(TOOL_DEFINITIONS)
     if include_delegate:
-        # Main brain Yuki stays ultra-fast & non-blocking: delegates all I/O & ops execution to subagents (gpt-6.2-sol low)
+        # Main brain Yuki stays ultra-fast & non-blocking: delegates all I/O & ops execution to subagents (gpt-6.3-astra auto)
         tools = [
             t
             for t in tools

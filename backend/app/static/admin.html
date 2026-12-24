@@ -670,12 +670,13 @@
           </div>
           <div class="field">
             <label>后台执行子智能体模型 (SUBAGENT_MODEL)</label>
-            <input id="cfg-subagent-model" list="upstream-models-list" placeholder="gpt-6.2-sol" />
+            <input id="cfg-subagent-model" list="upstream-models-list" placeholder="gpt-6.3-astra" />
           </div>
           <div class="field">
             <label>子智能体思考等级 (SUBAGENT_REASONING_EFFORT)</label>
             <select id="cfg-subagent-effort">
-              <option value="low">low（快速执行，推荐）</option>
+              <option value="auto">auto（按任务复杂度自动调节，推荐）</option>
+              <option value="low">low（快速执行）</option>
               <option value="medium">medium</option>
               <option value="high">high</option>
               <option value="none">none</option>
@@ -1083,8 +1084,8 @@
     async function loadSettings() {
       const cfg = await api("/api/admin/settings");
       document.getElementById("cfg-default-model").value = cfg.default_model || "";
-      document.getElementById("cfg-subagent-model").value = cfg.subagent_model || "gpt-6.2-sol";
-      document.getElementById("cfg-subagent-effort").value = cfg.subagent_reasoning_effort || "low";
+      document.getElementById("cfg-subagent-model").value = cfg.subagent_model || "gpt-6.3-astra";
+      document.getElementById("cfg-subagent-effort").value = cfg.subagent_reasoning_effort || "auto";
       document.getElementById("cfg-vision-model").value = cfg.vision_model || "";
       document.getElementById("cfg-image-model").value = cfg.image_model || "";
       document.getElementById("cfg-reasoning-effort").value = cfg.reasoning_effort || "low";

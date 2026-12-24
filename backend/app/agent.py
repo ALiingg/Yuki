@@ -231,7 +231,7 @@ async def stream_chat_turn(
         configured_effort = (
             reasoning_effort_override
             if reasoning_effort_override is not None
-            else (cfg.get("subagent_reasoning_effort") or "low")
+            else (cfg.get("subagent_reasoning_effort") or "auto")
         )
         tools = get_tool_definitions(
             enable_search=enable_search, include_delegate=False, database=database

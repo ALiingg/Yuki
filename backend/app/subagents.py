@@ -321,14 +321,16 @@ async def _run_subagent_worker(
             base_url=settings.openai_base_url,
         )
         model = model_override or cfg.get("subagent_model") or cfg["default_model"]
-        effort = (
+        configured_effort = (
             effort_override
             or cfg.get("subagent_reasoning_effort")
             or cfg.get("reasoning_effort")
-            or "low"
+            or "auto"
         ).strip().lower()
-        if effort == "auto":
-            effort = "low"
+        effort, _ = choose_reasoning_effort(
+            f"{title}\n{goal}",
+            configured=configured_effort,
+        )
         tools = get_tool_definitions(
             enable_search=True, include_delegate=False, database=database
         )

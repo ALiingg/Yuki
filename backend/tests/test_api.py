@@ -34,7 +34,8 @@ def test_health_admin_and_personas():
         ov = client.get("/api/admin/overview")
         assert ov.status_code == 200
         assert ov.json()["config"]["reasoning_effort"] == "auto"
-        assert ov.json()["config"]["subagent_model"] == "gpt-6.2-sol"
+        assert ov.json()["config"]["subagent_model"] == "gpt-6.3-astra"
+        assert ov.json()["config"]["subagent_reasoning_effort"] == "auto"
 
         upd = client.put("/api/admin/settings", json={"reasoning_effort": "medium"})
         assert upd.status_code == 200
