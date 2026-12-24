@@ -124,7 +124,7 @@ impl YukiDesktopApp {
         });
 
         let new_bot_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("名字，如：林澈 / 苏岚"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("名字，如：Ren / Sora / Kai"));
         let new_bot_role_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("职位，如：SenMaaS 生产运维"));
 

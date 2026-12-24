@@ -192,17 +192,17 @@ def resolve_session_target(
 
 
 _HUMAN_BOT_NAMES = [
-    "林澈", "苏岚", "周屿", "顾言", "沈砚", "许晴",
-    "程远", "江宁", "陆明", "温然", "叶舟", "唐安",
+    "Ren", "Sora", "Kai", "Mika", "Nora", "Leo",
+    "Aria", "Riku", "Hana", "Kira", "Luna", "Theo",
 ]
 
 
 def _pick_human_bot_name(database: Database) -> str:
-    used = {c.get("title", "").strip() for c in database.list_conversations(limit=80)}
+    used = {c.get("title", "").strip().lower() for c in database.list_conversations(limit=80)}
     for candidate in _HUMAN_BOT_NAMES:
-        if candidate not in used:
+        if candidate.lower() not in used:
             return candidate
-    return f"林澈-{len(used) + 1}"
+    return f"Sora-{len(used) + 1}"
 
 
 def _pick_bot_avatar(role_desc: str, project_id: str) -> str:

@@ -674,7 +674,7 @@ fun ChatScreen(
                     OutlinedTextField(
                         value = bName,
                         onValueChange = { bName = it },
-                        label = { Text("名字（如：林澈 / 苏岚）") },
+                        label = { Text("名字（如：Ren / Sora / Kai）") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )

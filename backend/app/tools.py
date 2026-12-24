@@ -38,11 +38,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "create_bot",
-            "description": "在左侧机器人小队中创建一个新的专属小机器人（带独立持久化对话与上下文）。请务必给它起一个自然好听、像真人的中文名字（例如：林澈、苏岚、周屿、顾言、沈砚、许晴、程远等），并写明清晰简短的职位（如：SenMaaS 生产运维、10400 系统管家、AI 情报调研员）。创建后立刻显示在左侧机器人列表中，用户也可以直接点进去和它聊天。",
+            "description": "在左侧机器人小队中创建一个新的专属小机器人（带独立持久化对话与上下文）。请务必给它起一个类似 Yuki 风格、简短好听像真人的英文/罗马音名字（例如：Ren、Sora、Kai、Mika、Nora、Aria、Leo、Riku、Hana、Kira、Luna、Theo），并写明清晰简短的中文职位（如：SenMaaS 生产运维、10400 系统管家、AI 情报调研员）。创建后立刻显示在左侧机器人列表中，用户也可以直接点进去和它聊天。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "像真人的中文名字（如：林澈、苏岚、周屿、顾言）"},
+                    "name": {"type": "string", "description": "类似 Yuki 风格的简短英文/罗马音人名（如：Ren、Sora、Kai、Mika、Nora、Aria）"},
                     "role_desc": {"type": "string", "description": "简短清晰的职位说明（6-16字，如：SenMaaS 生产运维工程师）"},
                     "avatar": {"type": "string", "description": "单个代表图标 Emoji（如 🛠️ / 🖥️ / 🔎 / 💻 / 🎨）", "default": "🤖"},
                     "project_id": {"type": "string", "description": "项目标识（如 senmaas / 10400 / research / yuki）", "default": "general"},
@@ -62,7 +62,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "properties": {
                     "title": {"type": "string", "description": "简短的任务标题（4-12字）"},
                     "goal": {"type": "string", "description": "给小机器人的完整、清晰的任务目标与要求"},
-                    "bot_name": {"type": "string", "description": "可选：若新建小机器人，给它起一个像真人的中文名字（如：林澈、苏岚、周屿、顾言）"},
+                    "bot_name": {"type": "string", "description": "可选：若新建小机器人，给它起一个类似 Yuki 风格的简短英文/罗马音人名（如：Ren、Sora、Kai、Mika、Nora、Aria）"},
                     "bot_role": {"type": "string", "description": "可选：小机器人的简短职位（如：SenMaaS 生产运维、AI 情报调研员）"},
                     "bot_avatar": {"type": "string", "description": "可选：单个 Emoji 头像（如 🛠️ / 🔎 / 💻）"},
                     "session_id": {
