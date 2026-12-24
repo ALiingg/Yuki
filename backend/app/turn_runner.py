@@ -35,6 +35,7 @@ class ActiveTurn:
     image_url: str | None = None
     started_at: float = field(default_factory=time.time)
     done: bool = False
+    replaced: bool = False
     subscribers: list[asyncio.Queue[str | None]] = field(default_factory=list)
     task: asyncio.Task[Any] | None = None
 
@@ -113,6 +114,8 @@ def start_detached_chat_turn(
     # Cancel any stale in-flight turn for the exact same conversation when user sends a new prompt
     if conversation_id and conversation_id in _ACTIVE_TURNS:
         old = _ACTIVE_TURNS[conversation_id]
+        old.replaced = True
+        old.done = True
         if old.task and not old.task.done():
             old.task.cancel()
 
@@ -238,7 +241,7 @@ def start_detached_chat_turn(
                     )
                 except Exception:
                     pass
-            if turn.conversation_id:
+            if turn.conversation_id and not turn.replaced:
                 event_bus.publish(
                     "turn_done",
                     {
@@ -253,7 +256,7 @@ def start_detached_chat_turn(
             logger.exception("Detached chat turn %s crashed: %s", turn_id, exc)
             err_frame = f"event: error\ndata: {json.dumps({'message': str(exc)}, ensure_ascii=False)}\n\n"
             _fanout(turn, err_frame)
-            if turn.conversation_id:
+            if turn.conversation_id and not turn.replaced:
                 event_bus.publish(
                     "turn_done",
                     {

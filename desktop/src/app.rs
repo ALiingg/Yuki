@@ -1418,19 +1418,21 @@ impl YukiDesktopApp {
 
     pub fn interrupt_stream(&mut self, cx: &mut Context<Self>) {
         let key = self.current_conv_key();
-        self.interrupt_stream_for(&key, cx);
+        self.interrupt_stream_for(&key, true, cx);
     }
 
-    pub fn interrupt_stream_for(&mut self, conv_key: &str, cx: &mut Context<Self>) {
+    pub fn interrupt_stream_for(
+        &mut self,
+        conv_key: &str,
+        notify_server: bool,
+        cx: &mut Context<Self>,
+    ) {
         let had_stream = if let Some(st) = self.active_streams.remove(conv_key) {
             st.handle.abort();
             if self.current_conv_key() == conv_key {
                 if let Some(pos) = self.messages.iter().position(|m| m.id == st.assistant_msg.id) {
                     let m = &self.messages[pos];
-                    if m.content.trim().is_empty()
-                        && m.image_url.is_none()
-                        && m.tool_events.is_empty()
-                    {
+                    if m.content.trim().is_empty() && m.image_url.is_none() {
                         self.messages.remove(pos);
                     }
                 }
@@ -1441,7 +1443,7 @@ impl YukiDesktopApp {
             false
         };
         let had_takeover = self.active_takeovers.remove(conv_key).is_some();
-        if (had_stream || had_takeover) && conv_key != "__pending__" {
+        if notify_server && (had_stream || had_takeover) && conv_key != "__pending__" {
             let client = self.client.clone();
             let cfg = self.config.clone();
             let cid = conv_key.to_string();
@@ -1499,8 +1501,13 @@ impl YukiDesktopApp {
     pub fn send_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
         let conv_id = self.current_conv_id.clone();
         let initial_key = conv_id.clone().unwrap_or_else(|| "__pending__".to_string());
-        if self.active_streams.contains_key(&initial_key) {
-            self.interrupt_stream_for(&initial_key, cx);
+        if self.active_streams.contains_key(&initial_key)
+            || self.active_takeovers.contains_key(&initial_key)
+        {
+            // Do NOT fire a separate async /cancel HTTP request here — /api/chat/stream
+            // atomically cancels the previous turn on 10400 before starting the new turn,
+            // preventing a delayed /cancel from killing the brand-new turn.
+            self.interrupt_stream_for(&initial_key, false, cx);
         }
         self.stream_gen_seq = self.stream_gen_seq.wrapping_add(1);
         let my_gen = self.stream_gen_seq;

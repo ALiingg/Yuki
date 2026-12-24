@@ -778,15 +778,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopStreaming() {
-        stopStreamingFor(currentConvKey())
+        stopStreamingFor(currentConvKey(), notifyServer = true)
     }
 
-    private fun stopStreamingFor(convKey: String) {
+    private fun stopStreamingFor(convKey: String, notifyServer: Boolean = true) {
         val st = activeStreams.remove(convKey)
         val tk = activeTakeovers.remove(convKey)
         if (st == null && tk == null) return
         st?.job?.cancel()
-        if (convKey != "__pending__") {
+        if (notifyServer && convKey != "__pending__") {
             val settings = _uiState.value.settings
             viewModelScope.launch {
                 runCatching { api.cancelTurn(settings, convKey) }
@@ -804,7 +804,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         s.messages.map { m -> if (m.id == activeId) m.copy(content = partial) else m }
                     } else {
                         s.messages.filterNot { m ->
-                            m.id == activeId && m.content.isBlank() && m.imageUrl == null && m.toolEvents.isEmpty()
+                            m.id == activeId && m.content.isBlank() && m.imageUrl == null
                         }
                     }
                 } else {
@@ -841,8 +841,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun sendMessage(overridePrompt: String? = null) {
         val state = _uiState.value
         val initialKey = currentConvKey()
-        if (activeStreams.containsKey(initialKey)) {
-            stopStreamingFor(initialKey)
+        if (activeStreams.containsKey(initialKey) || activeTakeovers.containsKey(initialKey)) {
+            stopStreamingFor(initialKey, notifyServer = false)
         }
         val text = (overridePrompt ?: state.inputText).trim()
         val imgB64 = state.attachedImageBase64
