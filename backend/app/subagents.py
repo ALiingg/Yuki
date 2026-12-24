@@ -386,7 +386,8 @@ async def _run_subagent_worker(
 
         try:
             final_answer = ""
-            for _ in range(8):
+            ended_with_tool_calls = False
+            for _ in range(20):
                 # Drain any live steering messages sent mid-execution
                 live_msgs = _LIVE_INBOX.pop(session_id, [])
                 if live_msgs:
@@ -425,11 +426,14 @@ async def _run_subagent_worker(
 
                 if not tool_calls:
                     final_answer = (msg.content or "").strip()
+                    ended_with_tool_calls = False
                     # Check once more if a live steering message arrived while waiting on LLM
                     if _LIVE_INBOX.get(session_id):
                         messages.append({"role": "assistant", "content": final_answer})
                         continue
                     break
+
+                ended_with_tool_calls = True
 
                 messages.append(
                     {
@@ -477,6 +481,43 @@ async def _run_subagent_worker(
                             "content": result_str,
                         }
                     )
+
+            # If we hit the round cap while still calling tools, force a final
+            # no-tool synthesis call so real tool evidence is NEVER lost.
+            if ended_with_tool_calls or not final_answer:
+                upd = database.update_subagent_task(
+                    task_id, progress_text=f"[{session_id}] 正在整理工具证据并输出最终报告…"
+                )
+                if upd:
+                    event_bus.publish("task_update", {"task": upd})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "工具调用轮次已达上限，请停止调用工具。"
+                            "请直接基于上面所有工具返回的真实证据（命令输出、日志、回执、Message-ID、文件路径、已执行和未完成项）"
+                            "输出结构化的中文 Markdown 结论报告，供主脑 Yuki 汇报给用户。"
+                        ),
+                    }
+                )
+                synth_kwargs: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "stream": False,
+                }
+                try:
+                    if effort and effort not in ("none", "off", "disabled"):
+                        try:
+                            s_resp = await oai.chat.completions.create(
+                                **synth_kwargs, reasoning_effort=effort
+                            )
+                        except BadRequestError:
+                            s_resp = await oai.chat.completions.create(**synth_kwargs)
+                    else:
+                        s_resp = await oai.chat.completions.create(**synth_kwargs)
+                    final_answer = (s_resp.choices[0].message.content or "").strip()
+                except Exception as synth_exc:
+                    logger.warning("Subagent final synthesis failed: %s", synth_exc)
 
             if not final_answer and generated_image_url:
                 final_answer = f"「{title}」图片已生成完成。"

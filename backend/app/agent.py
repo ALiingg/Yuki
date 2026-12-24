@@ -295,12 +295,13 @@ async def stream_chat_turn(
     final_text_parts: list[str] = []
     generated_image_url: str | None = None
     tool_events_log: list[str] = []
+    ended_with_tool_calls = False
 
     if effort_label:
         yield _sse("status", {"text": effort_label})
 
     try:
-        for _ in range(4):
+        for _ in range(12):
             stream = await _create_completion_with_effort(
                 oai=oai,
                 kwargs={
@@ -340,7 +341,10 @@ async def stream_chat_turn(
                             entry["arguments"] += tc.function.arguments
 
             if not tool_calls_acc:
+                ended_with_tool_calls = False
                 break
+
+            ended_with_tool_calls = True
 
             ordered_calls = [tool_calls_acc[i] for i in sorted(tool_calls_acc.keys())]
             oai_messages.append(
@@ -490,6 +494,36 @@ async def stream_chat_turn(
                         "content": result_str,
                     }
                 )
+
+        # If we hit the tool-call round cap (or got no text after running tools),
+        # force one final no-tool synthesis pass so the user NEVER sees an empty/stuck bubble.
+        if ended_with_tool_calls or (tool_events_log and not "".join(final_text_parts).strip()):
+            yield _sse("status", {"text": f"{bot_display_name} 正在汇总工具执行结果…"})
+            oai_messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "本轮工具调用次数已达上限，请不要再调用工具。"
+                        "请直接基于上面所有工具返回的真实输出与证据，用清晰简洁的中文向用户汇报当前结论、具体证据和下一步建议。"
+                    ),
+                }
+            )
+            synth_stream = await _create_completion_with_effort(
+                oai=oai,
+                kwargs={
+                    "model": model,
+                    "messages": oai_messages,
+                    "stream": True,
+                },
+                reasoning_effort=effort,
+            )
+            async for chunk in synth_stream:
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                if delta.content:
+                    final_text_parts.append(delta.content)
+                    yield _sse("delta", {"text": delta.content})
 
         assistant_text = "".join(final_text_parts).strip()
         if not assistant_text and generated_image_url:
