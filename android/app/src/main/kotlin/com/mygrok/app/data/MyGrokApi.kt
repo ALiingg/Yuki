@@ -87,6 +87,31 @@ class MyGrokApi {
             }
         }
 
+    suspend fun createBot(
+        settings: AppSettings,
+        name: String,
+        roleDesc: String,
+        avatar: String
+    ): ConversationItem = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            put("title", name)
+            put("kind", "worker")
+            put("avatar", avatar)
+            put("role_desc", roleDesc)
+            put("persona", "geek")
+        }.toString()
+        val req = Request.Builder()
+            .url("${baseUrl(settings)}/api/conversations")
+            .withAuth(settings)
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+            json.decodeFromString(body)
+        }
+    }
+
     suspend fun deleteConversation(settings: AppSettings, convId: String) =
         withContext(Dispatchers.IO) {
             val req = Request.Builder()
@@ -310,6 +335,14 @@ class MyGrokApi {
                                     if (notif != null) {
                                         emit(BackgroundEvent.ProactiveMessage(notif, msg, summary))
                                     }
+                                }
+                                "bot_updated" -> {
+                                    val bot = obj["bot"]?.let {
+                                        runCatching {
+                                            json.decodeFromJsonElement(ConversationItem.serializer(), it)
+                                        }.getOrNull()
+                                    }
+                                    if (bot != null) emit(BackgroundEvent.BotUpdated(bot))
                                 }
                             }
                         }

@@ -154,6 +154,7 @@ fun ChatScreen(
     val focusManager = LocalFocusManager.current
 
     var showSettings by remember { mutableStateOf(false) }
+    var showCreateBotDialog by remember { mutableStateOf(false) }
     var showHubSheet by remember { mutableStateOf(false) }
     var hubInitialTab by remember { mutableIntStateOf(0) }
     var showPersonaMenu by remember { mutableStateOf(false) }
@@ -253,7 +254,7 @@ fun ChatScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Yuki",
+                        text = "机器人小队",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         color = GrokTextPrimary
@@ -261,19 +262,18 @@ fun ChatScreen(
                     Button(
                         onClick = {
                             focusManager.clearFocus()
-                            viewModel.startNewConversation()
-                            scope.launch { drawerState.close() }
+                            showCreateBotDialog = true
                         },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = GrokAccent,
                             contentColor = GrokBlack
                         ),
                         shape = RoundedCornerShape(20.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("新对话", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("新机器人", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
                 HorizontalDivider(color = GrokBorder)
@@ -284,12 +284,17 @@ fun ChatScreen(
                             .padding(24.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("暂无历史对话", color = GrokTextSecondary, fontSize = 13.sp)
+                        Text("正在加载机器人小队…", color = GrokTextSecondary, fontSize = 13.sp)
                     }
                 } else {
                     LazyColumn(modifier = Modifier.weight(1f)) {
                         items(state.conversations, key = { it.id }) { conv ->
                             val selected = conv.id == state.currentConversationId
+                            val isMaster = conv.kind == "master"
+                            val isRunning = conv.botStatus == "running"
+                            val roleLine = conv.roleDesc.ifBlank {
+                                if (isMaster) "主脑 · 总控与陪伴" else "专属执行助手"
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -299,38 +304,62 @@ fun ChatScreen(
                                         viewModel.selectConversation(conv)
                                         scope.launch { drawerState.close() }
                                     }
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isMaster) GrokAccent.copy(alpha = 0.2f) else GrokSurfaceElevated)
+                                        .border(
+                                            1.dp,
+                                            if (isMaster || isRunning) GrokAccent else GrokBorder,
+                                            CircleShape
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(conv.avatar.ifBlank { if (isMaster) "❄" else "🤖" }, fontSize = 15.sp)
+                                }
+                                Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = conv.title,
-                                        color = GrokTextPrimary,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        fontSize = 14.sp
-                                    )
-                                    if (!conv.lastMessage.isNullOrBlank()) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text(
-                                            text = conv.lastMessage,
-                                            color = GrokTextSecondary,
+                                            text = conv.title,
+                                            color = GrokTextPrimary,
+                                            fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
-                                            fontSize = 12.sp
+                                            fontSize = 14.sp
+                                        )
+                                        if (isMaster) {
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("主脑", color = GrokAccent, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                                        } else if (isRunning) {
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("干活中", color = GrokAccent, fontSize = 10.sp)
+                                        }
+                                    }
+                                    Text(
+                                        text = roleLine,
+                                        color = GrokTextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                if (!isMaster) {
+                                    IconButton(
+                                        onClick = { viewModel.deleteConversation(conv.id) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = "删除",
+                                            tint = GrokTextSecondary,
+                                            modifier = Modifier.size(17.dp)
                                         )
                                     }
-                                }
-                                IconButton(
-                                    onClick = { viewModel.deleteConversation(conv.id) },
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Default.Delete,
-                                        contentDescription = "删除",
-                                        tint = GrokTextSecondary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
                                 }
                             }
                         }
@@ -613,6 +642,67 @@ fun ChatScreen(
             onSave = {
                 viewModel.saveSettings(it)
                 showSettings = false
+            }
+        )
+    }
+
+    if (showCreateBotDialog) {
+        var bName by remember { mutableStateOf("") }
+        var bRole by remember { mutableStateOf("") }
+        var bAvatar by remember { mutableStateOf("🛠️") }
+        val avatarChoices = listOf("🛠️", "🖥️", "🔎", "💻", "🎨", "🤖")
+        AlertDialog(
+            onDismissRequest = { showCreateBotDialog = false },
+            containerColor = GrokSurface,
+            title = { Text("创建新机器人", color = GrokTextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        avatarChoices.forEach { em ->
+                            val sel = bAvatar == em
+                            Surface(
+                                color = if (sel) GrokAccent.copy(alpha = 0.2f) else GrokSurfaceElevated,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .border(1.dp, if (sel) GrokAccent else GrokBorder, RoundedCornerShape(10.dp))
+                                    .clickable { bAvatar = em }
+                            ) {
+                                Text(em, fontSize = 16.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp))
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = bName,
+                        onValueChange = { bName = it },
+                        label = { Text("名字（如：林澈 / 苏岚）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = bRole,
+                        onValueChange = { bRole = it },
+                        label = { Text("职位（如：SenMaaS 生产运维）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (bName.isNotBlank()) {
+                            viewModel.createBot(bName, bRole, bAvatar)
+                            showCreateBotDialog = false
+                            scope.launch { drawerState.close() }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = GrokAccent, contentColor = GrokBlack)
+                ) { Text("创建") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateBotDialog = false }) {
+                    Text("取消", color = GrokTextSecondary)
+                }
             }
         )
     }

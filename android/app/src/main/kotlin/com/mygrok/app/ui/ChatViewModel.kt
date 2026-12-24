@@ -222,6 +222,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                                 refreshConversationsOnly()
                             }
+                            is BackgroundEvent.BotUpdated -> {
+                                val bot = ev.bot
+                                _uiState.update { s ->
+                                    val rest = s.conversations.filterNot { it.id == bot.id }
+                                    val next = if (bot.kind == "master") {
+                                        listOf(bot) + rest
+                                    } else {
+                                        val masters = rest.filter { it.kind == "master" }
+                                        val workers = rest.filterNot { it.kind == "master" }
+                                        masters + listOf(bot) + workers
+                                    }
+                                    s.copy(conversations = next)
+                                }
+                                if (bot.botStatus != "running" && !_uiState.value.isStreaming && _uiState.value.currentConversationId == bot.id) {
+                                    selectConversation(bot)
+                                }
+                            }
                         }
                     }
                 }
@@ -244,7 +261,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (list.isNotEmpty()) _uiState.update { it.copy(personas = list) }
             }
             runCatching { api.listConversations(s) }.onSuccess { list ->
+                val needSelect = _uiState.value.currentConversationId == null && list.isNotEmpty()
                 _uiState.update { it.copy(conversations = list) }
+                if (needSelect) {
+                    val master = list.firstOrNull { it.kind == "master" } ?: list.first()
+                    selectConversation(master)
+                }
             }
             runCatching { api.listTasks(s) }.onSuccess { list ->
                 _uiState.update { it.copy(subagentTasks = list) }
@@ -314,6 +336,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(connectionMessage = "连接失败: ${err.message}")
                     }
+                }
+        }
+    }
+
+    fun createBot(name: String, roleDesc: String, avatar: String) {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) return
+        val cleanRole = roleDesc.trim().ifEmpty { "专属执行助手" }
+        val cleanAvatar = avatar.trim().ifEmpty { "🤖" }
+        viewModelScope.launch {
+            runCatching { api.createBot(_uiState.value.settings, cleanName, cleanRole, cleanAvatar) }
+                .onSuccess { bot ->
+                    _uiState.update { s ->
+                        val rest = s.conversations.filterNot { it.id == bot.id }
+                        val masters = rest.filter { it.kind == "master" }
+                        val workers = rest.filterNot { it.kind == "master" }
+                        s.copy(conversations = masters + listOf(bot) + workers)
+                    }
+                    selectConversation(bot)
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(errorBanner = "创建机器人失败: ${err.message}") }
                 }
         }
     }

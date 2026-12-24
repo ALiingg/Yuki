@@ -79,8 +79,28 @@ pub struct ConversationItem {
     pub title: String,
     #[serde(default)]
     pub persona: String,
+    #[serde(default = "default_bot_kind")]
+    pub kind: String,
+    #[serde(default = "default_bot_avatar")]
+    pub avatar: String,
+    #[serde(default)]
+    pub role_desc: String,
+    #[serde(default)]
+    pub bot_status: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub project_id: String,
     #[serde(default)]
     pub last_message: Option<String>,
+}
+
+fn default_bot_kind() -> String {
+    "worker".to_string()
+}
+
+fn default_bot_avatar() -> String {
+    "🤖".to_string()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -186,6 +206,7 @@ pub enum BgEvent {
         conversation_id: String,
         message: Option<MessageItem>,
     },
+    BotUpdated(ConversationItem),
 }
 
 #[derive(Clone)]
@@ -250,6 +271,31 @@ impl YukiClient {
         let resp = Self::apply_auth(self.http.get(Self::url(cfg, "/api/conversations")), cfg)
             .send()
             .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn create_bot(
+        &self,
+        cfg: &DesktopConfig,
+        name: &str,
+        role_desc: &str,
+        avatar: &str,
+    ) -> Result<ConversationItem> {
+        let body = serde_json::json!({
+            "title": name,
+            "kind": "worker",
+            "avatar": avatar,
+            "role_desc": role_desc,
+            "persona": "geek",
+        });
+        let resp = Self::apply_auth(
+            self.http
+                .post(Self::url(cfg, "/api/conversations"))
+                .json(&body),
+            cfg,
+        )
+        .send()
+        .await?;
         Ok(resp.error_for_status()?.json().await?)
     }
 
@@ -688,6 +734,13 @@ impl YukiClient {
                                             message: msg,
                                         })
                                         .await;
+                                }
+                            }
+                            "bot_updated" => {
+                                if let Some(bot) = v.get("bot").and_then(|b| {
+                                    serde_json::from_value::<ConversationItem>(b.clone()).ok()
+                                }) {
+                                    let _ = tx.send(BgEvent::BotUpdated(bot)).await;
                                 }
                             }
                             _ => {}

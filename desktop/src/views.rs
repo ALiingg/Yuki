@@ -678,8 +678,15 @@ impl YukiDesktopApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let avatars = ["🛠️", "🖥️", "🔎", "💻", "🎨", "🤖"];
+        let active_bot = self
+            .current_conv_id
+            .as_deref()
+            .and_then(|cid| self.conversations.iter().find(|c| c.id == cid))
+            .cloned();
+
         let conv_rail = div()
-            .w(px(230.))
+            .w(px(248.))
             .h_full()
             .bg(p.surface_subtle)
             .border_r_1()
@@ -701,18 +708,88 @@ impl YukiDesktopApp {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.ink_2)
-                            .child("对话历史"),
+                            .child("机器人小队"),
                     )
                     .child(
                         Button::new("chat-new-btn")
                             .primary()
                             .xsmall()
-                            .label("+ 新对话")
+                            .label(if self.show_new_bot_form { "收起" } else { "+ 新机器人" })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_new_chat(cx);
+                                this.show_new_bot_form = !this.show_new_bot_form;
+                                cx.notify();
                             })),
                     ),
             )
+            .when(self.show_new_bot_form, |el| {
+                el.child(
+                    div()
+                        .p_2p5()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .bg(p.card_bg)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .children(avatars.iter().enumerate().map(|(i, &em)| {
+                                    let sel = self.new_bot_avatar == em;
+                                    let em_s = em.to_string();
+                                    div()
+                                        .id(("bot-av", i))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .bg(if sel { p.accent_soft } else { p.layer })
+                                        .border_1()
+                                        .border_color(if sel {
+                                            Hsla::from(p.accent)
+                                        } else {
+                                            p.border
+                                        })
+                                        .text_size(px(13.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.new_bot_avatar = em_s.clone();
+                                            cx.notify();
+                                        }))
+                                        .child(em)
+                                })),
+                        )
+                        .child(Input::new(&self.new_bot_name_input))
+                        .child(Input::new(&self.new_bot_role_input))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("bot-create-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("取消")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_new_bot_form = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("bot-create-ok")
+                                        .primary()
+                                        .xsmall()
+                                        .label("创建")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.create_new_bot(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("conv-scroll")
@@ -725,58 +802,157 @@ impl YukiDesktopApp {
                             .w_full()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_1p5()
                             .flex_shrink_0()
                             .children(self.conversations.iter().enumerate().map(|(i, conv)| {
                                 let selected = self.current_conv_id.as_deref() == Some(conv.id.as_str());
+                                let is_master = conv.kind == "master";
+                                let is_running = conv.bot_status == "running"
+                                    || (selected && self.is_streaming);
                                 let cid = conv.id.clone();
                                 let cid_del = conv.id.clone();
                                 let hbg = p.hover;
                                 let sbg = p.layer_strong;
+                                let role_line = if !conv.role_desc.is_empty() {
+                                    conv.role_desc.clone()
+                                } else if is_master {
+                                    "主脑 · 总控与陪伴".to_string()
+                                } else {
+                                    "专属执行助手".to_string()
+                                };
                                 div()
                                     .id(("conv-row", i))
                                     .w_full()
                                     .flex_shrink_0()
                                     .px_2p5()
                                     .py_2()
-                                    .rounded(px(7.))
+                                    .rounded(px(8.))
                                     .cursor_pointer()
                                     .bg(if selected { sbg } else { Hsla::transparent_black() })
                                     .border_1()
-                                    .border_color(if selected { p.border_strong } else { Hsla::transparent_black() })
+                                    .border_color(if is_running {
+                                        Hsla::from(p.accent)
+                                    } else if selected {
+                                        p.border_strong
+                                    } else {
+                                        Hsla::transparent_black()
+                                    })
                                     .hover(move |s| s.bg(if selected { sbg } else { hbg }))
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap_1()
+                                    .gap_2()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_conversation(cid.clone(), cx);
                                     }))
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
-                                            .text_size(px(12.5))
-                                            .text_color(if selected { p.ink } else { p.ink_2 })
-                                            .child(conv.title.clone()),
+                                            .size(px(30.))
+                                            .rounded(px(99.))
+                                            .bg(if is_master { p.accent_soft } else { p.layer })
+                                            .border_1()
+                                            .border_color(if is_master || is_running {
+                                                Hsla::from(p.accent)
+                                            } else {
+                                                p.border
+                                            })
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(if is_master || is_running {
+                                                snowflake_emblem(
+                                                    ("bot-snow", i),
+                                                    18.0,
+                                                    p.ink,
+                                                    p.accent,
+                                                    p.card_bg,
+                                                    is_running,
+                                                )
+                                                .into_any_element()
+                                            } else {
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .child(conv.avatar.clone())
+                                                    .into_any_element()
+                                            }),
                                     )
                                     .child(
                                         div()
-                                            .id(("conv-del", i))
-                                            .px_1()
-                                            .rounded(px(4.))
-                                            .text_size(px(12.))
-                                            .text_color(p.ink_3)
-                                            .hover(|s| s.text_color(rgb(0xff6a5c)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.delete_conversation(cid_del.clone(), cx);
-                                            }))
-                                            .child("×"),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .whitespace_nowrap()
+                                                            .text_size(px(13.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(p.ink)
+                                                            .child(conv.title.clone()),
+                                                    )
+                                                    .when(is_master, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .rounded(px(99.))
+                                                                .bg(p.accent_soft)
+                                                                .text_size(px(9.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(p.accent)
+                                                                .child("主脑"),
+                                                        )
+                                                    })
+                                                    .when(!is_master && is_running, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .rounded(px(99.))
+                                                                .bg(p.accent_soft)
+                                                                .text_size(px(9.5))
+                                                                .text_color(p.accent)
+                                                                .child("干活中"),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.ink_3)
+                                                    .child(role_line),
+                                            ),
                                     )
+                                    .when(!is_master, |el| {
+                                        el.child(
+                                            div()
+                                                .id(("conv-del", i))
+                                                .px_1()
+                                                .rounded(px(4.))
+                                                .flex_shrink_0()
+                                                .text_size(px(12.))
+                                                .text_color(p.ink_3)
+                                                .hover(|s| s.text_color(rgb(0xff6a5c)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.delete_conversation(cid_del.clone(), cx);
+                                                }))
+                                                .child("×"),
+                                        )
+                                    })
                             })),
                     ),
             );
@@ -1116,16 +1292,81 @@ impl YukiDesktopApp {
             .flex()
             .flex_row()
             .child(conv_rail)
-            .child(
+            .child({
+        let worker_header = active_bot
+            .as_ref()
+            .filter(|b| b.kind == "worker")
+            .map(|b| {
+                let role_txt = if b.role_desc.is_empty() {
+                    "专属执行助手".to_string()
+                } else {
+                    b.role_desc.clone()
+                };
+                let master_id = self
+                    .conversations
+                    .iter()
+                    .find(|c| c.kind == "master")
+                    .map(|c| c.id.clone());
+                div()
+                    .w_full()
+                    .px_6()
+                    .py_2()
+                    .bg(p.surface_subtle)
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_size(px(16.)).child(b.avatar.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.ink)
+                                            .child(b.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.ink_3)
+                                            .child(role_txt),
+                                    ),
+                            ),
+                    )
+                    .when_some(master_id, |el, mid| {
+                        el.child(
+                            Button::new("back-to-yuki-master")
+                                .ghost()
+                                .xsmall()
+                                .label("回到 ❄ Yuki 主脑")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_conversation(mid.clone(), cx);
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            });
+
                 div()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .flex()
                     .flex_col()
+                    .when_some(worker_header, |el, h| el.child(h))
                     .child(main_stream)
-                    .child(composer),
-            )
+                    .child(composer)
+            })
     }
 
     // ── 4. Workspace IDE Page ───────────────────────────────────────────────

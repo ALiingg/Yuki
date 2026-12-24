@@ -67,6 +67,12 @@ pub struct YukiDesktopApp {
     pub image_cache: HashMap<String, Arc<gpui_kit::Image>>,
     pub image_loading: HashSet<String>,
 
+    // Bot roster create form
+    pub show_new_bot_form: bool,
+    pub new_bot_name_input: Entity<InputState>,
+    pub new_bot_role_input: Entity<InputState>,
+    pub new_bot_avatar: String,
+
     // Workspace state
     pub ws_files: Vec<WorkspaceFileItem>,
     pub ws_active_path: Option<String>,
@@ -116,6 +122,11 @@ impl YukiDesktopApp {
                 this.send_chat_from_input_with_window(window, cx);
             }
         });
+
+        let new_bot_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("名字，如：林澈 / 苏岚"));
+        let new_bot_role_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("职位，如：SenMaaS 生产运维"));
 
         let ws_new_path_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("新建文件路径，如 notes/todo.md"));
@@ -212,6 +223,10 @@ impl YukiDesktopApp {
             attached_preview: None,
             image_cache: HashMap::new(),
             image_loading: HashSet::new(),
+            show_new_bot_form: false,
+            new_bot_name_input,
+            new_bot_role_input,
+            new_bot_avatar: "🛠️".into(),
             ws_files: Vec::new(),
             ws_active_path: None,
             ws_new_path_input,
@@ -557,6 +572,28 @@ impl YukiDesktopApp {
                                 }
                                 app.refresh_conversations(cx);
                             }
+                            BgEvent::BotUpdated(bot) => {
+                                let bid = bot.id.clone();
+                                let is_idle = bot.bot_status != "running";
+                                app.conversations.retain(|c| c.id != bid);
+                                if bot.kind == "master" {
+                                    app.conversations.insert(0, bot);
+                                } else {
+                                    let insert_at = app
+                                        .conversations
+                                        .iter()
+                                        .position(|c| c.kind != "master")
+                                        .unwrap_or(app.conversations.len());
+                                    app.conversations.insert(insert_at, bot);
+                                }
+                                // If user is watching this worker bot when it finishes, refresh its chat live
+                                if is_idle
+                                    && !app.is_streaming
+                                    && app.current_conv_id.as_deref() == Some(bid.as_str())
+                                {
+                                    app.reload_current_messages(cx);
+                                }
+                            }
                         }
                         cx.notify();
                         true
@@ -651,6 +688,84 @@ impl YukiDesktopApp {
         .detach();
     }
 
+    pub fn create_new_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.new_bot_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.set_banner("请先给新机器人起个名字（如：林澈）", true, cx);
+            return;
+        }
+        let role_desc = self.new_bot_role_input.read(cx).value().trim().to_string();
+        let role_desc = if role_desc.is_empty() {
+            "专属执行助手".to_string()
+        } else {
+            role_desc
+        };
+        let avatar = self.new_bot_avatar.clone();
+        self.new_bot_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_bot_role_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.show_new_bot_form = false;
+
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.create_bot(&cfg, &name, &role_desc, &avatar).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(bot) => {
+                        let bid = bot.id.clone();
+                        let bname = bot.title.clone();
+                        app.conversations.retain(|c| c.id != bid);
+                        let pos = app
+                            .conversations
+                            .iter()
+                            .position(|c| c.kind != "master")
+                            .unwrap_or(app.conversations.len());
+                        app.conversations.insert(pos, bot);
+                        app.select_conversation(bid, cx);
+                        app.set_banner(format!("已创建新成员：{bname}"), false, cx);
+                    }
+                    Err(e) => {
+                        app.set_banner(format!("创建机器人失败：{e}"), true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn reload_current_messages(&mut self, cx: &mut Context<Self>) {
+        let Some(conv_id) = self.current_conv_id.clone() else {
+            return;
+        };
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let cid_c = conv_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.list_messages(&cfg, &cid_c).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(msgs)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.current_conv_id.as_deref() == Some(conv_id.as_str()) {
+                        app.messages = msgs;
+                        app.ensure_message_images_loaded(cx);
+                        app.scroll_chat_to_bottom(false);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn refresh_conversations(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let cfg = self.config.clone();
@@ -662,7 +777,19 @@ impl YukiDesktopApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(list)) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
+                    let need_select = app.current_conv_id.is_none() && !list.is_empty();
+                    let master_id = list
+                        .iter()
+                        .find(|c| c.kind == "master")
+                        .or_else(|| list.first())
+                        .map(|c| c.id.clone());
                     app.conversations = list;
+                    if need_select {
+                        if let Some(mid) = master_id {
+                            app.select_conversation(mid, cx);
+                            return;
+                        }
+                    }
                     cx.notify();
                 });
             }

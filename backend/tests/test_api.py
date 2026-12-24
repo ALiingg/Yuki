@@ -262,9 +262,35 @@ def test_persistent_subagent_sessions_and_orchestration():
 
     client, path, _ws = _make_client()
     try:
-        # Main brain must have all orchestration tools
+        # Main brain must have all orchestration tools including create_bot
         main_names = {t["function"]["name"] for t in get_tool_definitions(include_delegate=True)}
-        assert {"delegate_task", "subagent_status", "send_subagent_message", "cancel_subagent_task"}.issubset(main_names)
+        assert {"create_bot", "delegate_task", "subagent_status", "send_subagent_message", "cancel_subagent_task"}.issubset(main_names)
+
+        # Pinned master bot "Yuki" exists and cannot be deleted
+        convs = client.get("/api/conversations").json()
+        assert len(convs) >= 1
+        assert convs[0]["id"] == "yuki-master"
+        assert convs[0]["kind"] == "master"
+        assert convs[0]["title"] == "Yuki"
+        assert client.delete("/api/conversations/yuki-master").status_code == 404
+
+        # Create a named human-like worker bot via API
+        wb = client.post(
+            "/api/conversations",
+            json={
+                "title": "林澈",
+                "kind": "worker",
+                "avatar": "🛠️",
+                "role_desc": "SenMaaS 生产运维工程师",
+                "project_id": "senmaas",
+                "session_id": "senmaas-ops",
+            },
+        )
+        assert wb.status_code == 200
+        wbd = wb.json()
+        assert wbd["title"] == "林澈"
+        assert wbd["role_desc"] == "SenMaaS 生产运维工程师"
+        assert wbd["kind"] == "worker"
 
         # Create/reuse session by session_id + project_id
         sid1, pid1, _ = resolve_session_target(app_main.db, session_id="senmaas-ops", project_id="senmaas", title="巡检")

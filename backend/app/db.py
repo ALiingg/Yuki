@@ -45,6 +45,13 @@ class Database:
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
                     persona TEXT NOT NULL DEFAULT 'grok',
+                    kind TEXT NOT NULL DEFAULT 'worker',
+                    avatar TEXT NOT NULL DEFAULT '🤖',
+                    role_desc TEXT NOT NULL DEFAULT '',
+                    bot_status TEXT NOT NULL DEFAULT 'idle',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    project_id TEXT NOT NULL DEFAULT 'general',
+                    model_override TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -181,6 +188,38 @@ class Database:
                 conn.execute("ALTER TABLE subagent_tasks ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
             if "project_id" not in task_cols:
                 conn.execute("ALTER TABLE subagent_tasks ADD COLUMN project_id TEXT NOT NULL DEFAULT 'general'")
+
+            conv_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(conversations)").fetchall()
+            }
+            conv_migrations = [
+                ("kind", "ALTER TABLE conversations ADD COLUMN kind TEXT NOT NULL DEFAULT 'worker'"),
+                ("avatar", "ALTER TABLE conversations ADD COLUMN avatar TEXT NOT NULL DEFAULT '🤖'"),
+                ("role_desc", "ALTER TABLE conversations ADD COLUMN role_desc TEXT NOT NULL DEFAULT ''"),
+                ("bot_status", "ALTER TABLE conversations ADD COLUMN bot_status TEXT NOT NULL DEFAULT 'idle'"),
+                ("session_id", "ALTER TABLE conversations ADD COLUMN session_id TEXT NOT NULL DEFAULT ''"),
+                ("project_id", "ALTER TABLE conversations ADD COLUMN project_id TEXT NOT NULL DEFAULT 'general'"),
+                ("model_override", "ALTER TABLE conversations ADD COLUMN model_override TEXT NOT NULL DEFAULT ''"),
+            ]
+            for col_name, ddl in conv_migrations:
+                if col_name not in conv_cols:
+                    conn.execute(ddl)
+
+            # Ensure pinned Master Bot "Yuki" always exists
+            master = conn.execute(
+                "SELECT id FROM conversations WHERE kind = 'master' LIMIT 1"
+            ).fetchone()
+            if not master:
+                now = _utc_now()
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO conversations
+                    (id, title, persona, kind, avatar, role_desc, bot_status, session_id, project_id, model_override, created_at, updated_at)
+                    VALUES ('yuki-master', 'Yuki', 'grok', 'master', '❄', '主脑 · 总控与陪伴', 'idle', '', 'master', '', ?, ?)
+                    """,
+                    (now, now),
+                )
 
     # --- Runtime Settings (Persisted Admin Console Overrides) ---
 
@@ -434,23 +473,54 @@ class Database:
                 cur = conn.execute("UPDATE notifications SET is_read = 1 WHERE is_read = 0")
             return cur.rowcount
 
-    # --- Conversations ---
+    # --- Conversations / Bot Roster ---
 
     def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT c.id, c.title, c.persona, c.created_at, c.updated_at,
+                SELECT c.id, c.title, c.persona, c.kind, c.avatar, c.role_desc,
+                       c.bot_status, c.session_id, c.project_id, c.model_override,
+                       c.created_at, c.updated_at,
                        (SELECT m.content FROM messages m
                         WHERE m.conversation_id = c.id
                         ORDER BY m.created_at DESC LIMIT 1) AS last_message
                 FROM conversations c
-                ORDER BY c.updated_at DESC
+                ORDER BY CASE WHEN c.kind = 'master' THEN 0 ELSE 1 END,
+                         CASE WHEN c.bot_status = 'running' THEN 0 ELSE 1 END,
+                         c.updated_at DESC
                 LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_master_bot(self) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM conversations WHERE kind = 'master' LIMIT 1"
+            ).fetchone()
+            if row:
+                return dict(row)
+        return self.create_conversation(
+            title="Yuki",
+            persona="grok",
+            conv_id="yuki-master",
+            kind="master",
+            avatar="❄",
+            role_desc="主脑 · 总控与陪伴",
+            project_id="master",
+        )
+
+    def get_bot_by_session(self, session_id: str) -> dict[str, Any] | None:
+        if not session_id:
+            return None
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM conversations WHERE session_id = ? LIMIT 1",
+                (session_id.strip(),),
+            ).fetchone()
+            return dict(row) if row else None
 
     def get_conversation(self, conv_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
@@ -460,53 +530,95 @@ class Database:
             return dict(row) if row else None
 
     def create_conversation(
-        self, title: str = "新对话", persona: str = "grok", conv_id: str | None = None
+        self,
+        title: str = "新机器人",
+        persona: str = "grok",
+        conv_id: str | None = None,
+        kind: str = "worker",
+        avatar: str = "🤖",
+        role_desc: str = "",
+        session_id: str = "",
+        project_id: str = "general",
+        model_override: str = "",
     ) -> dict[str, Any]:
         cid = conv_id or uuid.uuid4().hex
+        now = _utc_now()
+        clean_title = (title or "新机器人").strip()
+        clean_kind = kind if kind in ("master", "worker") else "worker"
+        clean_avatar = (avatar or ("❄" if clean_kind == "master" else "🤖")).strip()
+        clean_role = (role_desc or ("主脑 · 总控与陪伴" if clean_kind == "master" else "专属执行助手")).strip()
+        clean_sid = (session_id or (f"bot-{cid[:8]}" if clean_kind == "worker" else "")).strip()
+        clean_pid = (project_id or "general").strip()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO conversations
+                (id, title, persona, kind, avatar, role_desc, bot_status, session_id, project_id, model_override, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    clean_title,
+                    persona,
+                    clean_kind,
+                    clean_avatar,
+                    clean_role,
+                    clean_sid,
+                    clean_pid,
+                    (model_override or "").strip(),
+                    now,
+                    now,
+                ),
+            )
+        if clean_kind == "worker" and clean_sid:
+            self.get_or_create_subagent_session(
+                session_id=clean_sid, project_id=clean_pid, name=clean_title
+            )
+        return self.get_conversation(cid)  # type: ignore[return-value]
+
+    def update_conversation(
+        self,
+        conv_id: str,
+        title: str | None = None,
+        persona: str | None = None,
+        avatar: str | None = None,
+        role_desc: str | None = None,
+        bot_status: str | None = None,
+        session_id: str | None = None,
+        project_id: str | None = None,
+        model_override: str | None = None,
+    ) -> dict[str, Any] | None:
+        existing = self.get_conversation(conv_id)
+        if not existing:
+            return None
         now = _utc_now()
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO conversations (id, title, persona, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                UPDATE conversations
+                SET title = ?, persona = ?, avatar = ?, role_desc = ?,
+                    bot_status = ?, session_id = ?, project_id = ?, model_override = ?, updated_at = ?
+                WHERE id = ?
                 """,
-                (cid, title, persona, now, now),
+                (
+                    title.strip() if title is not None else existing["title"],
+                    persona if persona is not None else existing["persona"],
+                    avatar.strip() if avatar is not None else existing["avatar"],
+                    role_desc.strip() if role_desc is not None else existing["role_desc"],
+                    bot_status if bot_status is not None else existing["bot_status"],
+                    session_id.strip() if session_id is not None else existing["session_id"],
+                    project_id.strip() if project_id is not None else existing["project_id"],
+                    model_override.strip() if model_override is not None else existing["model_override"],
+                    now,
+                    conv_id,
+                ),
             )
-        return {
-            "id": cid,
-            "title": title,
-            "persona": persona,
-            "created_at": now,
-            "updated_at": now,
-        }
-
-    def update_conversation(
-        self, conv_id: str, title: str | None = None, persona: str | None = None
-    ) -> None:
-        now = _utc_now()
-        with self.connect() as conn:
-            if title is not None and persona is not None:
-                conn.execute(
-                    "UPDATE conversations SET title = ?, persona = ?, updated_at = ? WHERE id = ?",
-                    (title, persona, now, conv_id),
-                )
-            elif title is not None:
-                conn.execute(
-                    "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
-                    (title, now, conv_id),
-                )
-            elif persona is not None:
-                conn.execute(
-                    "UPDATE conversations SET persona = ?, updated_at = ? WHERE id = ?",
-                    (persona, now, conv_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
-                    (now, conv_id),
-                )
+        return self.get_conversation(conv_id)
 
     def delete_conversation(self, conv_id: str) -> bool:
+        existing = self.get_conversation(conv_id)
+        if not existing or existing.get("kind") == "master":
+            return False
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
             return cur.rowcount > 0
@@ -974,6 +1086,14 @@ class Database:
                 UPDATE subagent_sessions
                 SET status = 'idle', updated_at = ?
                 WHERE status = 'running'
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                UPDATE conversations
+                SET bot_status = 'idle', updated_at = ?
+                WHERE bot_status = 'running'
                 """,
                 (now,),
             )

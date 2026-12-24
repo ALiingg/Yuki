@@ -29,6 +29,7 @@ from app.scheduler import (
 )
 from app.subagents import (
     cancel_subagent_task,
+    event_bus,
     get_subagent_status_snapshot,
     launch_subagent_task,
     sse_event_stream,
@@ -72,8 +73,22 @@ def verify_auth(authorization: str | None = Header(default=None)) -> None:
 
 
 class CreateConversationReq(BaseModel):
-    title: str = "新对话"
+    title: str = "新机器人"
     persona: str = "grok"
+    kind: str = "worker"
+    avatar: str = "🤖"
+    role_desc: str = ""
+    session_id: str = ""
+    project_id: str = "general"
+    model_override: str = ""
+
+
+class UpdateBotReq(BaseModel):
+    title: str | None = None
+    avatar: str | None = None
+    role_desc: str | None = None
+    project_id: str | None = None
+    model_override: str | None = None
 
 
 class ChatStreamReq(BaseModel):
@@ -332,7 +347,34 @@ async def list_conversations() -> list[dict[str, Any]]:
 
 @app.post("/api/conversations", dependencies=[Depends(verify_auth)])
 async def create_conversation(req: CreateConversationReq) -> dict[str, Any]:
-    return db.create_conversation(title=req.title, persona=req.persona)
+    bot = db.create_conversation(
+        title=req.title,
+        persona=req.persona,
+        kind=req.kind,
+        avatar=req.avatar,
+        role_desc=req.role_desc,
+        session_id=req.session_id,
+        project_id=req.project_id,
+        model_override=req.model_override,
+    )
+    event_bus.publish("bot_updated", {"bot": bot})
+    return bot
+
+
+@app.put("/api/conversations/{conv_id}", dependencies=[Depends(verify_auth)])
+async def update_conversation_bot(conv_id: str, req: UpdateBotReq) -> dict[str, Any]:
+    bot = db.update_conversation(
+        conv_id=conv_id,
+        title=req.title,
+        avatar=req.avatar,
+        role_desc=req.role_desc,
+        project_id=req.project_id,
+        model_override=req.model_override,
+    )
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    event_bus.publish("bot_updated", {"bot": bot})
+    return bot
 
 
 @app.delete("/api/conversations/{conv_id}", dependencies=[Depends(verify_auth)])

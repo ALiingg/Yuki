@@ -191,10 +191,81 @@ def resolve_session_target(
     return sess["id"], sess["project_id"], sess
 
 
+_HUMAN_BOT_NAMES = [
+    "林澈", "苏岚", "周屿", "顾言", "沈砚", "许晴",
+    "程远", "江宁", "陆明", "温然", "叶舟", "唐安",
+]
+
+
+def _pick_human_bot_name(database: Database) -> str:
+    used = {c.get("title", "").strip() for c in database.list_conversations(limit=80)}
+    for candidate in _HUMAN_BOT_NAMES:
+        if candidate not in used:
+            return candidate
+    return f"林澈-{len(used) + 1}"
+
+
+def _pick_bot_avatar(role_desc: str, project_id: str) -> str:
+    low = f"{role_desc} {project_id}".lower()
+    if any(k in low for k in ("senmaas", "运维", "ops", "生产", "归档", "k8s", "mysql", "堡垒")):
+        return "🛠️"
+    if any(k in low for k in ("10400", "docker", "服务器", "管家", "节点")):
+        return "🖥️"
+    if any(k in low for k in ("调研", "情报", "搜", "news", "research", "天气")):
+        return "🔎"
+    if any(k in low for k in ("画", "图", "设计", "视觉", "art", "image")):
+        return "🎨"
+    if any(k in low for k in ("代码", "开发", "dev", "yuki", "源码", "架构")):
+        return "💻"
+    return "🤖"
+
+
+def ensure_worker_bot(
+    database: Database,
+    session_id: str,
+    project_id: str = "general",
+    bot_name: str = "",
+    bot_role: str = "",
+    bot_avatar: str = "",
+    fallback_title: str = "",
+) -> dict[str, Any]:
+    """Find or create a first-class Worker Bot conversation linked to session_id."""
+    existing = database.get_bot_by_session(session_id)
+    if existing:
+        updates: dict[str, Any] = {}
+        if bot_name and bot_name.strip() and existing["title"] != bot_name.strip():
+            updates["title"] = bot_name.strip()
+        if bot_role and bot_role.strip() and existing["role_desc"] != bot_role.strip():
+            updates["role_desc"] = bot_role.strip()
+        if bot_avatar and bot_avatar.strip() and existing["avatar"] != bot_avatar.strip():
+            updates["avatar"] = bot_avatar.strip()
+        if updates:
+            existing = database.update_conversation(existing["id"], **updates) or existing
+            event_bus.publish("bot_updated", {"bot": existing})
+        return existing
+
+    name = (bot_name or "").strip() or _pick_human_bot_name(database)
+    role = (bot_role or "").strip() or (fallback_title.strip() if fallback_title else f"{project_id} 专员")
+    avatar = (bot_avatar or "").strip() or _pick_bot_avatar(role, project_id)
+    bot = database.create_conversation(
+        title=name,
+        persona="geek",
+        kind="worker",
+        avatar=avatar,
+        role_desc=role,
+        session_id=session_id,
+        project_id=project_id,
+    )
+    database.update_subagent_session(session_id, name=name, project_id=project_id)
+    event_bus.publish("bot_updated", {"bot": bot})
+    return bot
+
+
 async def _run_subagent_worker(
     database: Database,
     task_id: str,
     conversation_id: str,
+    bot_conv_id: str,
     session_id: str,
     project_id: str,
     title: str,
@@ -205,7 +276,7 @@ async def _run_subagent_worker(
     lock = _session_lock(session_id)
     if lock.locked():
         queued = database.update_subagent_task(
-            task_id, progress_text=f"正在排队等待同会话小雪人（{session_id}）完成上一步…"
+            task_id, progress_text=f"正在排队等待同会话机器人（{session_id}）完成上一步…"
         )
         if queued:
             event_bus.publish("task_update", {"task": queued})
@@ -213,6 +284,15 @@ async def _run_subagent_worker(
     async with lock:
         _RUNNING_BY_SESSION[session_id] = task_id
         database.update_subagent_session(session_id, status="running", last_task_id=task_id)
+        bot_info = database.update_conversation(bot_conv_id, bot_status="running")
+        if bot_info:
+            event_bus.publish("bot_updated", {"bot": bot_info})
+            if bot_conv_id != conversation_id:
+                database.add_message(
+                    conversation_id=bot_conv_id,
+                    role="user",
+                    content=f"【来自主脑 Yuki 的派单 · {title}】\n\n{goal}",
+                )
 
         cfg = database.effective_config()
         oai = AsyncOpenAI(
@@ -401,6 +481,17 @@ async def _run_subagent_worker(
                 last_task_id=task_id,
                 inc_turn=True,
             )
+            bot_done = database.update_conversation(bot_conv_id, bot_status="idle")
+            if bot_done:
+                if bot_conv_id != conversation_id:
+                    database.add_message(
+                        conversation_id=bot_conv_id,
+                        role="assistant",
+                        content=final_answer,
+                        image_url=generated_image_url,
+                        tool_events=tool_log[-4:],
+                    )
+                event_bus.publish("bot_updated", {"bot": bot_done})
 
             # Auto-archive full raw report to Yuki's workspace/reports/
             report_path = f"reports/{date_prefix}-{_safe_report_slug(title)}.md"
@@ -483,25 +574,26 @@ async def _run_subagent_worker(
             completed_task = database.update_subagent_task(
                 task_id,
                 status="done",
-                progress_text=f"已完成 · {session_id} · Yuki 已接管",
+                progress_text=f"已完成 · {bot_done['title'] if bot_done else session_id} · Yuki 已接管",
                 result=final_answer,
                 image_url=generated_image_url,
             )
 
+            bot_label = bot_done["title"] if bot_done else session_id
             report_content = (
-                f"【后台子智能体已完成 · {title}】\n\n{takeover_text}"
+                f"【{bot_label} 已完成 · {title}】\n\n{takeover_text}"
                 if takeover_text
-                else f"【后台子智能体已完成 · {title}】\n\n{final_answer}"
+                else f"【{bot_label} 已完成 · {title}】\n\n{final_answer}"
             )
             spoken_body = takeover_text or final_answer
             saved_msg = None
-            if conversation_id and database.get_conversation(conversation_id):
+            if conversation_id and conversation_id != bot_conv_id and database.get_conversation(conversation_id):
                 saved_msg = database.add_message(
                     conversation_id=conversation_id,
                     role="assistant",
                     content=report_content,
                     image_url=generated_image_url,
-                    tool_events=[f"Yuki 主脑已接管（{session_id}）：{title}"] + tool_log[-2:],
+                    tool_events=[f"Yuki 主脑已接管（{bot_label}）：{title}"] + tool_log[-2:],
                 )
 
             event_bus.publish(
@@ -509,11 +601,14 @@ async def _run_subagent_worker(
                 {
                     "task": completed_task,
                     "message": saved_msg,
-                    "spoken_summary": f"刚才交给后台处理的{title}已经完成了。{spoken_body[:90]}",
+                    "spoken_summary": f"刚才交给{bot_label}处理的{title}已经完成了。{spoken_body[:90]}",
                 },
             )
         except asyncio.CancelledError:
             database.update_subagent_session(session_id, status="idle")
+            b_idle = database.update_conversation(bot_conv_id, bot_status="idle")
+            if b_idle:
+                event_bus.publish("bot_updated", {"bot": b_idle})
             cancelled_task = database.update_subagent_task(
                 task_id,
                 status="cancelled",
@@ -526,6 +621,9 @@ async def _run_subagent_worker(
         except Exception as exc:
             logger.exception("Subagent task %s failed", task_id)
             database.update_subagent_session(session_id, status="idle")
+            b_idle = database.update_conversation(bot_conv_id, bot_status="idle")
+            if b_idle:
+                event_bus.publish("bot_updated", {"bot": b_idle})
             failed_task = database.update_subagent_task(
                 task_id,
                 status="failed",
@@ -549,6 +647,9 @@ def launch_subagent_task(
     session_id: str | None = None,
     project_id: str | None = None,
     resume_task_id: str | None = None,
+    bot_name: str | None = None,
+    bot_role: str | None = None,
+    bot_avatar: str | None = None,
 ) -> dict[str, Any]:
     sid, pid, _sess = resolve_session_target(
         database=database,
@@ -556,6 +657,15 @@ def launch_subagent_task(
         project_id=project_id,
         resume_task_id=resume_task_id,
         title=title,
+    )
+    bot = ensure_worker_bot(
+        database=database,
+        session_id=sid,
+        project_id=pid,
+        bot_name=bot_name or "",
+        bot_role=bot_role or "",
+        bot_avatar=bot_avatar or "",
+        fallback_title=title,
     )
     task = database.create_subagent_task(
         conversation_id=conversation_id,
@@ -570,6 +680,7 @@ def launch_subagent_task(
             database=database,
             task_id=task["id"],
             conversation_id=conversation_id,
+            bot_conv_id=bot["id"],
             session_id=sid,
             project_id=pid,
             title=title,
@@ -579,6 +690,9 @@ def launch_subagent_task(
         )
     )
     _RUNNING_TASKS[task["id"]] = atask
+    task["bot_id"] = bot["id"]
+    task["bot_name"] = bot["title"]
+    task["bot_role"] = bot["role_desc"]
     return task
 
 

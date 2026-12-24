@@ -15,6 +15,12 @@ data class ConversationItem(
     val id: String,
     val title: String,
     val persona: String = "grok",
+    val kind: String = "worker",
+    val avatar: String = "🤖",
+    @SerialName("role_desc") val roleDesc: String = "",
+    @SerialName("bot_status") val botStatus: String = "idle",
+    @SerialName("session_id") val sessionId: String = "",
+    @SerialName("project_id") val projectId: String = "general",
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("updated_at") val updatedAt: String = "",
     @SerialName("last_message") val lastMessage: String? = null
@@ -116,4 +122,5 @@ sealed interface BackgroundEvent {
         val message: MessageItem?,
         val spokenSummary: String
     ) : BackgroundEvent
+    data class BotUpdated(val bot: ConversationItem) : BackgroundEvent
 }

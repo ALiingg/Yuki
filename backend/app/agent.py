@@ -13,8 +13,10 @@ from app.personas import get_persona
 from app.reasoning import choose_reasoning_effort
 from app.subagents import (
     cancel_subagent_task,
+    ensure_worker_bot,
     get_subagent_status_snapshot,
     launch_subagent_task,
+    resolve_session_target,
     send_message_to_subagent,
 )
 from app.tools import execute_tool, get_tool_definitions
@@ -37,10 +39,12 @@ def _format_status(tool_name: str, args_json: str) -> str:
         args = json.loads(args_json) if args_json else {}
     except json.JSONDecodeError:
         args = {}
+    if tool_name == "create_bot":
+        return f"正在招募新成员：{args.get('name', '新机器人')}（{args.get('role_desc', '')}）…"
     if tool_name == "delegate_task":
-        sid = args.get("session_id") or args.get("project_id") or ""
-        suffix = f"（{sid}）" if sid else ""
-        return f"已派发后台子智能体{suffix}：{args.get('title', '后台任务')}"
+        who = args.get("bot_name") or args.get("session_id") or args.get("project_id") or ""
+        suffix = f"（{who}）" if who else ""
+        return f"已派发给团队成员{suffix}：{args.get('title', '后台任务')}"
     if tool_name == "subagent_status":
         return "正在查看后台小雪人状态…"
     if tool_name == "send_subagent_message":
@@ -110,16 +114,15 @@ async def stream_chat_turn(
 ) -> AsyncGenerator[str, None]:
     cfg = database.effective_config()
 
-    # 1. Ensure conversation exists
+    # 1. Ensure conversation exists (default to pinned Master Bot "Yuki" if none specified)
     conv = database.get_conversation(conversation_id) if conversation_id else None
     if conv is None:
-        title = user_message.strip()[:28] or "新对话"
-        conv = database.create_conversation(title=title, persona=persona_id)
+        conv = database.get_master_bot()
         conversation_id = conv["id"]
-    else:
-        if persona_id and conv["persona"] != persona_id:
-            database.update_conversation(conversation_id, persona=persona_id)
+    elif conv.get("kind") == "master" and persona_id and conv["persona"] != persona_id:
+        database.update_conversation(conversation_id, persona=persona_id)
 
+    is_worker_bot = conv.get("kind") == "worker"
     yield _sse("meta", {"conversation_id": conversation_id, "persona": persona_id})
 
     # 2. Persist user message
@@ -159,27 +162,45 @@ async def stream_chat_turn(
         else ""
     )
 
-    sessions = database.list_subagent_sessions(limit=6)
+    roster = [c for c in database.list_conversations(limit=24) if c.get("kind") == "worker"]
     sess_block = ""
-    if sessions:
+    if not is_worker_bot and roster:
         s_lines = []
-        for s in sessions:
-            summ = (s.get("context_summary") or "").replace("\n", " ")[:100]
+        for b in roster[:12]:
+            s_obj = database.get_subagent_session(b.get("session_id") or "") if b.get("session_id") else None
+            summ = ((s_obj or {}).get("context_summary") or "").replace("\n", " ")[:90]
+            turns = (s_obj or {}).get("turn_count", 0)
             s_lines.append(
-                f"- session_id=`{s['id']}` [project={s['project_id']}, {s['status']}, {s['turn_count']}轮]: {summ or s['name']}"
+                f"- {b.get('avatar', '🤖')} **{b['title']}**（职位：{b.get('role_desc') or '专属执行助手'} | session_id=`{b.get('session_id', '')}` | project=`{b.get('project_id', 'general')}` | 状态：{b.get('bot_status', 'idle')} | {turns}轮）"
+                + (f" — {summ}" if summ else "")
             )
         sess_block = (
-            "\n\n【当前已有的持久化小雪人会话（同项目连续任务请直接复用相同 session_id 或用 send_subagent_message 续跟）】\n"
+            "\n\n【你麾下当前的机器人小队花名册（同项目连续任务直接复用对应成员的 session_id 或用 send_subagent_message；需要新岗位时用 create_bot 或在 delegate_task 传 bot_name/bot_role 给新成员起个像真人的名字与职位）】\n"
             + "\n".join(s_lines)
         )
 
-    system_content = (
-        f"{persona.system_prompt}\n\n"
-        f"当前时间：{now_local}"
-        f"{ws_block}"
-        f"{sess_block}"
-        f"{memory_block}"
-    )
+    if is_worker_bot:
+        worker_sid = conv.get("session_id") or ""
+        s_obj = database.get_subagent_session(worker_sid) if worker_sid else None
+        s_summary = (s_obj or {}).get("context_summary", "").strip()
+        summary_hint = f"\n\n【我的前序上下文摘要】\n{s_summary}" if s_summary else ""
+        system_content = (
+            f"你是「{conv['title']}」，Yuki 团队中的专属成员，职位：{conv.get('role_desc') or '专属执行助手'}（session_id={worker_sid}，项目={conv.get('project_id', 'general')}）。"
+            "用户现在直接在你的专属对话窗口里与你交流。请保持自然、专业、利落的风格，直接动手调用你拥有的工具（SenMaaS 生产工具、堡垒机 PTY、10400 终端、MCP、联网搜索、工作区等）完成任务并给出清晰简洁的中文 Markdown 结论。"
+            "严禁输出任何明文密码、TOTP、API Key 或私钥！"
+            f"\n\n当前时间：{now_local}"
+            f"{summary_hint}"
+            f"{ws_block}"
+            f"{memory_block}"
+        )
+    else:
+        system_content = (
+            f"{persona.system_prompt}\n\n"
+            f"当前时间：{now_local}"
+            f"{ws_block}"
+            f"{sess_block}"
+            f"{memory_block}"
+        )
 
     # 4. Build history messages
     history = database.list_messages(conversation_id, limit=24)
@@ -198,24 +219,41 @@ async def stream_chat_turn(
         else:
             oai_messages.append({"role": msg["role"], "content": msg["content"]})
 
-    # 5. Stream with up to 4 tool-call rounds
+    # 5. Stream with up to 6 tool-call rounds (Master Yuki = brain; Worker Bot = direct execution)
     oai = client or _build_client()
-    model = (
-        (model_override or cfg["vision_model"])
-        if user_img_data_url
-        else (model_override or cfg["default_model"])
-    )
-    configured_effort = (
-        reasoning_effort_override
-        if reasoning_effort_override is not None
-        else cfg["reasoning_effort"]
-    )
+    if is_worker_bot:
+        model = (
+            (model_override or cfg["vision_model"])
+            if user_img_data_url
+            else (model_override or conv.get("model_override") or cfg.get("subagent_model") or cfg["default_model"])
+        )
+        configured_effort = (
+            reasoning_effort_override
+            if reasoning_effort_override is not None
+            else (cfg.get("subagent_reasoning_effort") or "low")
+        )
+        tools = get_tool_definitions(
+            enable_search=enable_search, include_delegate=False, database=database
+        )
+    else:
+        model = (
+            (model_override or cfg["vision_model"])
+            if user_img_data_url
+            else (model_override or cfg["default_model"])
+        )
+        configured_effort = (
+            reasoning_effort_override
+            if reasoning_effort_override is not None
+            else cfg["reasoning_effort"]
+        )
+        tools = get_tool_definitions(
+            enable_search=enable_search, include_delegate=True, database=database
+        )
     effort, effort_label = choose_reasoning_effort(
         user_message=user_message,
         has_image=bool(user_img_data_url),
         configured=configured_effort,
     )
-    tools = get_tool_definitions(enable_search=enable_search, database=database)
 
     final_text_parts: list[str] = []
     generated_image_url: str | None = None
@@ -291,7 +329,39 @@ async def stream_chat_turn(
                 tool_events_log.append(status_text)
                 yield _sse("status", {"text": status_text})
 
-                if call["name"] == "delegate_task":
+                if call["name"] == "create_bot":
+                    try:
+                        b_args = json.loads(call["arguments"]) if call["arguments"] else {}
+                    except json.JSONDecodeError:
+                        b_args = {}
+                    sid, pid, _ = resolve_session_target(
+                        database=database,
+                        session_id=b_args.get("session_id"),
+                        project_id=b_args.get("project_id"),
+                        title=b_args.get("name") or "新成员",
+                    )
+                    bot = ensure_worker_bot(
+                        database=database,
+                        session_id=sid,
+                        project_id=pid,
+                        bot_name=b_args.get("name") or "",
+                        bot_role=b_args.get("role_desc") or "",
+                        bot_avatar=b_args.get("avatar") or "",
+                    )
+                    result_str = json.dumps(
+                        {
+                            "created": True,
+                            "bot_id": bot["id"],
+                            "name": bot["title"],
+                            "role_desc": bot["role_desc"],
+                            "avatar": bot["avatar"],
+                            "session_id": bot["session_id"],
+                            "project_id": bot["project_id"],
+                        },
+                        ensure_ascii=False,
+                    )
+                    ui_event = None
+                elif call["name"] == "delegate_task":
                     try:
                         d_args = json.loads(call["arguments"]) if call["arguments"] else {}
                     except json.JSONDecodeError:
@@ -306,12 +376,18 @@ async def stream_chat_turn(
                         session_id=d_args.get("session_id"),
                         project_id=d_args.get("project_id"),
                         resume_task_id=d_args.get("resume_task_id"),
+                        bot_name=d_args.get("bot_name"),
+                        bot_role=d_args.get("bot_role"),
+                        bot_avatar=d_args.get("bot_avatar"),
                     )
                     yield _sse("task_started", {"task": task})
                     result_str = json.dumps(
                         {
                             "delegated": True,
                             "task_id": task["id"],
+                            "bot_id": task.get("bot_id", ""),
+                            "bot_name": task.get("bot_name", ""),
+                            "bot_role": task.get("bot_role", ""),
                             "session_id": task.get("session_id", ""),
                             "project_id": task.get("project_id", "general"),
                             "title": task["title"],
@@ -389,6 +465,18 @@ async def stream_chat_turn(
             image_url=generated_image_url,
             tool_events=tool_events_log,
         )
+        # Keep worker bot's persistent session in sync when user chats with it directly
+        if is_worker_bot and conv.get("session_id"):
+            wsid = conv["session_id"]
+            s_obj = database.get_or_create_subagent_session(
+                wsid, conv.get("project_id") or "general", conv["title"]
+            )
+            hist = list(s_obj.get("history") or [])
+            hist.append({"role": "user", "content": user_message[:1500]})
+            hist.append({"role": "assistant", "content": assistant_text[:3000]})
+            database.update_subagent_session(
+                wsid, history=hist[-12:], inc_turn=True
+            )
         # Fire-and-forget silent Auto-Memory extraction in background (0ms chat latency)
         schedule_auto_memory(database, user_message, assistant_text)
         yield _sse("done", {"message": saved})

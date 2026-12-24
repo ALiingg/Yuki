@@ -37,29 +37,50 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "delegate_task",
-            "description": "【默认首选的执行派发工具】将任何动手执行类或耗时任务异步派发给后台执行子智能体（gpt-6.2-sol low）执行。支持持久化复用同一个子智能体（强烈建议同一项目线的连续任务传相同的 session_id 或 project_id，如 session_id='senmaas-ops' / '10400-ops' / 'research'，或传 resume_task_id 接续上次任务），避免丢失上下文与重复操作；不同项目可并行派给不同 session_id。",
+            "name": "create_bot",
+            "description": "在左侧机器人小队中创建一个新的专属小机器人（带独立持久化对话与上下文）。请务必给它起一个自然好听、像真人的中文名字（例如：林澈、苏岚、周屿、顾言、沈砚、许晴、程远等），并写明清晰简短的职位（如：SenMaaS 生产运维、10400 系统管家、AI 情报调研员）。创建后立刻显示在左侧机器人列表中，用户也可以直接点进去和它聊天。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "title": {"type": "string", "description": "简短的任务标题（4-12字），用于显示在手机顶部灵动岛"},
-                    "goal": {"type": "string", "description": "给后台子智能体的完整、清晰的任务目标与要求"},
+                    "name": {"type": "string", "description": "像真人的中文名字（如：林澈、苏岚、周屿、顾言）"},
+                    "role_desc": {"type": "string", "description": "简短清晰的职位说明（6-16字，如：SenMaaS 生产运维工程师）"},
+                    "avatar": {"type": "string", "description": "单个代表图标 Emoji（如 🛠️ / 🖥️ / 🔎 / 💻 / 🎨）", "default": "🤖"},
+                    "project_id": {"type": "string", "description": "项目标识（如 senmaas / 10400 / research / yuki）", "default": "general"},
+                    "session_id": {"type": "string", "description": "可选会话 ID（如 senmaas-ops），留空自动生成", "default": ""},
+                },
+                "required": ["name", "role_desc"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delegate_task",
+            "description": "【默认首选的执行派发工具】将任何动手执行类或耗时任务异步派发给麾下的专属小机器人（gpt-6.2-sol low）执行。同一项目线的连续任务请复用已有机器人的 session_id/project_id；若需要新角色，可直接附带像真人的 bot_name 与职位 bot_role，系统会自动在左侧机器人列表创建该成员并实时记录它的执行过程！",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "简短的任务标题（4-12字）"},
+                    "goal": {"type": "string", "description": "给小机器人的完整、清晰的任务目标与要求"},
+                    "bot_name": {"type": "string", "description": "可选：若新建小机器人，给它起一个像真人的中文名字（如：林澈、苏岚、周屿、顾言）"},
+                    "bot_role": {"type": "string", "description": "可选：小机器人的简短职位（如：SenMaaS 生产运维、AI 情报调研员）"},
+                    "bot_avatar": {"type": "string", "description": "可选：单个 Emoji 头像（如 🛠️ / 🔎 / 💻）"},
                     "session_id": {
                         "type": "string",
-                        "description": "可选：持久化小雪人会话 ID（如 senmaas-ops、10400-ops、yuki-dev、research）。同一连续任务传相同 session_id 可完整复用前序上下文与摘要！",
+                        "description": "可选：已有机器人的 session_id（同一连续任务传相同 session_id 即可复用同一个机器人与上下文！）",
                     },
                     "project_id": {
                         "type": "string",
-                        "description": "可选：项目分组 ID（如 senmaas、10400、yuki、research），按项目隔离上下文；未填 session_id 时将自动复用 <project_id>-worker",
+                        "description": "可选：项目分组 ID（如 senmaas、10400、yuki、research）",
                     },
                     "resume_task_id": {
                         "type": "string",
-                        "description": "可选：接续某个历史任务 ID 对应的子智能体会话",
+                        "description": "可选：接续某个历史任务 ID 对应的机器人会话",
                     },
                     "effort": {
                         "type": "string",
                         "enum": ["low", "medium", "high"],
-                        "description": "可选子智能体思考等级：常规执行/巡检/续期/搜资料填 low（默认），复杂多源交叉调研可升至 medium",
+                        "description": "可选子智能体思考等级：常规执行填 low（默认），复杂多源调研可升至 medium",
                         "default": "low",
                     },
                 },
@@ -566,7 +587,7 @@ def get_tool_definitions(
         return tools
 
     # Subagent execution worker gets all execution tools + dynamic MCP tools (no recursive delegation)
-    _main_only = {"delegate_task", "subagent_status", "send_subagent_message", "cancel_subagent_task"}
+    _main_only = {"create_bot", "delegate_task", "subagent_status", "send_subagent_message", "cancel_subagent_task"}
     tools = [t for t in tools if t["function"]["name"] not in _main_only]
     if not enable_search:
         tools = [
