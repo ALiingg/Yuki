@@ -71,6 +71,22 @@ def _format_subagent_step(tool_name: str, args_json: str) -> str:
         return "子智能体正在检查 SenMaaS 凭证状态…"
     if tool_name == "senmaas_cred_renew":
         return f"子智能体正在续期 SenMaaS 凭证（{args.get('target', 'ssh')}）…"
+    if tool_name == "senmaas_prod_status":
+        return "子智能体正在检查 SenMaaS 生产 Pod 与磁盘状态…"
+    if tool_name == "senmaas_archive_status":
+        return "子智能体正在查询生产 MySQL OSS 归档进度…"
+    if tool_name == "senmaas_archive_config":
+        return "子智能体正在读取 SenMaaS 归档限速配置…"
+    if tool_name == "senmaas_prod_logs":
+        return f"子智能体正在拉取生产 {args.get('component', 'gateway')} 日志…"
+    if tool_name == "senmaas_archive_set_limit":
+        return f"子智能体正在执行归档限速（{args.get('mode', 'plan')}）…"
+    if tool_name == "senmaas_ssh_exec":
+        return "子智能体正在通过堡垒机 PTY 执行生产命令…"
+    if tool_name == "host_shell_exec":
+        return "子智能体正在 10400 上执行终端命令…"
+    if tool_name == "mcp_manage_server":
+        return f"子智能体正在管理 MCP 服务器（{args.get('action', 'list')}）…"
     if tool_name.startswith("mcp__"):
         return f"子智能体正在调用 MCP：{tool_name}"
     if tool_name == "create_reminder":
@@ -126,8 +142,11 @@ async def _run_subagent_worker(
 
     system_prompt = (
         "你是 Yuki 派出的后台执行子智能体（默认运行在快速执行模型 gpt-6.2-sol low 上），负责独立、彻底、利落地完成所有动手执行类任务。"
-        "你拥有联网搜索、网页抓取、生图、10400 基础设施与 Docker 巡检/日志、SenMaaS 凭证查询与安全续期、外部 MCP 工具、记忆保存、提醒创建以及 Yuki 专属工作区读写工具（workspace_*）。"
-        "请直接动手调用所需工具拿到真实结果，不要空谈步骤；最后用清晰、精炼的中文 Markdown 输出结构化结果（结论先行），供主脑 Yuki 汇报给用户。"
+        "你拥有完整授权的运维与开发工具：联网搜索、网页抓取、生图、10400 基础设施与 Docker 巡检/日志、SenMaaS 凭证查询与安全续期、"
+        "SenMaaS 生产专用工具（senmaas_prod_status / senmaas_archive_status / senmaas_archive_config / senmaas_prod_logs / senmaas_archive_set_limit）、"
+        "生产交互式堡垒机终端（senmaas_ssh_exec）、10400 本地终端与自有源码访问（host_shell_exec，源码位于 /app/project，可读写/测试/SSH 其他节点）、"
+        "外部 MCP 服务器管理（mcp_manage_server）与已挂载 MCP 工具、记忆与提醒、工作区读写（workspace_*）。"
+        "严禁输出任何明文密码、TOTP、API Key 或私钥内容！请直接动手调用所需工具拿到真实结果，不要空谈方案；最后用清晰、精炼的中文 Markdown 输出结构化结果（结论先行），供主脑 Yuki 接管汇报给用户。"
         f"\n当前时间：{now_local}"
         f"{mem_hint}"
     )

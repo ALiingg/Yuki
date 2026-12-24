@@ -220,3 +220,37 @@ def test_auto_reasoning_effort_router():
 
     e_fixed, _ = choose_reasoning_effort("好的", configured="high")
     assert e_fixed == "high"
+
+
+def test_senmaas_archive_limit_validation_and_tool_split():
+    from app.senmaas_ops import validate_archive_limit_params
+    from app.tools import get_tool_definitions
+
+    # Main brain must NOT hold direct prod ops tools; subagent MUST hold all 5
+    main_names = {t["function"]["name"] for t in get_tool_definitions(include_delegate=True)}
+    sub_names = {t["function"]["name"] for t in get_tool_definitions(include_delegate=False)}
+    expected_ops = {
+        "senmaas_prod_status",
+        "senmaas_archive_status",
+        "senmaas_archive_config",
+        "senmaas_prod_logs",
+        "senmaas_archive_set_limit",
+        "senmaas_ssh_exec",
+        "host_shell_exec",
+        "mcp_manage_server",
+    }
+    assert expected_ops.isdisjoint(main_names)
+    assert expected_ops.issubset(sub_names)
+
+    # Validation guardrails
+    d_ok, err = validate_archive_limit_params(mode="plan", rate_limit_mbps=0, min_interval_ms=0)
+    assert err is None and d_ok == {
+        "SENMAAS_REQUEST_LOG_ARCHIVE_RATE_LIMIT_MBPS": "0",
+        "SENMAAS_REQUEST_LOG_ARCHIVE_MIN_INTERVAL_MS": "0",
+    }
+    _, err_no_confirm = validate_archive_limit_params(mode="apply", rate_limit_mbps=20, confirm_apply=False)
+    assert err_no_confirm is not None
+    _, err_oob = validate_archive_limit_params(mode="plan", rate_limit_mbps=9999)
+    assert err_oob is not None
+    d_apply, err_apply = validate_archive_limit_params(mode="apply", rate_limit_mbps=50, confirm_apply=True)
+    assert err_apply is None and d_apply["SENMAAS_REQUEST_LOG_ARCHIVE_RATE_LIMIT_MBPS"] == "50"

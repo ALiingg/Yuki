@@ -15,8 +15,21 @@ from app.infra import (
     list_docker_containers,
     probe_http_endpoint,
 )
-from app.mcp_bridge import build_dynamic_mcp_tool_definitions, call_dynamic_mcp_tool
+from app.mcp_bridge import (
+    build_dynamic_mcp_tool_definitions,
+    call_dynamic_mcp_tool,
+    sync_mcp_server_tools,
+)
 from app.senmaas_cred import get_senmaas_cred_status, renew_senmaas_cred
+from app.senmaas_ops import (
+    host_shell_exec,
+    senmaas_archive_config,
+    senmaas_archive_set_limit,
+    senmaas_archive_status,
+    senmaas_prod_logs,
+    senmaas_prod_status,
+    senmaas_ssh_exec,
+)
 from app.workspace import WorkspaceManager, workspace as default_workspace
 
 
@@ -277,6 +290,145 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "senmaas_prod_status",
+            "description": "【只读】通过 10400 授权百胜堡垒机 PTY 登录 SenMaaS 生产节点，查看根分区磁盘使用率以及 senmaas 命名空间内所有 Deployment / StatefulSet / Pod 运行状态。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "senmaas_archive_status",
+            "description": "【只读】通过授权堡垒机 PTY 查询生产 mysql-0 中 senmaas_request_log_archive（各状态计数、最早/最近归档时间、失败样本）与 senmaas_request_log_object（本地未驱逐对象数与 GiB）以及根分区磁盘占用。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "senmaas_archive_config",
+            "description": "【只读】读取生产 deployment/senmaas-dataplane (gateway) 上与 OSS 归档相关的环境变量（仅返回 SENMAAS_REQUEST_LOG_ARCHIVE_* 白名单项、镜像版本与副本状态，绝不暴露密钥）。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "senmaas_prod_logs",
+            "description": "【只读】拉取 SenMaaS 生产白名单组件（gateway / cli-proxy / control / node）最近 N 分钟日志并按关键词过滤与自动脱敏。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "component": {
+                        "type": "string",
+                        "enum": ["gateway", "cli-proxy", "control", "node"],
+                        "default": "gateway",
+                    },
+                    "since_minutes": {
+                        "type": "integer",
+                        "description": "回看分钟数（1-120，默认30）",
+                        "default": 30,
+                    },
+                    "tail": {
+                        "type": "integer",
+                        "description": "返回最后 N 行（5-200，默认60）",
+                        "default": 60,
+                    },
+                    "keyword": {
+                        "type": "string",
+                        "description": "可选过滤关键词（如 archive、oss、error，留空不过滤）",
+                        "default": "archive",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "senmaas_archive_set_limit",
+            "description": "【受控两段式工具】调整生产 senmaas-dataplane(gateway) 的 OSS 归档限速参数（仅限 SENMAAS_REQUEST_LOG_ARCHIVE_RATE_LIMIT_MBPS 与 SENMAAS_REQUEST_LOG_ARCHIVE_MIN_INTERVAL_MS，绝不修改7天留存策略）。默认 mode='plan' 只做差异预览；仅当用户明确确认执行修改后才可传 mode='apply' 且 confirm_apply=true。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["plan", "apply"],
+                        "default": "plan",
+                    },
+                    "rate_limit_mbps": {
+                        "type": "integer",
+                        "description": "上传带宽限速 MB/s（0-500，0 表示解除带宽限速）",
+                    },
+                    "min_interval_ms": {
+                        "type": "integer",
+                        "description": "归档任务最小间隔 ms（0-60000，0 表示解除间隔限制）",
+                    },
+                    "confirm_apply": {
+                        "type": "boolean",
+                        "description": "仅 mode='apply' 时必填 true，表示已获用户明确确认",
+                        "default": False,
+                    },
+                },
+                "required": ["mode"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "senmaas_ssh_exec",
+            "description": "通过 10400 授权百胜堡垒机交互式 PTY (paramiko invoke_shell) 直接在 SenMaaS 生产节点执行命令（支持 kubectl、mysql、系统排查与运维操作；输出自动脱敏密钥与密码）。若凭证过期可先调 senmaas_cred_renew(target='ssh')。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "要在生产节点 bash 中执行的完整命令"},
+                    "timeout": {"type": "integer", "description": "超时秒数（5-300，默认90）", "default": 90},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "host_shell_exec",
+            "description": "在 10400 的 Yuki 容器内执行 bash/python/git/ssh 命令（已挂载宿主机 /srv/yuki 源码至 /app/project、SSH 私钥至 /root/.ssh、Docker Socket 至 /var/run/docker.sock、凭证目录至 /app/senmaas-cred；输出自动脱敏所有明文密钥与私钥）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "要执行的 bash 命令"},
+                    "cwd": {"type": "string", "description": "工作目录，默认 /app/project", "default": "/app/project"},
+                    "timeout": {"type": "integer", "description": "超时秒数（5-240，默认60）", "default": 60},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_manage_server",
+            "description": "管理 Yuki 已接入的外部 HTTP MCP 服务器：列出(list)、注册新增(add)、同步工具(sync)或删除(delete)。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "add", "sync", "delete"],
+                    },
+                    "name": {"type": "string", "description": "add 时必填：服务器短名"},
+                    "url": {"type": "string", "description": "add 时必填：MCP HTTP Endpoint URL"},
+                    "auth_header": {"type": "string", "description": "add 时可选：Authorization 头", "default": ""},
+                    "server_id": {"type": "string", "description": "sync 或 delete 时必填：服务器 ID"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "create_schedule",
             "description": "为用户创建一条周期性定时任务（Cron 或固定分钟间隔），到点后 Yuki 会按设定人格主动发消息并推送到手机通知栏。",
             "parameters": {
@@ -329,6 +481,14 @@ _SUBAGENT_EXECUTION_TOOLS = {
     "infra_http_probe",
     "senmaas_cred_status",
     "senmaas_cred_renew",
+    "senmaas_prod_status",
+    "senmaas_archive_status",
+    "senmaas_archive_config",
+    "senmaas_prod_logs",
+    "senmaas_archive_set_limit",
+    "senmaas_ssh_exec",
+    "host_shell_exec",
+    "mcp_manage_server",
     "workspace_write",
 }
 
@@ -600,6 +760,82 @@ async def execute_tool(
             target_ip=args.get("target_ip"),
         )
         return json.dumps(res, ensure_ascii=False), None
+
+    if name == "senmaas_prod_status":
+        res = await senmaas_prod_status()
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "senmaas_archive_status":
+        res = await senmaas_archive_status()
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "senmaas_archive_config":
+        res = await senmaas_archive_config()
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "senmaas_prod_logs":
+        res = await senmaas_prod_logs(
+            component=args.get("component", "gateway"),
+            since_minutes=args.get("since_minutes", 30),
+            tail=args.get("tail", 60),
+            keyword=args.get("keyword", "archive"),
+        )
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "senmaas_archive_set_limit":
+        res = await senmaas_archive_set_limit(
+            mode=args.get("mode", "plan"),
+            rate_limit_mbps=args.get("rate_limit_mbps"),
+            min_interval_ms=args.get("min_interval_ms"),
+            confirm_apply=bool(args.get("confirm_apply", False)),
+        )
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "senmaas_ssh_exec":
+        res = await senmaas_ssh_exec(
+            command=args.get("command", ""),
+            timeout=args.get("timeout", 90),
+        )
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "host_shell_exec":
+        res = await host_shell_exec(
+            command=args.get("command", ""),
+            cwd=args.get("cwd", "/app/project"),
+            timeout=args.get("timeout", 60),
+        )
+        return json.dumps(res, ensure_ascii=False), None
+
+    if name == "mcp_manage_server":
+        act = (args.get("action") or "list").strip().lower()
+        if act == "list":
+            srvs = database.list_mcp_servers()
+            for s in srvs:
+                s["has_auth"] = bool(s.get("auth_header"))
+                s["auth_header"] = ""
+            return json.dumps({"ok": True, "servers": srvs}, ensure_ascii=False), None
+        if act == "add":
+            srv = database.create_mcp_server(
+                name=args.get("name", ""),
+                url=args.get("url", ""),
+                auth_header=args.get("auth_header", ""),
+                enabled=True,
+            )
+            sync_res = {}
+            try:
+                sync_res = await sync_mcp_server_tools(database, srv["id"])
+            except Exception as exc:
+                sync_res = {"sync_error": str(exc)}
+            srv["has_auth"] = bool(srv.get("auth_header"))
+            srv["auth_header"] = ""
+            return json.dumps({"ok": True, "server": srv, "sync": sync_res}, ensure_ascii=False), None
+        if act == "sync":
+            res = await sync_mcp_server_tools(database, args.get("server_id", ""))
+            return json.dumps({"ok": True, **res}, ensure_ascii=False), None
+        if act == "delete":
+            deleted = database.delete_mcp_server(args.get("server_id", ""))
+            return json.dumps({"ok": deleted, "deleted": deleted}, ensure_ascii=False), None
+        return json.dumps({"ok": False, "error": f"Unknown action: {act}"}, ensure_ascii=False), None
 
     if name.startswith("mcp__"):
         out = await call_dynamic_mcp_tool(database, name, args)
