@@ -36,6 +36,7 @@ impl Render for YukiDesktopApp {
         }
         if self.pending_scroll_bottom_frames > 0 {
             self.pending_scroll_bottom_frames -= 1;
+            self.smooth_scroll_rem = 0.0;
             self.chat_scroll.scroll_to_bottom();
             let scroll = self.chat_scroll.clone();
             let more = self.pending_scroll_bottom_frames > 0;
@@ -46,6 +47,37 @@ impl Render for YukiDesktopApp {
                     let _ = entity.update(cx, |_, cx| cx.notify());
                 }
             });
+        } else if self.smooth_scroll_rem.abs() >= 0.4 && self.active_page == NavPage::Chat {
+            let dt = self
+                .smooth_scroll_last
+                .elapsed()
+                .as_secs_f32()
+                .clamp(0.001, 0.05);
+            self.smooth_scroll_last = std::time::Instant::now();
+            let alpha = 1.0 - (-dt * 15.0_f32).exp();
+            let step = if self.smooth_scroll_rem.abs() < 1.0 {
+                self.smooth_scroll_rem
+            } else {
+                self.smooth_scroll_rem * alpha
+            };
+            self.smooth_scroll_rem -= step;
+
+            let cur_y: f32 = self.chat_scroll.offset().y.into();
+            let max_y: f32 = self.chat_scroll.max_offset().y.into();
+            let clamp_min = -max_y.max(0.0);
+            let next_y = (cur_y + step).clamp(clamp_min, 0.0);
+            if (next_y >= -0.1 && self.smooth_scroll_rem > 0.0)
+                || (next_y <= clamp_min + 0.1 && self.smooth_scroll_rem < 0.0)
+            {
+                self.smooth_scroll_rem = 0.0;
+            }
+            self.chat_scroll.set_offset(point(px(0.), px(next_y)));
+            if self.smooth_scroll_rem.abs() >= 0.4 {
+                let entity = cx.entity().downgrade();
+                window.on_next_frame(move |_, cx| {
+                    let _ = entity.update(cx, |_, cx| cx.notify());
+                });
+            }
         }
         let p = self.palette();
         let running_tasks = self
@@ -1138,20 +1170,23 @@ impl YukiDesktopApp {
             let hidden_count = start_idx;
             div()
                 .id("chat-msg-scroll")
-                .flex_1()
-                .min_h_0()
-                .w_full()
+                .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&self.chat_scroll)
-                .px_8()
-                .py_5()
                 .child(
                     div()
+                        .id("chat-msg-scroll-inner")
                         .w_full()
+                        .min_h_full()
+                        .px_8()
+                        .py_5()
                         .flex()
                         .flex_col()
                         .gap_5()
                         .flex_shrink_0()
+                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                            this.handle_chat_wheel(ev, cx);
+                        }))
                         .when(hidden_count > 0, |el| {
                             el.child(
                                 div()
@@ -1506,6 +1541,8 @@ impl YukiDesktopApp {
                     .into_any_element()
             });
 
+                let show_scroll_bottom_btn =
+                    !self.messages.is_empty() && !self.is_chat_near_bottom();
                 div()
                     .flex_1()
                     .min_w_0()
@@ -1513,7 +1550,54 @@ impl YukiDesktopApp {
                     .flex()
                     .flex_col()
                     .when_some(worker_header, |el, h| el.child(h))
-                    .child(main_stream)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .relative()
+                            .child(main_stream)
+                            .when(show_scroll_bottom_btn, |el| {
+                                el.child(
+                                    div()
+                                        .id("chat-jump-bottom-btn")
+                                        .absolute()
+                                        .bottom_3()
+                                        .right_8()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(99.))
+                                        .bg(p.card_bg)
+                                        .border_1()
+                                        .border_color(p.border_strong)
+                                        .shadow_md()
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(p.layer).border_color(Hsla::from(p.accent))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.smooth_jump_to_bottom(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.accent)
+                                                .child("↓"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.ink)
+                                                .child("回到最新"),
+                                        ),
+                                )
+                            }),
+                    )
                     .child(composer)
             })
     }

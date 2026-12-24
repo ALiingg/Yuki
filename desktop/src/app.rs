@@ -67,6 +67,8 @@ pub struct YukiDesktopApp {
     pub main_window: AnyWindowHandle,
     pub chat_scroll: ScrollHandle,
     pub pending_scroll_bottom_frames: u8,
+    pub smooth_scroll_rem: f32,
+    pub smooth_scroll_last: std::time::Instant,
     pub visible_msg_limit: usize,
     pub display_hz: u32,
     pub fps_window_start: std::time::Instant,
@@ -243,6 +245,8 @@ impl YukiDesktopApp {
             main_window: window.window_handle(),
             chat_scroll: ScrollHandle::new(),
             pending_scroll_bottom_frames: 0,
+            smooth_scroll_rem: 0.0,
+            smooth_scroll_last: std::time::Instant::now(),
             visible_msg_limit: 14,
             display_hz: crate::platform::detect_display_refresh_hz(),
             fps_window_start: std::time::Instant::now(),
@@ -600,7 +604,12 @@ impl YukiDesktopApp {
             NavPage::Memories => self.refresh_memories(cx),
             NavPage::Subagents => self.refresh_tasks(cx),
             NavPage::Settings => self.refresh_runtime_settings(Some(window), cx),
-            NavPage::Chat => self.refresh_conversations(cx),
+            NavPage::Chat => {
+                self.smooth_scroll_rem = 0.0;
+                self.scroll_chat_to_bottom(true);
+                self.refresh_conversations(cx);
+                self.reload_current_messages_force(true, cx);
+            }
         }
         cx.notify();
     }
@@ -1031,7 +1040,7 @@ impl YukiDesktopApp {
             })
     }
 
-    fn is_chat_near_bottom(&self) -> bool {
+    pub fn is_chat_near_bottom(&self) -> bool {
         let max_y: f32 = self.chat_scroll.max_offset().y.into();
         let cur_y: f32 = (-self.chat_scroll.offset().y).into();
         max_y <= 1.0 || (max_y - cur_y) <= 110.0
@@ -1039,13 +1048,49 @@ impl YukiDesktopApp {
 
     pub fn scroll_chat_to_bottom(&mut self, force: bool) {
         if force || self.is_chat_near_bottom() {
+            self.smooth_scroll_rem = 0.0;
             self.chat_scroll.scroll_to_bottom();
             if force {
-                self.pending_scroll_bottom_frames = 10;
+                self.pending_scroll_bottom_frames = 14;
             } else {
                 self.pending_scroll_bottom_frames = self.pending_scroll_bottom_frames.max(2);
             }
         }
+    }
+
+    pub fn smooth_jump_to_bottom(&mut self, cx: &mut Context<Self>) {
+        let max_y: f32 = self.chat_scroll.max_offset().y.into();
+        let cur_y: f32 = (-self.chat_scroll.offset().y).into();
+        let dist = (max_y - cur_y).max(0.0);
+        if dist > 1800.0 || dist <= 2.0 {
+            self.scroll_chat_to_bottom(true);
+        } else {
+            self.pending_scroll_bottom_frames = 0;
+            self.smooth_scroll_rem = -dist;
+            self.smooth_scroll_last = std::time::Instant::now();
+        }
+        cx.notify();
+    }
+
+    pub fn handle_chat_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        if ev.delta.precise() {
+            self.pending_scroll_bottom_frames = 0;
+            self.smooth_scroll_rem = 0.0;
+            cx.notify();
+            return;
+        }
+        let dy: f32 = ev.delta.pixel_delta(px(38.)).y.into();
+        if dy.abs() <= 0.01 {
+            return;
+        }
+        self.pending_scroll_bottom_frames = 0;
+        if self.smooth_scroll_rem * dy < 0.0 {
+            self.smooth_scroll_rem = 0.0;
+        }
+        self.smooth_scroll_rem = (self.smooth_scroll_rem + dy).clamp(-2600.0, 2600.0);
+        self.smooth_scroll_last = std::time::Instant::now();
+        cx.stop_propagation();
+        cx.notify();
     }
 
     pub fn set_target_fps(&mut self, fps: u32, cx: &mut Context<Self>) {
@@ -1269,6 +1314,10 @@ impl YukiDesktopApp {
     }
 
     pub fn reload_current_messages(&mut self, cx: &mut Context<Self>) {
+        self.reload_current_messages_force(false, cx);
+    }
+
+    pub fn reload_current_messages_force(&mut self, force_scroll: bool, cx: &mut Context<Self>) {
         let Some(conv_id) = self.current_conv_id.clone() else {
             return;
         };
@@ -1286,7 +1335,7 @@ impl YukiDesktopApp {
                     if app.current_conv_id.as_deref() == Some(conv_id.as_str()) {
                         app.messages = app.merge_active_stream_into_messages(&conv_id, msgs);
                         app.ensure_message_images_loaded(cx);
-                        app.scroll_chat_to_bottom(false);
+                        app.scroll_chat_to_bottom(force_scroll);
                         cx.notify();
                     }
                 });

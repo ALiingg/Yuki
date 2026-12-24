@@ -577,40 +577,76 @@ fun ChatScreen(
                     } else {
                         null
                     }
-                    LazyColumn(
-                        state = listState,
+                    Box(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                            .fillMaxWidth()
                     ) {
-                        items(state.messages, key = { it.id }) { msg ->
-                            val isActiveStream = state.isStreaming && msg.id == state.streamingMessageId
-                            MessageBubble(
-                                message = msg,
-                                isActiveStream = isActiveStream,
-                                streamingTextFlow = if (isActiveStream) viewModel.streamingText else null,
-                                liveStatus = if (isActiveStream) state.liveStatus else null,
-                                botIconKey = activeBotIconKey,
-                                botName = activeBotName,
-                                onCopy = { text -> clipboard.setText(AnnotatedString(text)) },
-                                onSpeak = { text -> onSpeakText(text) }
-                            )
-                        }
-                        if (workerLiveStatus != null) {
-                            item(key = "worker_live_thinking") {
-                                ExecutionTraceBlock(
-                                    steps = workerLiveTask?.steps.orEmpty(),
-                                    liveStatus = workerLiveStatus,
-                                    isLive = true,
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            items(state.messages, key = { it.id }) { msg ->
+                                val isActiveStream = state.isStreaming && msg.id == state.streamingMessageId
+                                MessageBubble(
+                                    message = msg,
+                                    isActiveStream = isActiveStream,
+                                    streamingTextFlow = if (isActiveStream) viewModel.streamingText else null,
+                                    liveStatus = if (isActiveStream) state.liveStatus else null,
                                     botIconKey = activeBotIconKey,
-                                    botName = activeBotName
+                                    botName = activeBotName,
+                                    onCopy = { text -> clipboard.setText(AnnotatedString(text)) },
+                                    onSpeak = { text -> onSpeakText(text) }
                                 )
                             }
+                            if (workerLiveStatus != null) {
+                                item(key = "worker_live_thinking") {
+                                    ExecutionTraceBlock(
+                                        steps = workerLiveTask?.steps.orEmpty(),
+                                        liveStatus = workerLiveStatus,
+                                        isLive = true,
+                                        botIconKey = activeBotIconKey,
+                                        botName = activeBotName
+                                    )
+                                }
+                            }
+                            item(key = "bottom_anchor") {
+                                Spacer(Modifier.height(14.dp))
+                            }
                         }
-                        item(key = "bottom_anchor") {
-                            Spacer(Modifier.height(14.dp))
+
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = !isNearBottom && state.messages.isNotEmpty(),
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 14.dp, bottom = 10.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = GrokSurfaceElevated,
+                                shadowElevation = 4.dp,
+                                modifier = Modifier
+                                    .border(1.dp, GrokBorder, RoundedCornerShape(20.dp))
+                                    .clickable {
+                                        scope.launch {
+                                            val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                            listState.animateScrollToItem(lastIdx)
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("↓", color = GrokAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("回到最新", color = GrokTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                }
+                            }
                         }
                     }
                 }
