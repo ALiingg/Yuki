@@ -175,21 +175,33 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendTestNotification() {
         val ctx = getApplication<Application>()
-        val ok = YukiNotifier.show(
-            context = ctx,
-            id = "yuki-test-${System.currentTimeMillis()}",
-            title = "Yuki · 推送测试成功 ❄️",
-            body = "太好了！手机已能正常弹出 Yuki 的顶部横幅消息，后台回复与主动关心都会实时送达。",
-            conversationId = _uiState.value.currentConversationId.orEmpty()
-        )
+        if (!YukiNotifier.hasNotificationPermission(ctx)) {
+            _uiState.update {
+                it.copy(connectionMessage = "⚠️ 系统通知权限未开启，请点下方「系统通知设置」允许 Yuki 通知。")
+            }
+            return
+        }
         _uiState.update {
-            it.copy(
-                connectionMessage = if (ok) {
-                    "已发送测试通知！若没看到顶部弹窗，请点「系统通知设置」开启「悬浮通知」和「锁屏通知」。"
-                } else {
-                    "⚠️ 系统通知权限未开启，请点下方「系统通知设置」允许 Yuki 通知。"
-                }
+            it.copy(connectionMessage = "3 秒后发送微信同款测试横幅，请立刻返回手机桌面查看顶部弹出效果…")
+        }
+        viewModelScope.launch {
+            delay(3000L)
+            val ok = YukiNotifier.show(
+                context = ctx,
+                id = "yuki-test-${System.currentTimeMillis()}",
+                title = "Yuki ❄️",
+                body = "测试成功！现在我发消息就像微信一样直接从顶部弹出来啦～",
+                conversationId = _uiState.value.currentConversationId.orEmpty()
             )
+            _uiState.update {
+                it.copy(
+                    connectionMessage = if (ok) {
+                        "已发出测试通知！若仍只在下拉栏，请点「系统通知设置」（直达渠道页）确认里面的「悬浮通知」开关已开。"
+                    } else {
+                        "⚠️ 通知发送被系统拦截，请点「系统通知设置」检查权限。"
+                    }
+                )
+            }
         }
     }
 

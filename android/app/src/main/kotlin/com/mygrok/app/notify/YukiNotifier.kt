@@ -8,6 +8,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.net.Uri
@@ -15,14 +17,17 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import com.mygrok.app.MainActivity
 import com.mygrok.app.R
 
 object YukiNotifier {
-    // v2 channel forces a clean HIGH-importance heads-up channel on MIUI/HyperOS & Android 13+
-    const val CHANNEL_MESSAGES_ID = "yuki_messages_high_v2"
+    // Fresh v3 channel with USAGE_NOTIFICATION_COMMUNICATION_INSTANT + IMPORTANCE_HIGH
+    const val CHANNEL_MESSAGES_ID = "yuki_chat_heads_up_v3"
     private const val CHANNEL_MESSAGES_NAME = "Yuki 新消息与主动提醒"
+    private const val LEGACY_CHANNEL_V1 = "yuki_proactive_channel"
+    private const val LEGACY_CHANNEL_V2 = "yuki_messages_high_v2"
 
     const val CHANNEL_KEEPALIVE_ID = "yuki_push_keepalive"
     private const val CHANNEL_KEEPALIVE_NAME = "Yuki 后台在线保活"
@@ -32,13 +37,35 @@ object YukiNotifier {
     @Volatile
     var isAppInForeground: Boolean = false
 
+    @Volatile
+    private var cachedAvatar: Bitmap? = null
+
+    private fun loadAvatarBitmap(context: Context): Bitmap? {
+        cachedAvatar?.let { return it }
+        return runCatching {
+            val drawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher_round)
+                ?: ContextCompat.getDrawable(context, R.mipmap.ic_launcher)
+                ?: return null
+            val size = 128
+            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(canvas)
+            cachedAvatar = bmp
+            bmp
+        }.getOrNull()
+    }
+
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            // Remove legacy v1/v2 channels so HyperOS initializes v3 cleanly with fresh communication attrs
+            runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_V1) }
+            runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_V2) }
 
             val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
             val audioAttrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
 
@@ -53,6 +80,7 @@ object YukiNotifier {
                 enableLights(true)
                 setShowBadge(true)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                setBypassDnd(false)
                 setSound(soundUri, audioAttrs)
             }
             nm.createNotificationChannel(msgChannel)
@@ -135,36 +163,66 @@ object YukiNotifier {
 
         val cleanTitle = title.ifBlank { "Yuki" }
         val cleanBody = body.trim().ifBlank { "收到一条新消息" }
+        val now = System.currentTimeMillis()
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
 
-        val notif = NotificationCompat.Builder(context, CHANNEL_MESSAGES_ID)
+        val sender = Person.Builder()
+            .setName(cleanTitle)
+            .setKey(conversationId.ifBlank { "yuki-master" })
+            .setImportant(true)
+            .build()
+
+        val msgStyle = NotificationCompat.MessagingStyle(sender)
+            .addMessage(cleanBody, now, sender)
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_MESSAGES_ID)
             .setSmallIcon(R.drawable.ic_stat_yuki)
             .setContentTitle(cleanTitle)
             .setContentText(cleanBody)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(cleanBody))
+            .setTicker("$cleanTitle: $cleanBody")
+            .setStyle(msgStyle)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
             .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setSound(soundUri)
+            .setVibrate(longArrayOf(0L, 180L, 90L, 180L))
+            .setWhen(now)
+            .setShowWhen(true)
+            .setOnlyAlertOnce(false)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setContentIntent(pi)
-            .build()
+
+        loadAvatarBitmap(context)?.let { builder.setLargeIcon(it) }
 
         return runCatching {
-            NotificationManagerCompat.from(context).notify(reqCode, notif)
+            NotificationManagerCompat.from(context).notify(reqCode, builder.build())
             true
         }.getOrDefault(false)
     }
 
+    /**
+     * Opens the specific `Yuki 新消息与主动提醒` channel settings page directly on Android 8+,
+     * so on Xiaomi HyperOS / MIUI the user lands right on the per-channel「悬浮通知」switch!
+     */
     fun openSystemNotificationSettings(context: Context) {
+        ensureChannels(context)
         val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
                 putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                putExtra(Settings.EXTRA_CHANNEL_ID, CHANNEL_MESSAGES_ID)
             }
         } else {
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                 data = Uri.fromParts("package", context.packageName, null)
             }
         }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { context.startActivity(intent) }
+        runCatching { context.startActivity(intent) }.onFailure {
+            val fallback = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(fallback) }
+        }
     }
 }
