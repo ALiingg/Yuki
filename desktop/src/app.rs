@@ -123,6 +123,7 @@ pub struct YukiDesktopApp {
     // Auto-updater (GitHub Releases)
     pub update_status: UpdateStatus,
     pub update_dismissed: bool,
+    pub _keystroke_sub: Subscription,
 }
 
 impl YukiDesktopApp {
@@ -143,6 +144,28 @@ impl YukiDesktopApp {
         let chat_input_sub = cx.subscribe_in(&chat_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { shift: false, .. }) {
                 this.send_chat_from_input_with_window(window, cx);
+            }
+        });
+
+        // Intercept Ctrl+V BEFORE Textarea's Paste keybinding so copied Explorer files,
+        // local file paths, and screenshots upload directly instead of pasting path text.
+        let weak_self = cx.entity().downgrade();
+        let keystroke_sub = cx.intercept_keystrokes(move |ev, window, cx| {
+            let ks = &ev.keystroke;
+            if ks.modifiers.control
+                && !ks.modifiers.shift
+                && !ks.modifiers.alt
+                && ks.key.eq_ignore_ascii_case("v")
+            {
+                let handled = weak_self
+                    .update(cx, |this, cx| {
+                        this.active_page == NavPage::Chat && this.paste_clipboard_smart(cx)
+                    })
+                    .unwrap_or(false);
+                if handled {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
             }
         });
 
@@ -277,6 +300,7 @@ impl YukiDesktopApp {
             set_effort: "low".into(),
             update_status: UpdateStatus::Idle,
             update_dismissed: false,
+            _keystroke_sub: keystroke_sub,
         };
 
         app.refresh_all(Some(window), cx);
@@ -365,6 +389,30 @@ impl YukiDesktopApp {
                 self.attach_local_file_path(p, cx);
             }
             return true;
+        }
+        if let Some(txt) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let candidates: Vec<String> = txt
+                .lines()
+                .map(|line| {
+                    line.trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !candidates.is_empty()
+                && candidates.len() <= 10
+                && candidates.iter().all(|p| {
+                    let pb = PathBuf::from(p);
+                    pb.is_absolute() && pb.is_file()
+                })
+            {
+                for p in candidates {
+                    self.attach_local_file_path(p, cx);
+                }
+                return true;
+            }
         }
         self.paste_clipboard_image(cx)
     }

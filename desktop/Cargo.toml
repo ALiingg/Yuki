@@ -1,6 +1,6 @@
 ﻿[package]
 name = "yuki-desktop"
-version = "1.0.18"
+version = "1.0.19"
 edition = "2024"
 description = "Yuki Desktop 鈥?Argus-styled Rust + GPUI Personal AI Assistant"
 

@@ -86,13 +86,14 @@ impl Render for YukiDesktopApp {
             .font_family("Segoe UI Variable Text")
             .text_size(px(13.))
             .track_focus(&self.root_focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                let ks = &ev.keystroke;
-                if ks.modifiers.control && !ks.modifiers.shift && ks.key.eq_ignore_ascii_case("v")
-                    && this.active_page == NavPage::Chat
-                {
-                    if this.paste_clipboard_smart(cx) {
-                        cx.stop_propagation();
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                if this.active_page == NavPage::Chat {
+                    for pb in paths.paths() {
+                        if pb.is_file() {
+                            if let Some(s) = pb.to_str() {
+                                this.attach_local_file_path(s.to_string(), cx);
+                            }
+                        }
                     }
                 }
             }))

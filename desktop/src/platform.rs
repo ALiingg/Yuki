@@ -317,7 +317,15 @@ mod win_impl {
             if IsClipboardFormatAvailable(CF_HDROP_FMT).is_err() {
                 return out;
             }
-            if OpenClipboard(None).is_err() {
+            let mut opened = false;
+            for _ in 0..4 {
+                if OpenClipboard(None).is_ok() {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            if !opened {
                 return out;
             }
             if let Ok(handle) = GetClipboardData(CF_HDROP_FMT) {
@@ -612,8 +620,8 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    bind_main_window_icon, hide_to_tray, pick_any_file_dialog, pick_image_file_dialog,
-    read_clipboard_files, show_tray_notification, start_tray_and_hotkey,
+    bind_main_window_icon, hide_to_tray, pick_any_file_dialog, read_clipboard_files,
+    show_tray_notification, start_tray_and_hotkey,
 };
 
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
