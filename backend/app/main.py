@@ -36,6 +36,12 @@ from app.subagents import (
     pick_random_bot_name,
     sse_event_stream,
 )
+from app.turn_runner import (
+    cancel_active_turn,
+    list_active_turns,
+    start_detached_chat_turn,
+    stream_detached_response,
+)
 from app.workspace import workspace
 
 ADMIN_HTML_PATH = Path(__file__).parent / "static" / "admin.html"
@@ -407,7 +413,7 @@ async def get_messages(conv_id: str) -> list[dict[str, Any]]:
 
 @app.post("/api/chat/stream", dependencies=[Depends(verify_auth)])
 async def chat_stream(req: ChatStreamReq) -> StreamingResponse:
-    generator = stream_chat_turn(
+    turn, queue = start_detached_chat_turn(
         database=db,
         conversation_id=req.conversation_id,
         user_message=req.message,
@@ -418,7 +424,7 @@ async def chat_stream(req: ChatStreamReq) -> StreamingResponse:
         reasoning_effort_override=req.reasoning_effort,
     )
     return StreamingResponse(
-        generator,
+        stream_detached_response(turn, queue),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -426,6 +432,16 @@ async def chat_stream(req: ChatStreamReq) -> StreamingResponse:
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.get("/api/turns/active", dependencies=[Depends(verify_auth)])
+async def get_active_turns() -> list[dict[str, Any]]:
+    return list_active_turns()
+
+
+@app.post("/api/turns/{conv_id}/cancel", dependencies=[Depends(verify_auth)])
+async def cancel_turn(conv_id: str) -> dict[str, bool]:
+    return {"cancelled": cancel_active_turn(conv_id)}
 
 
 # --- Upgraded Memory System ---

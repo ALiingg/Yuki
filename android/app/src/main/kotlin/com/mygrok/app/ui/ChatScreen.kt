@@ -213,10 +213,11 @@ fun ChatScreen(
         }
     }
 
-    // Smoothly snap to the bottom anchor when new messages arrive (never fights user scrolling up)
-    LaunchedEffect(state.messages.size) {
+    // Smoothly snap to the bottom anchor when switching bots or new messages arrive
+    LaunchedEffect(state.currentConversationId, state.messages.size, state.messages.lastOrNull()?.id) {
         if (state.messages.isNotEmpty()) {
-            listState.scrollToItem(state.messages.size)
+            val lastIdx = listState.layoutInfo.totalItemsCount - 1
+            listState.scrollToItem(if (lastIdx >= 0) lastIdx else state.messages.size)
         }
     }
 

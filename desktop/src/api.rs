@@ -221,6 +221,27 @@ pub enum BgEvent {
         message_id: String,
         delta: String,
     },
+    TurnDone {
+        conversation_id: String,
+        message_id: String,
+        message: Option<MessageItem>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ActiveTurnItem {
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub message_id: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub tool_events: Vec<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -540,6 +561,25 @@ impl YukiClient {
         Ok(resp.bytes().await?.to_vec())
     }
 
+    pub async fn list_active_turns(&self, cfg: &DesktopConfig) -> Result<Vec<ActiveTurnItem>> {
+        let resp = Self::apply_auth(self.http.get(Self::url(cfg, "/api/turns/active")), cfg)
+            .send()
+            .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn cancel_turn(&self, cfg: &DesktopConfig, conv_id: &str) -> Result<()> {
+        Self::apply_auth(
+            self.http
+                .post(Self::url(cfg, &format!("/api/turns/{conv_id}/cancel"))),
+            cfg,
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    }
+
     pub async fn stream_chat(
         &self,
         cfg: &DesktopConfig,
@@ -805,6 +845,30 @@ impl YukiClient {
                                             conversation_id: cid,
                                             message_id: mid,
                                             delta,
+                                        })
+                                        .await;
+                                }
+                            }
+                            "turn_done" => {
+                                let cid = v
+                                    .get("conversation_id")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let mid = v
+                                    .get("message_id")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let msg = v.get("message").and_then(|m| {
+                                    serde_json::from_value::<MessageItem>(m.clone()).ok()
+                                });
+                                if !cid.is_empty() {
+                                    let _ = tx
+                                        .send(BgEvent::TurnDone {
+                                            conversation_id: cid,
+                                            message_id: mid,
+                                            message: msg,
                                         })
                                         .await;
                                 }

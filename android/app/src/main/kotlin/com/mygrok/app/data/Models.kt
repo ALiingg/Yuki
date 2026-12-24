@@ -135,4 +135,19 @@ sealed interface BackgroundEvent {
         val messageId: String,
         val delta: String
     ) : BackgroundEvent
+    data class TurnDone(
+        val conversationId: String,
+        val messageId: String,
+        val message: MessageItem?
+    ) : BackgroundEvent
 }
+
+@Serializable
+data class ActiveTurnItem(
+    @SerialName("conversation_id") val conversationId: String = "",
+    @SerialName("message_id") val messageId: String = "",
+    val status: String? = null,
+    val content: String = "",
+    @SerialName("tool_events") val toolEvents: List<String> = emptyList(),
+    @SerialName("image_url") val imageUrl: String? = null
+)

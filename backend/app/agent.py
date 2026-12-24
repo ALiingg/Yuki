@@ -111,6 +111,7 @@ async def stream_chat_turn(
     enable_search: bool = True,
     reasoning_effort_override: str | None = None,
     client: AsyncOpenAI | None = None,
+    message_id: str | None = None,
 ) -> AsyncGenerator[str, None]:
     cfg = database.effective_config()
 
@@ -466,6 +467,7 @@ async def stream_chat_turn(
             content=assistant_text,
             image_url=generated_image_url,
             tool_events=tool_events_log,
+            message_id=message_id,
         )
         # Keep worker bot's persistent session in sync when user chats with it directly
         if is_worker_bot and conv.get("session_id"):

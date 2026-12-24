@@ -250,6 +250,31 @@ class MyGrokApi {
             }
         }
 
+    suspend fun listActiveTurns(settings: AppSettings): List<ActiveTurnItem> =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/turns/active")
+                .withAuth(settings)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                json.decodeFromString(resp.body?.string().orEmpty())
+            }
+        }
+
+    suspend fun cancelTurn(settings: AppSettings, convId: String) =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/turns/$convId/cancel")
+                .withAuth(settings)
+                .post("{}".toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            }
+        }
+
     suspend fun markNotificationsRead(settings: AppSettings, ids: List<String>) =
         withContext(Dispatchers.IO) {
             val payload = buildJsonObject {
@@ -358,6 +383,18 @@ class MyGrokApi {
                                     val delta = obj["delta"]?.jsonPrimitive?.content.orEmpty()
                                     if (cid.isNotBlank() && mid.isNotBlank() && delta.isNotEmpty()) {
                                         emit(BackgroundEvent.TakeoverDelta(cid, mid, delta))
+                                    }
+                                }
+                                "turn_done" -> {
+                                    val cid = obj["conversation_id"]?.jsonPrimitive?.content.orEmpty()
+                                    val mid = obj["message_id"]?.jsonPrimitive?.content.orEmpty()
+                                    val msg = obj["message"]?.let {
+                                        runCatching {
+                                            json.decodeFromJsonElement(MessageItem.serializer(), it)
+                                        }.getOrNull()
+                                    }
+                                    if (cid.isNotBlank()) {
+                                        emit(BackgroundEvent.TurnDone(cid, mid, msg))
                                     }
                                 }
                             }

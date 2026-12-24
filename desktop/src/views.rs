@@ -27,6 +27,19 @@ const CAPTION_BTN_H: f32 = 32.0;
 
 impl Render for YukiDesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_scroll_bottom_frames > 0 {
+            self.pending_scroll_bottom_frames -= 1;
+            self.chat_scroll.scroll_to_bottom();
+            let scroll = self.chat_scroll.clone();
+            let more = self.pending_scroll_bottom_frames > 0;
+            let entity = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                scroll.scroll_to_bottom();
+                if more {
+                    let _ = entity.update(cx, |_, cx| cx.notify());
+                }
+            });
+        }
         let p = self.palette();
         let running_tasks = self
             .tasks

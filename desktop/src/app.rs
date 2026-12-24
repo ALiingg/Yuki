@@ -63,6 +63,7 @@ pub struct YukiDesktopApp {
     // Chat state
     pub main_window: AnyWindowHandle,
     pub chat_scroll: ScrollHandle,
+    pub pending_scroll_bottom_frames: u8,
     pub personas: Vec<PersonaItem>,
     pub conversations: Vec<ConversationItem>,
     pub current_conv_id: Option<String>,
@@ -205,6 +206,7 @@ impl YukiDesktopApp {
             banner: None,
             main_window: window.window_handle(),
             chat_scroll: ScrollHandle::new(),
+            pending_scroll_bottom_frames: 0,
             personas: vec![
                 PersonaItem {
                     id: "grok".into(),
@@ -475,9 +477,61 @@ impl YukiDesktopApp {
     pub fn refresh_all(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.check_health(cx);
         self.refresh_conversations(cx);
+        self.sync_active_turns(cx);
         self.refresh_tasks(cx);
         self.refresh_memories(cx);
         self.refresh_workspace(window, cx);
+    }
+
+    pub fn sync_active_turns(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.list_active_turns(&cfg).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(turns)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    for t in turns {
+                        if t.conversation_id.is_empty() || t.message_id.is_empty() {
+                            continue;
+                        }
+                        if app.active_streams.contains_key(&t.conversation_id) {
+                            continue;
+                        }
+                        let msg = MessageItem {
+                            id: t.message_id.clone(),
+                            conversation_id: t.conversation_id.clone(),
+                            role: "assistant".into(),
+                            content: t.content.clone(),
+                            image_url: t.image_url.clone(),
+                            tool_events: t.tool_events.clone(),
+                        };
+                        app.active_takeovers.insert(
+                            t.conversation_id.clone(),
+                            ActiveTakeover {
+                                assistant_msg: msg.clone(),
+                                live_status: t.status.clone(),
+                            },
+                        );
+                        if app.current_conv_id.as_deref() == Some(t.conversation_id.as_str()) {
+                            if let Some(existing) =
+                                app.messages.iter_mut().find(|m| m.id == msg.id)
+                            {
+                                *existing = msg;
+                            } else {
+                                app.messages.push(msg);
+                            }
+                            app.scroll_chat_to_bottom(false);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn check_health(&mut self, cx: &mut Context<Self>) {
@@ -567,26 +621,57 @@ impl YukiDesktopApp {
                                     message_id,
                                     status,
                                 } => {
-                                    let msg = MessageItem {
-                                        id: message_id.clone(),
-                                        conversation_id: conversation_id.clone(),
-                                        role: "assistant".into(),
-                                        content: String::new(),
-                                        image_url: None,
-                                        tool_events: vec![status.clone()],
+                                    // Originating client already streams directly via /api/chat/stream
+                                    if app.active_streams.contains_key(&conversation_id) {
+                                        continue;
+                                    }
+                                    let msg = if let Some(tk) = app.active_takeovers.get_mut(&conversation_id) {
+                                        if tk.assistant_msg.id == message_id {
+                                            tk.live_status = Some(status.clone());
+                                            if !tk.assistant_msg.tool_events.iter().any(|e| e == &status) {
+                                                tk.assistant_msg.tool_events.push(status.clone());
+                                            }
+                                            tk.assistant_msg.clone()
+                                        } else {
+                                            let fresh = MessageItem {
+                                                id: message_id.clone(),
+                                                conversation_id: conversation_id.clone(),
+                                                role: "assistant".into(),
+                                                content: String::new(),
+                                                image_url: None,
+                                                tool_events: vec![status.clone()],
+                                            };
+                                            *tk = ActiveTakeover {
+                                                assistant_msg: fresh.clone(),
+                                                live_status: Some(status),
+                                            };
+                                            fresh
+                                        }
+                                    } else {
+                                        let fresh = MessageItem {
+                                            id: message_id.clone(),
+                                            conversation_id: conversation_id.clone(),
+                                            role: "assistant".into(),
+                                            content: String::new(),
+                                            image_url: None,
+                                            tool_events: vec![status.clone()],
+                                        };
+                                        app.active_takeovers.insert(
+                                            conversation_id.clone(),
+                                            ActiveTakeover {
+                                                assistant_msg: fresh.clone(),
+                                                live_status: Some(status),
+                                            },
+                                        );
+                                        fresh
                                     };
-                                    app.active_takeovers.insert(
-                                        conversation_id.clone(),
-                                        ActiveTakeover {
-                                            assistant_msg: msg.clone(),
-                                            live_status: Some(status),
-                                        },
-                                    );
                                     let same = app.current_conv_id.is_none()
                                         || app.current_conv_id.as_deref()
                                             == Some(conversation_id.as_str());
                                     if same && !app.is_current_streaming() {
-                                        if !app.messages.iter().any(|m| m.id == message_id) {
+                                        if let Some(existing) = app.messages.iter_mut().find(|m| m.id == message_id) {
+                                            existing.tool_events = msg.tool_events;
+                                        } else {
                                             app.messages.push(msg);
                                         }
                                         need_scroll = true;
@@ -597,6 +682,9 @@ impl YukiDesktopApp {
                                     message_id,
                                     delta,
                                 } => {
+                                    if app.active_streams.contains_key(&conversation_id) {
+                                        continue;
+                                    }
                                     if let Some(tk) = app.active_takeovers.get_mut(&conversation_id) {
                                         tk.live_status = None;
                                         tk.assistant_msg.content.push_str(&delta);
@@ -618,6 +706,33 @@ impl YukiDesktopApp {
                                         }
                                         need_scroll = true;
                                     }
+                                }
+                                BgEvent::TurnDone {
+                                    conversation_id,
+                                    message_id,
+                                    message,
+                                } => {
+                                    if app.active_streams.contains_key(&conversation_id) {
+                                        continue;
+                                    }
+                                    app.active_takeovers.remove(&conversation_id);
+                                    let same = app.current_conv_id.is_none()
+                                        || app.current_conv_id.as_deref()
+                                            == Some(conversation_id.as_str());
+                                    if same {
+                                        if let Some(msg) = message {
+                                            if let Some(existing) =
+                                                app.messages.iter_mut().find(|m| m.id == msg.id || m.id == message_id)
+                                            {
+                                                *existing = msg;
+                                            } else {
+                                                app.messages.push(msg);
+                                            }
+                                            app.ensure_message_images_loaded(cx);
+                                            need_scroll = true;
+                                        }
+                                    }
+                                    app.refresh_conversations(cx);
                                 }
                                 BgEvent::TaskDone { task, message } => {
                                     let title = task.title.clone();
@@ -732,9 +847,12 @@ impl YukiDesktopApp {
         max_y <= 1.0 || (max_y - cur_y) <= 110.0
     }
 
-    pub fn scroll_chat_to_bottom(&self, force: bool) {
+    pub fn scroll_chat_to_bottom(&mut self, force: bool) {
         if force || self.is_chat_near_bottom() {
             self.chat_scroll.scroll_to_bottom();
+            if force {
+                self.pending_scroll_bottom_frames = 5;
+            }
         }
     }
 
@@ -1045,7 +1163,7 @@ impl YukiDesktopApp {
     }
 
     pub fn interrupt_stream_for(&mut self, conv_key: &str, cx: &mut Context<Self>) {
-        if let Some(st) = self.active_streams.remove(conv_key) {
+        let had_stream = if let Some(st) = self.active_streams.remove(conv_key) {
             st.handle.abort();
             if self.current_conv_key() == conv_key {
                 if let Some(pos) = self.messages.iter().position(|m| m.id == st.assistant_msg.id) {
@@ -1059,6 +1177,18 @@ impl YukiDesktopApp {
                 }
                 self.flush_pending_bg_messages(cx);
             }
+            true
+        } else {
+            false
+        };
+        let had_takeover = self.active_takeovers.remove(conv_key).is_some();
+        if (had_stream || had_takeover) && conv_key != "__pending__" {
+            let client = self.client.clone();
+            let cfg = self.config.clone();
+            let cid = conv_key.to_string();
+            self.rt.spawn(async move {
+                let _ = client.cancel_turn(&cfg, &cid).await;
+            });
         }
         cx.notify();
     }
