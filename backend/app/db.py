@@ -241,6 +241,15 @@ class Database:
                     last_sync_at TEXT,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS group_member_threads (
+                    group_id TEXT NOT NULL,
+                    bot_id TEXT NOT NULL,
+                    codex_thread_id TEXT NOT NULL DEFAULT '',
+                    last_seen_msg_id TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (group_id, bot_id)
+                );
                 """
             )
             self._seed_default_schedules(conn)
@@ -330,9 +339,25 @@ class Database:
                 ("project_id", "ALTER TABLE conversations ADD COLUMN project_id TEXT NOT NULL DEFAULT 'general'"),
                 ("model_override", "ALTER TABLE conversations ADD COLUMN model_override TEXT NOT NULL DEFAULT ''"),
                 ("codex_thread_id", "ALTER TABLE conversations ADD COLUMN codex_thread_id TEXT NOT NULL DEFAULT ''"),
+                ("member_ids", "ALTER TABLE conversations ADD COLUMN member_ids TEXT NOT NULL DEFAULT '[]'"),
+                ("group_mode", "ALTER TABLE conversations ADD COLUMN group_mode TEXT NOT NULL DEFAULT 'smart'"),
             ]
             for col_name, ddl in conv_migrations:
                 if col_name not in conv_cols:
+                    conn.execute(ddl)
+
+            msg_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            msg_migrations = [
+                ("sender_id", "ALTER TABLE messages ADD COLUMN sender_id TEXT NOT NULL DEFAULT ''"),
+                ("sender_name", "ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''"),
+                ("sender_avatar", "ALTER TABLE messages ADD COLUMN sender_avatar TEXT NOT NULL DEFAULT ''"),
+                ("sender_role", "ALTER TABLE messages ADD COLUMN sender_role TEXT NOT NULL DEFAULT ''"),
+            ]
+            for col_name, ddl in msg_migrations:
+                if col_name not in msg_cols:
                     conn.execute(ddl)
 
             sess_cols = {
@@ -618,25 +643,45 @@ class Database:
 
     # --- Conversations / Bot Roster ---
 
+    @staticmethod
+    def _deserialize_conversation(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        raw_members = d.get("member_ids")
+        if isinstance(raw_members, str):
+            try:
+                parsed = json.loads(raw_members)
+                d["member_ids"] = [str(x) for x in parsed if x] if isinstance(parsed, list) else []
+            except Exception:
+                d["member_ids"] = []
+        elif isinstance(raw_members, list):
+            d["member_ids"] = [str(x) for x in raw_members if x]
+        else:
+            d["member_ids"] = []
+        d["group_mode"] = str(d.get("group_mode") or "smart")
+        return d
+
     def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
                 """
                 SELECT c.id, c.title, c.persona, c.kind, c.avatar, c.role_desc,
                        c.bot_status, c.session_id, c.project_id, c.model_override,
+                       c.member_ids, c.group_mode,
                        c.created_at, c.updated_at,
                        (SELECT m.content FROM messages m
                         WHERE m.conversation_id = c.id
                         ORDER BY m.created_at DESC LIMIT 1) AS last_message
                 FROM conversations c
-                ORDER BY CASE WHEN c.kind = 'master' THEN 0 ELSE 1 END,
+                ORDER BY CASE WHEN c.kind = 'master' THEN 0
+                              WHEN c.kind = 'group' THEN 1
+                              ELSE 2 END,
                          CASE WHEN c.bot_status = 'running' THEN 0 ELSE 1 END,
                          c.updated_at DESC
                 LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [self._deserialize_conversation(r) for r in rows]
 
     def get_master_bot(self) -> dict[str, Any]:
         with self.connect() as conn:
@@ -644,7 +689,7 @@ class Database:
                 "SELECT * FROM conversations WHERE kind = 'master' LIMIT 1"
             ).fetchone()
             if row:
-                return dict(row)
+                return self._deserialize_conversation(row)
         return self.create_conversation(
             title="Yuki",
             persona="grok",
@@ -663,14 +708,14 @@ class Database:
                 "SELECT * FROM conversations WHERE session_id = ? LIMIT 1",
                 (session_id.strip(),),
             ).fetchone()
-            return dict(row) if row else None
+            return self._deserialize_conversation(row) if row else None
 
     def get_conversation(self, conv_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM conversations WHERE id = ?", (conv_id,)
             ).fetchone()
-            return dict(row) if row else None
+            return self._deserialize_conversation(row) if row else None
 
     def create_conversation(
         self,
@@ -683,21 +728,39 @@ class Database:
         session_id: str = "",
         project_id: str = "general",
         model_override: str = "",
+        member_ids: list[str] | None = None,
+        group_mode: str = "smart",
     ) -> dict[str, Any]:
         cid = conv_id or uuid.uuid4().hex
         now = _utc_now()
-        clean_title = (title or "新机器人").strip()
-        clean_kind = kind if kind in ("master", "worker") else "worker"
-        clean_avatar = (avatar or ("❄" if clean_kind == "master" else "🤖")).strip()
-        clean_role = (role_desc or ("主脑 · 总控与陪伴" if clean_kind == "master" else "专属执行助手")).strip()
+        clean_kind = kind if kind in ("master", "worker", "group") else "worker"
+        clean_title = (title or ("机器人群聊" if clean_kind == "group" else "新机器人")).strip()
+        clean_avatar = (
+            avatar
+            or ("❄" if clean_kind == "master" else ("group" if clean_kind == "group" else "🤖"))
+        ).strip()
+        clean_members = [str(x).strip() for x in (member_ids or []) if str(x).strip()]
+        if clean_kind == "group" and not clean_members:
+            clean_members = [self.get_master_bot()["id"]]
+        clean_mode = group_mode if group_mode in ("smart", "roundtable") else "smart"
+        default_role = (
+            "主脑 · 总控与陪伴"
+            if clean_kind == "master"
+            else (
+                f"{len(clean_members)} 位成员 · {'圆桌讨论' if clean_mode == 'roundtable' else '智能调度'}"
+                if clean_kind == "group"
+                else "专属执行助手"
+            )
+        )
+        clean_role = (role_desc or default_role).strip()
         clean_sid = (session_id or (f"bot-{cid[:8]}" if clean_kind == "worker" else "")).strip()
-        clean_pid = (project_id or "general").strip()
+        clean_pid = (project_id or ("group-" + cid[:8] if clean_kind == "group" else "general")).strip()
         with self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO conversations
-                (id, title, persona, kind, avatar, role_desc, bot_status, session_id, project_id, model_override, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?)
+                (id, title, persona, kind, avatar, role_desc, bot_status, session_id, project_id, model_override, member_ids, group_mode, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cid,
@@ -709,6 +772,8 @@ class Database:
                     clean_sid,
                     clean_pid,
                     (model_override or "").strip(),
+                    json.dumps(clean_members, ensure_ascii=False),
+                    clean_mode,
                     now,
                     now,
                 ),
@@ -730,28 +795,46 @@ class Database:
         session_id: str | None = None,
         project_id: str | None = None,
         model_override: str | None = None,
+        member_ids: list[str] | None = None,
+        group_mode: str | None = None,
     ) -> dict[str, Any] | None:
         existing = self.get_conversation(conv_id)
         if not existing:
             return None
         now = _utc_now()
+        next_members = (
+            [str(x).strip() for x in member_ids if str(x).strip()]
+            if member_ids is not None
+            else existing.get("member_ids", [])
+        )
+        next_mode = (
+            group_mode
+            if (group_mode in ("smart", "roundtable"))
+            else existing.get("group_mode", "smart")
+        )
+        next_role = role_desc.strip() if role_desc is not None else existing["role_desc"]
+        if existing.get("kind") == "group" and role_desc is None and (member_ids is not None or group_mode is not None):
+            next_role = f"{len(next_members)} 位成员 · {'圆桌讨论' if next_mode == 'roundtable' else '智能调度'}"
         with self.connect() as conn:
             conn.execute(
                 """
                 UPDATE conversations
                 SET title = ?, persona = ?, avatar = ?, role_desc = ?,
-                    bot_status = ?, session_id = ?, project_id = ?, model_override = ?, updated_at = ?
+                    bot_status = ?, session_id = ?, project_id = ?, model_override = ?,
+                    member_ids = ?, group_mode = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     title.strip() if title is not None else existing["title"],
                     persona if persona is not None else existing["persona"],
                     avatar.strip() if avatar is not None else existing["avatar"],
-                    role_desc.strip() if role_desc is not None else existing["role_desc"],
+                    next_role,
                     bot_status if bot_status is not None else existing["bot_status"],
                     session_id.strip() if session_id is not None else existing["session_id"],
                     project_id.strip() if project_id is not None else existing["project_id"],
                     model_override.strip() if model_override is not None else existing["model_override"],
+                    json.dumps(next_members, ensure_ascii=False),
+                    next_mode,
                     now,
                     conv_id,
                 ),
@@ -763,8 +846,79 @@ class Database:
         if not existing or existing.get("kind") == "master":
             return False
         with self.connect() as conn:
+            conn.execute("DELETE FROM group_member_threads WHERE group_id = ? OR bot_id = ?", (conv_id, conv_id))
+            # If deleting a worker bot, prune it from any group's member_ids
+            if existing.get("kind") == "worker":
+                groups = conn.execute("SELECT id, member_ids, group_mode FROM conversations WHERE kind = 'group'").fetchall()
+                for g in groups:
+                    try:
+                        mids = json.loads(g["member_ids"] or "[]")
+                    except Exception:
+                        mids = []
+                    if conv_id in mids:
+                        mids = [x for x in mids if x != conv_id]
+                        mode_lbl = "圆桌讨论" if g["group_mode"] == "roundtable" else "智能调度"
+                        conn.execute(
+                            "UPDATE conversations SET member_ids = ?, role_desc = ? WHERE id = ?",
+                            (json.dumps(mids, ensure_ascii=False), f"{len(mids)} 位成员 · {mode_lbl}", g["id"]),
+                        )
             cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
             return cur.rowcount > 0
+
+    def list_group_members(self, group_id: str) -> list[dict[str, Any]]:
+        group = self.get_conversation(group_id)
+        if not group or group.get("kind") != "group":
+            return []
+        mids = group.get("member_ids") or []
+        members: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for mid in mids:
+            if mid in seen:
+                continue
+            bot = self.get_conversation(mid)
+            if bot and bot.get("kind") in ("master", "worker"):
+                members.append(bot)
+                seen.add(mid)
+        if not members:
+            members.append(self.get_master_bot())
+        return members
+
+    def get_group_member_thread(self, group_id: str, bot_id: str) -> dict[str, str]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT codex_thread_id, last_seen_msg_id FROM group_member_threads WHERE group_id = ? AND bot_id = ?",
+                (group_id, bot_id),
+            ).fetchone()
+            if row:
+                return {
+                    "codex_thread_id": str(row["codex_thread_id"] or ""),
+                    "last_seen_msg_id": str(row["last_seen_msg_id"] or ""),
+                }
+            return {"codex_thread_id": "", "last_seen_msg_id": ""}
+
+    def upsert_group_member_thread(
+        self,
+        group_id: str,
+        bot_id: str,
+        codex_thread_id: str | None = None,
+        last_seen_msg_id: str | None = None,
+    ) -> None:
+        cur = self.get_group_member_thread(group_id, bot_id)
+        next_tid = codex_thread_id if codex_thread_id is not None else cur["codex_thread_id"]
+        next_seen = last_seen_msg_id if last_seen_msg_id is not None else cur["last_seen_msg_id"]
+        now = _utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO group_member_threads (group_id, bot_id, codex_thread_id, last_seen_msg_id, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(group_id, bot_id) DO UPDATE SET
+                    codex_thread_id = excluded.codex_thread_id,
+                    last_seen_msg_id = excluded.last_seen_msg_id,
+                    updated_at = excluded.updated_at
+                """,
+                (group_id, bot_id, next_tid, next_seen, now),
+            )
 
     # --- Messages ---
 
@@ -776,6 +930,10 @@ class Database:
         image_url: str | None = None,
         tool_events: list[str] | None = None,
         message_id: str | None = None,
+        sender_id: str = "",
+        sender_name: str = "",
+        sender_avatar: str = "",
+        sender_role: str = "",
     ) -> dict[str, Any]:
         mid = message_id or uuid.uuid4().hex
         now = _utc_now()
@@ -783,10 +941,22 @@ class Database:
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO messages (id, conversation_id, role, content, image_url, tool_events, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (id, conversation_id, role, content, image_url, tool_events, sender_id, sender_name, sender_avatar, sender_role, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (mid, conversation_id, role, content, image_url, tool_json, now),
+                (
+                    mid,
+                    conversation_id,
+                    role,
+                    content,
+                    image_url,
+                    tool_json,
+                    sender_id,
+                    sender_name,
+                    sender_avatar,
+                    sender_role,
+                    now,
+                ),
             )
             conn.execute(
                 "UPDATE conversations SET updated_at = ? WHERE id = ?",
@@ -799,6 +969,10 @@ class Database:
             "content": content,
             "image_url": image_url,
             "tool_events": tool_events or [],
+            "sender_id": sender_id,
+            "sender_name": sender_name,
+            "sender_avatar": sender_avatar,
+            "sender_role": sender_role,
             "created_at": now,
         }
 
@@ -820,6 +994,10 @@ class Database:
             for r in rows:
                 d = dict(r)
                 d["tool_events"] = json.loads(d["tool_events"]) if d["tool_events"] else []
+                d.setdefault("sender_id", "")
+                d.setdefault("sender_name", "")
+                d.setdefault("sender_avatar", "")
+                d.setdefault("sender_role", "")
                 result.append(d)
             return result
 

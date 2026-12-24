@@ -14,6 +14,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,6 +53,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Notifications
@@ -175,6 +177,8 @@ fun ChatScreen(
 
     var showSettings by remember { mutableStateOf(false) }
     var showCreateBotDialog by remember { mutableStateOf(false) }
+    var editingGroupDialog by remember { mutableStateOf<ConversationItem?>(null) }
+    var showCreateGroupDialog by remember { mutableStateOf(false) }
     var pendingDeleteBot by remember { mutableStateOf<ConversationItem?>(null) }
     var showHubSheet by remember { mutableStateOf(false) }
     var hubInitialTab by remember { mutableIntStateOf(0) }
@@ -308,25 +312,40 @@ fun ChatScreen(
                 ) {
                     Text(
                         text = "机器人小队",
-                        style = MaterialTheme.typography.titleLarge,
+                        style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = GrokTextPrimary
                     )
-                    Button(
-                        onClick = {
-                            focusManager.clearFocus()
-                            showCreateBotDialog = true
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = GrokAccent,
-                            contentColor = GrokBlack
-                        ),
-                        shape = RoundedCornerShape(20.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("新机器人", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                focusManager.clearFocus()
+                                editingGroupDialog = null
+                                showCreateGroupDialog = true
+                            },
+                            shape = RoundedCornerShape(20.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Icon(Icons.Default.Group, contentDescription = null, modifier = Modifier.size(14.dp), tint = GrokAccent)
+                            Spacer(Modifier.width(3.dp))
+                            Text("建群", fontSize = 11.sp, color = GrokAccent)
+                        }
+                        Button(
+                            onClick = {
+                                focusManager.clearFocus()
+                                showCreateBotDialog = true
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = GrokAccent,
+                                contentColor = GrokBlack
+                            ),
+                            shape = RoundedCornerShape(20.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("成员", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
                 HorizontalDivider(color = GrokBorder)
@@ -344,9 +363,14 @@ fun ChatScreen(
                         items(state.conversations, key = { it.id }) { conv ->
                             val selected = conv.id == state.currentConversationId
                             val isMaster = conv.kind == "master"
+                            val isGroup = conv.kind == "group"
                             val isRunning = conv.botStatus == "running" || (conv.id in state.streamingConvIds)
                             val roleLine = conv.roleDesc.ifBlank {
-                                if (isMaster) "主脑 · 总控与陪伴" else "专属执行助手"
+                                when {
+                                    isMaster -> "主脑 · 总控与陪伴"
+                                    isGroup -> "${conv.memberIds.size.coerceAtLeast(1)} 位成员 · ${if (conv.groupMode == "roundtable") "圆桌讨论" else "智能调度"}"
+                                    else -> "专属执行助手"
+                                }
                             }
                             Row(
                                 modifier = Modifier
@@ -360,14 +384,27 @@ fun ChatScreen(
                                     .padding(horizontal = 14.dp, vertical = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                val iconKey = if (isMaster) "snowflake" else resolveBotIconKey(conv.avatar, conv.roleDesc, conv.title)
-                                val drawerVisible = drawerState.isOpen || drawerState.isAnimationRunning
-                                BotVectorBadge(
-                                    iconKey = iconKey,
-                                    badgeSize = 34.dp,
-                                    highlighted = isMaster || isRunning,
-                                    running = isRunning && drawerVisible
-                                )
+                                if (isGroup) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(GrokAccent.copy(alpha = 0.16f))
+                                            .border(1.dp, GrokAccent.copy(alpha = 0.65f), RoundedCornerShape(10.dp)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text("群", color = GrokAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                } else {
+                                    val iconKey = if (isMaster) "snowflake" else resolveBotIconKey(conv.avatar, conv.roleDesc, conv.title)
+                                    val drawerVisible = drawerState.isOpen || drawerState.isAnimationRunning
+                                    BotVectorBadge(
+                                        iconKey = iconKey,
+                                        badgeSize = 34.dp,
+                                        highlighted = isMaster || isRunning,
+                                        running = isRunning && drawerVisible
+                                    )
+                                }
                                 Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -382,6 +419,13 @@ fun ChatScreen(
                                         if (isMaster) {
                                             Spacer(Modifier.width(6.dp))
                                             Text("主脑", color = GrokAccent, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                                        } else if (isGroup) {
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                if (isRunning) "讨论中" else "群聊",
+                                                color = if (isRunning) GrokAccent else GrokTextSecondary,
+                                                fontSize = 10.sp
+                                            )
                                         } else if (isRunning) {
                                             Spacer(Modifier.width(6.dp))
                                             Text("干活中", color = GrokAccent, fontSize = 10.sp)
@@ -434,9 +478,20 @@ fun ChatScreen(
                     title = {
                         val activeBot = state.conversations.firstOrNull { it.id == state.currentConversationId }
                         val titleName = activeBot?.title?.ifBlank { "Yuki" } ?: "Yuki"
-                        val roleSub = activeBot?.roleDesc?.ifBlank {
-                            if (activeBot.kind == "master") "主脑 · 总控与陪伴" else "专属执行助手"
-                        } ?: "主脑 · 总控与陪伴"
+                        val roleSub = when {
+                            activeBot?.kind == "group" -> {
+                                val names = activeBot.memberIds.mapNotNull { mid ->
+                                    state.conversations.firstOrNull { it.id == mid }?.title
+                                }
+                                val modeTag = if (activeBot.groupMode == "roundtable") "圆桌" else "智能"
+                                if (names.isNotEmpty()) "$modeTag · ${names.joinToString(" / ")}"
+                                else activeBot.roleDesc.ifBlank { "机器人群聊" }
+                            }
+                            activeBot?.roleDesc?.isNotBlank() == true -> activeBot.roleDesc
+                            activeBot?.kind == "master" -> "主脑 · 总控与陪伴"
+                            activeBot != null -> "专属执行助手"
+                            else -> "主脑 · 总控与陪伴"
+                        }
                         Column {
                             Text(
                                 text = titleName,
@@ -456,6 +511,15 @@ fun ChatScreen(
                         }
                     },
                     actions = {
+                        val curGroup = state.conversations.firstOrNull { it.id == state.currentConversationId && it.kind == "group" }
+                        if (curGroup != null) {
+                            IconButton(onClick = {
+                                editingGroupDialog = curGroup
+                                showCreateGroupDialog = true
+                            }) {
+                                Icon(Icons.Default.Group, contentDescription = "管理群成员", tint = GrokAccent)
+                            }
+                        }
                         IconButton(onClick = {
                             hubInitialTab = 0
                             viewModel.loadMemoriesAndReminders()
@@ -632,16 +696,32 @@ fun ChatScreen(
                             verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             items(state.messages, key = { it.id }) { msg ->
-                                val isActiveStream = state.isStreaming && msg.id == state.streamingMessageId
+                                val isSingleActive = state.isStreaming && msg.id == state.streamingMessageId
+                                val isGroupSpeakerActive = state.isStreaming && state.activeSpeakerStatuses.containsKey(msg.id)
+                                val isActiveStream = isSingleActive || isGroupSpeakerActive
+                                val rowStatus = if (isGroupSpeakerActive) {
+                                    state.activeSpeakerStatuses[msg.id]
+                                } else if (isSingleActive) {
+                                    state.liveStatus
+                                } else {
+                                    null
+                                }
+                                val rowIconKey = if (msg.senderName.isNotBlank()) {
+                                    if (msg.senderAvatar == "snowflake" || msg.senderId == "yuki-master") "snowflake"
+                                    else resolveBotIconKey(msg.senderAvatar, msg.senderRole, msg.senderName)
+                                } else {
+                                    activeBotIconKey
+                                }
+                                val rowBotName = msg.senderName.ifBlank { activeBotName }
                                 MessageBubble(
                                     message = msg,
                                     isActiveStream = isActiveStream,
-                                    streamingTextFlow = if (isActiveStream) viewModel.streamingText else null,
-                                    liveStatus = if (isActiveStream) state.liveStatus else null,
+                                    streamingTextFlow = if (isSingleActive) viewModel.streamingText else null,
+                                    liveStatus = rowStatus,
                                     serverBaseUrl = state.settings.serverUrl,
                                     authToken = state.settings.authToken,
-                                    botIconKey = activeBotIconKey,
-                                    botName = activeBotName,
+                                    botIconKey = rowIconKey,
+                                    botName = rowBotName,
                                     onCopy = { text ->
                                         clipboard.setText(AnnotatedString(text))
                                         Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
@@ -709,10 +789,19 @@ fun ChatScreen(
                 }
 
                 val composerBot = state.conversations.firstOrNull { it.id == state.currentConversationId }
-                val composerPlaceholder = if (composerBot != null && composerBot.kind != "master") {
-                    "给 ${composerBot.title} 发消息…"
-                } else {
-                    "问 Yuki 任何事…"
+                val composerPlaceholder = when {
+                    composerBot?.kind == "group" -> "在「${composerBot.title}」发消息或点上方 @ 点名…"
+                    composerBot != null && composerBot.kind != "master" -> "给 ${composerBot.title} 发消息…"
+                    else -> "问 Yuki 任何事…"
+                }
+                val groupMentionMembers = remember(composerBot, state.conversations) {
+                    if (composerBot?.kind == "group") {
+                        composerBot.memberIds.mapNotNull { mid ->
+                            state.conversations.firstOrNull { it.id == mid }
+                        }
+                    } else {
+                        emptyList()
+                    }
                 }
 
                 FloatingPillComposer(
@@ -723,6 +812,8 @@ fun ChatScreen(
                     uploadingFile = state.uploadingFile,
                     isStreaming = state.isStreaming,
                     isVoiceActive = isVoiceActive,
+                    mentionMembers = groupMentionMembers,
+                    onInsertMention = { viewModel.insertMention(it) },
                     onInputChange = { viewModel.updateInput(it) },
                     onPickFile = { filePicker.launch(arrayOf("*/*")) },
                     onRemoveFile = { viewModel.removeAttachedFile(it) },
@@ -809,6 +900,142 @@ fun ChatScreen(
                 TextButton(onClick = { showCreateBotDialog = false }) {
                     Text("取消", color = GrokTextSecondary)
                 }
+            }
+        )
+    }
+
+    if (showCreateGroupDialog) {
+        val editing = editingGroupDialog
+        val allBots = remember(state.conversations) {
+            state.conversations.filter { it.kind == "master" || it.kind == "worker" }
+        }
+        var gTitle by remember(editing) { mutableStateOf(editing?.title ?: "") }
+        var gMode by remember(editing) { mutableStateOf(editing?.groupMode ?: "smart") }
+        var selectedIds by remember(editing, allBots) {
+            mutableStateOf(
+                if (editing != null) editing.memberIds.toSet()
+                else allBots.map { it.id }.toSet()
+            )
+        }
+        AlertDialog(
+            onDismissRequest = {
+                showCreateGroupDialog = false
+                editingGroupDialog = null
+            },
+            containerColor = GrokSurface,
+            title = {
+                Text(
+                    if (editing != null) "管理机器人群聊" else "新建机器人群聊",
+                    color = GrokTextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = gTitle,
+                        onValueChange = { gTitle = it },
+                        label = { Text("群聊名称（如：SenMaaS 作战群）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("选择群成员", color = GrokTextSecondary, fontSize = 12.sp)
+                    allBots.forEach { bot ->
+                        val checked = bot.id in selectedIds
+                        val isM = bot.kind == "master"
+                        val icKey = if (isM) "snowflake" else resolveBotIconKey(bot.avatar, bot.roleDesc, bot.title)
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (checked) GrokAccent.copy(alpha = 0.15f) else GrokSurfaceElevated,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    1.dp,
+                                    if (checked) GrokAccent else GrokBorder,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable {
+                                    selectedIds = if (checked) selectedIds - bot.id else selectedIds + bot.id
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                BotVectorBadge(iconKey = icKey, badgeSize = 26.dp, highlighted = checked)
+                                Spacer(Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(bot.title, color = GrokTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        bot.roleDesc.ifBlank { if (isM) "主脑" else "小队成员" },
+                                        color = GrokTextSecondary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    if (checked) "✓" else "○",
+                                    color = if (checked) GrokAccent else GrokTextSecondary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                    Text("发言调度模式", color = GrokTextSecondary, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("smart" to "智能调度", "roundtable" to "圆桌讨论").forEach { (key, lbl) ->
+                            val sel = gMode == key
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (sel) GrokAccent.copy(alpha = 0.18f) else GrokSurfaceElevated,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .border(1.dp, if (sel) GrokAccent else GrokBorder, RoundedCornerShape(10.dp))
+                                    .clickable { gMode = key }
+                            ) {
+                                Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        lbl,
+                                        color = if (sel) GrokAccent else GrokTextSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val orderedMembers = allBots.filter { it.id in selectedIds }.map { it.id }
+                        if (editing != null) {
+                            viewModel.updateGroup(
+                                groupId = editing.id,
+                                title = gTitle.trim().ifEmpty { editing.title },
+                                memberIds = orderedMembers,
+                                groupMode = gMode
+                            )
+                        } else {
+                            viewModel.createGroup(gTitle, orderedMembers, gMode)
+                            scope.launch { drawerState.close() }
+                        }
+                        showCreateGroupDialog = false
+                        editingGroupDialog = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = GrokAccent, contentColor = GrokBlack)
+                ) { Text(if (editing != null) "保存" else "创建群聊") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showCreateGroupDialog = false
+                    editingGroupDialog = null
+                }) { Text("取消", color = GrokTextSecondary) }
             }
         )
     }
@@ -1099,6 +1326,36 @@ private fun MessageBubble(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
     ) {
+        if (!isUser && message.senderName.isNotBlank()) {
+            Row(
+                modifier = Modifier.padding(start = 2.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                BotVectorBadge(
+                    iconKey = botIconKey,
+                    badgeSize = 20.dp,
+                    highlighted = isActiveStream,
+                    running = isActiveStream
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = message.senderName,
+                    color = GrokTextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (message.senderRole.isNotBlank()) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = message.senderRole,
+                        color = GrokTextSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
         if (!isUser && (isActiveStream || message.toolEvents.isNotEmpty() || liveStatus != null)) {
             val traceLive = isActiveStream && (liveStatus != null || displayContent.isBlank())
             ExecutionTraceBlock(
@@ -1212,6 +1469,8 @@ private fun FloatingPillComposer(
     uploadingFile: Boolean,
     isStreaming: Boolean,
     isVoiceActive: Boolean,
+    mentionMembers: List<ConversationItem> = emptyList(),
+    onInsertMention: (String) -> Unit = {},
     onInputChange: (String) -> Unit,
     onPickFile: () -> Unit,
     onRemoveFile: (Int) -> Unit,
@@ -1243,6 +1502,48 @@ private fun FloatingPillComposer(
                 .border(1.dp, GrokBorder, RoundedCornerShape(26.dp))
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                if (mentionMembers.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(bottom = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = GrokSurfaceElevated,
+                            modifier = Modifier
+                                .border(1.dp, GrokBorder, RoundedCornerShape(14.dp))
+                                .clickable { onInsertMention("所有人") }
+                        ) {
+                            Text(
+                                text = "@所有人",
+                                color = GrokTextSecondary,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        mentionMembers.forEach { mb ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = GrokAccent.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .border(1.dp, GrokAccent.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                                    .clickable { onInsertMention(mb.title) }
+                            ) {
+                                Text(
+                                    text = "@${mb.title}",
+                                    color = GrokAccent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
                 if (attachedImageUri != null) {
                     Box(modifier = Modifier.padding(bottom = 8.dp)) {
                         AsyncImage(

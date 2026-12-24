@@ -143,6 +143,23 @@ class UpdateBotReq(BaseModel):
     role_desc: str | None = None
     project_id: str | None = None
     model_override: str | None = None
+    member_ids: list[str] | None = None
+    group_mode: str | None = None
+
+
+class CreateGroupReq(BaseModel):
+    title: str = Field(..., min_length=1)
+    member_ids: list[str] = Field(default_factory=list)
+    group_mode: str = "smart"
+    role_desc: str = ""
+    avatar: str = "group"
+
+
+class UpdateGroupReq(BaseModel):
+    title: str | None = None
+    member_ids: list[str] | None = None
+    group_mode: str | None = None
+    role_desc: str | None = None
 
 
 class ChatStreamReq(BaseModel):
@@ -480,11 +497,47 @@ async def update_conversation_bot(conv_id: str, req: UpdateBotReq) -> dict[str, 
         role_desc=req.role_desc,
         project_id=req.project_id,
         model_override=req.model_override,
+        member_ids=req.member_ids,
+        group_mode=req.group_mode,
     )
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
     event_bus.publish("bot_updated", {"bot": bot})
     return bot
+
+
+@app.post("/api/groups", dependencies=[Depends(verify_auth)])
+async def create_group_chat(req: CreateGroupReq) -> dict[str, Any]:
+    group = db.create_conversation(
+        title=req.title.strip() or "机器人群聊",
+        persona="grok",
+        kind="group",
+        avatar=req.avatar.strip() or "group",
+        role_desc=req.role_desc.strip(),
+        member_ids=req.member_ids,
+        group_mode=req.group_mode,
+    )
+    event_bus.publish("bot_updated", {"bot": group})
+    return group
+
+
+@app.patch("/api/groups/{group_id}", dependencies=[Depends(verify_auth)])
+@app.put("/api/groups/{group_id}", dependencies=[Depends(verify_auth)])
+async def update_group_chat(group_id: str, req: UpdateGroupReq) -> dict[str, Any]:
+    existing = db.get_conversation(group_id)
+    if not existing or existing.get("kind") != "group":
+        raise HTTPException(status_code=404, detail="Group not found")
+    updated = db.update_conversation(
+        conv_id=group_id,
+        title=req.title,
+        role_desc=req.role_desc,
+        member_ids=req.member_ids,
+        group_mode=req.group_mode,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Group not found")
+    event_bus.publish("bot_updated", {"bot": updated})
+    return updated
 
 
 @app.delete("/api/conversations/{conv_id}", dependencies=[Depends(verify_auth)])

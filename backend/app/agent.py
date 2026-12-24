@@ -80,6 +80,24 @@ async def stream_chat_turn(
     if conv is None:
         conv = database.get_master_bot()
         conversation_id = conv["id"]
+    elif conv.get("kind") == "group":
+        from app.group_chat import stream_group_chat_turn
+
+        async for frame in stream_group_chat_turn(
+            database=database,
+            group=conv,
+            user_message=user_message,
+            persona_id=persona_id,
+            image_base64=image_base64,
+            attachments=attachments,
+            model_override=model_override,
+            enable_search=enable_search,
+            reasoning_effort_override=reasoning_effort_override,
+            message_id=message_id,
+            steer_queue=steer_queue,
+        ):
+            yield frame
+        return
     elif conv.get("kind") == "master" and persona_id and conv["persona"] != persona_id:
         database.update_conversation(conversation_id, persona=persona_id)
 

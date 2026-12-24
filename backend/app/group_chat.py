@@ -1,0 +1,733 @@
+"""Multi-bot Group Chat Orchestrator for Yuki.
+
+Supports:
+- Explicit `@BotName` mentions (multiple `@mentions` execute in parallel!).
+- `@all` / `@所有人` or `group_mode == "roundtable"` (all members take turns, master summarizes).
+- `group_mode == "smart"` (default): host Yuki (or best-matched specialist) speaks first,
+  and any bot can organically `@Teammate` to hand off up to MAX_AUTO_HOPS = 3 without loops.
+- Per-(group, bot) isolated Codex threads + incremental group transcript feeding for high
+  Prompt Prefix Cache hit rates and low token cost.
+- Native Codex `turn/steer` support routed into active speaker(s).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import uuid
+from collections.abc import AsyncGenerator
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from openai import AsyncOpenAI
+
+from app.automemory import schedule_auto_memory
+from app.codex_runtime import (
+    get_codex_status,
+    persist_data_url_image,
+    stream_codex_turn,
+)
+from app.config import settings
+from app.db import Database
+from app.personas import get_persona
+from app.reasoning import choose_reasoning_effort
+from app.workspace import workspace
+
+logger = logging.getLogger("mygrok.group_chat")
+
+MAX_AUTO_HOPS = 3
+
+
+def _sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _bot_icon_key(bot: dict[str, Any]) -> str:
+    if bot.get("kind") == "master":
+        return "snowflake"
+    av = str(bot.get("avatar") or "").strip()
+    return av or "orbit"
+
+
+def _parse_mentions(text: str, members: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
+    """Return (is_all, matched_members_in_order) from `@mentions` in text."""
+    if not text:
+        return False, []
+    if re.search(r"@(?:所有人|全员|全体|all)\b", text, re.IGNORECASE):
+        return True, list(members)
+
+    # Sort candidates by name length descending so longer names match first
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    for m in members:
+        title = str(m.get("title") or "").strip()
+        if title:
+            candidates.append((title, m))
+        sid = str(m.get("session_id") or "").strip()
+        if sid and sid.lower() != title.lower():
+            candidates.append((sid, m))
+    candidates.sort(key=lambda x: len(x[0]), reverse=True)
+
+    found_positions: list[tuple[int, dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+    for name, bot in candidates:
+        pattern = re.compile(r"@" + re.escape(name) + r"(?=$|[\s,，。.:：!！?？;；\)）\]】])", re.IGNORECASE)
+        m_obj = pattern.search(text)
+        if m_obj and bot["id"] not in seen_ids:
+            seen_ids.add(bot["id"])
+            found_positions.append((m_obj.start(), bot))
+
+    found_positions.sort(key=lambda x: x[0])
+    return False, [b for _, b in found_positions]
+
+
+def _pick_best_initial_speaker(
+    user_message: str, members: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Pick Yuki master if present; otherwise match specialist role/title keywords."""
+    master = next((m for m in members if m.get("kind") == "master"), None)
+    if master:
+        return master
+    low = (user_message or "").lower()
+    best_bot = members[0]
+    best_score = -1
+    for m in members:
+        hay = f"{m.get('title', '')} {m.get('role_desc', '')} {m.get('session_id', '')}".lower()
+        tokens = [t for t in re.split(r"[\s·/、,，_-]+", hay) if len(t) >= 2]
+        score = sum(1 for t in tokens if t in low)
+        if score > best_score:
+            best_score = score
+            best_bot = m
+    return best_bot
+
+
+def _build_incremental_transcript(
+    all_messages: list[dict[str, Any]],
+    last_seen_msg_id: str,
+    self_bot_id: str,
+    max_items: int = 24,
+) -> str:
+    """Format only the messages after `last_seen_msg_id` so each bot gets concise multi-speaker context."""
+    slice_msgs = all_messages
+    if last_seen_msg_id:
+        for i, m in enumerate(all_messages):
+            if m.get("id") == last_seen_msg_id:
+                slice_msgs = all_messages[i + 1 :]
+                break
+    if not slice_msgs:
+        slice_msgs = all_messages[-6:]
+    else:
+        slice_msgs = slice_msgs[-max_items:]
+
+    lines: list[str] = []
+    for m in slice_msgs:
+        role = m.get("role") or "user"
+        txt = str(m.get("content") or "").strip()
+        if not txt:
+            continue
+        if role == "user":
+            who = "用户"
+        elif m.get("sender_id") == self_bot_id:
+            who = f"{m.get('sender_name') or '我'}（你自己）"
+        else:
+            who = m.get("sender_name") or "队友"
+        lines.append(f"[{who}]: {txt[:2200]}")
+    return "\n\n".join(lines)
+
+
+def _build_member_developer_instructions(
+    *,
+    database: Database,
+    group: dict[str, Any],
+    bot: dict[str, Any],
+    members: list[dict[str, Any]],
+    persona_id: str,
+) -> str:
+    """Build static cache-stable developer instructions for a bot inside a group chat."""
+    is_master = bot.get("kind") == "master"
+    bot_name = str(bot.get("title") or "Yuki").strip() or "Yuki"
+    bot_role = str(bot.get("role_desc") or ("主脑 · 总控与陪伴" if is_master else "专属执行助手")).strip()
+    group_title = str(group.get("title") or "机器人群聊").strip()
+    group_mode = str(group.get("group_mode") or "smart")
+
+    roster_lines = []
+    for m in members:
+        tag = "（你自己）" if m["id"] == bot["id"] else ""
+        k_tag = "主脑" if m.get("kind") == "master" else "专职成员"
+        roster_lines.append(
+            f"- @{m['title']}{tag} [{k_tag}]：{m.get('role_desc') or '专属助手'}"
+        )
+    roster_text = "\n".join(roster_lines)
+
+    core_mems = database.get_core_memories(limit=8)
+    core_block = ""
+    if core_mems:
+        core_block = "\n\n【全队共享核心档案（Core Memory）】\n" + "\n".join(
+            f"- 📌 [{m['category']}] {m['title']}：{m['content']}" for m in core_mems
+        )
+
+    base_persona = get_persona(persona_id).system_prompt if is_master else (
+        f"你是机器人小队成员「{bot_name}」，职位是「{bot_role}」。"
+        "说话干练、直接给结论与证据，必要时直接调用终端/工具核实真实情况，不编造数据。"
+    )
+
+    rules = (
+        f"\n\n【你当前所在群聊】\n"
+        f"- 群名称：{group_title}（模式：{'圆桌讨论' if group_mode == 'roundtable' else '智能调度'}）\n"
+        f"- 群成员名单：\n{roster_text}\n\n"
+        f"【群聊协作规范（务必遵守）】\n"
+        f"1. 你代表「{bot_name}（{bot_role}）」发言，不需要在正文开头重复写自己的名字前缀（前端会展示你的头像与名字）。\n"
+        f"2. 严禁无意义客套（如“收到”“好的谢谢”“赞同楼上”）。只输出有信息量、可执行或有独特视角的观点与结果。\n"
+        f"3. 接力点名机制：只有当你确实需要群内某位特定队友继续查证、执行或补充专业意见时，才在回复末尾明确写出 `@队友名字`（例如 `@Haru 请顺便核对下最近1小时日志`）；如果问题已经完整回答，**千万不要**随意 `@` 队友，以免刷屏。\n"
+        f"4. 如果你是主脑 Yuki：遇到简单问题直接答完即可；遇到明确属于某位成员职责的任务，简短定调后 `@对方名字` 把任务交给 TA，让用户在群里直接看到 TA 干活。\n"
+        f"5. 你拥有完整工具权限（原生终端/文件/联网 + `yuki_swarm` MCP 记忆/黑板/PC桥接/SenMaaS 工具），需要实查时直接动手。"
+    )
+    return base_persona + core_block + rules
+
+
+async def stream_group_chat_turn(
+    *,
+    database: Database,
+    group: dict[str, Any],
+    user_message: str,
+    persona_id: str = "grok",
+    image_base64: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
+    model_override: str | None = None,
+    enable_search: bool = True,
+    reasoning_effort_override: str | None = None,
+    message_id: str | None = None,
+    steer_queue: asyncio.Queue[dict[str, Any] | None] | None = None,
+) -> AsyncGenerator[str, None]:
+    """Run a multi-bot group chat turn with concurrent `@mentions`, smart handoff, and live steer."""
+    group_id = group["id"]
+    cfg = database.effective_config()
+    members = database.list_group_members(group_id)
+    if not members:
+        members = [database.get_master_bot()]
+
+    # 1. Persist user message with attachments/image
+    att_list = attachments or []
+    user_display_content = user_message
+    attachment_llm_context = ""
+    if att_list:
+        summary_lines = []
+        detail_blocks = []
+        for att in att_list:
+            fname = str(att.get("filename") or "file")
+            rel_p = str(att.get("path") or "")
+            abs_p = str(att.get("abs_path") or (f"/app/workspace/{rel_p}" if rel_p else ""))
+            sz = int(att.get("size") or 0)
+            sz_str = f"{sz / 1024:.1f} KB" if sz >= 1024 else f"{sz} B"
+            summary_lines.append(f"📎 {fname} ({sz_str}) -> {rel_p}")
+            block = f"### 上传文件：{fname}\n- 容器绝对路径：`{abs_p}`\n- 大小：{sz_str}\n"
+            preview = str(att.get("text_preview") or "")
+            if preview:
+                block += f"\n```text\n{preview[:6000]}\n```\n"
+            detail_blocks.append(block)
+        if "📎 " not in user_display_content:
+            user_display_content = f"{user_display_content}\n\n" + "\n".join(summary_lines)
+        attachment_llm_context = "\n\n【本轮群聊用户上传的文件】\n" + "\n".join(detail_blocks)
+
+    user_img_data_url = (
+        image_base64
+        if (image_base64 and image_base64.startswith("data:"))
+        else (f"data:image/jpeg;base64,{image_base64}" if image_base64 else None)
+    )
+    stored_img_url = user_img_data_url
+    if user_img_data_url:
+        persisted = persist_data_url_image(user_img_data_url, prefix="group_img")
+        if persisted and persisted.get("url"):
+            stored_img_url = persisted["url"]
+
+    database.add_message(
+        conversation_id=group_id,
+        role="user",
+        content=user_display_content,
+        image_url=stored_img_url,
+        sender_id="user",
+        sender_name="你",
+    )
+
+    yield _sse(
+        "meta",
+        {
+            "conversation_id": group_id,
+            "persona": persona_id,
+            "message_id": message_id or "",
+            "is_group": True,
+        },
+    )
+
+    # 2. Shared live steer distributor: forwards any incoming steer to ALL currently running speaker queues
+    active_speaker_steers: set[asyncio.Queue[dict[str, Any] | None]] = set()
+
+    async def _steer_forwarder() -> None:
+        if steer_queue is None:
+            return
+        try:
+            while True:
+                req = await steer_queue.get()
+                if req is None:
+                    break
+                targets = list(active_speaker_steers)
+                if not targets:
+                    fut = req.get("ack")
+                    if fut and not fut.done():
+                        fut.set_result(False)
+                    continue
+                # Forward to primary active speaker (with ack) and fan out copies to parallel peers
+                primary = targets[0]
+                await primary.put(req)
+                for peer_q in targets[1:]:
+                    await peer_q.put(
+                        {
+                            "prompt": req.get("prompt"),
+                            "display": req.get("display"),
+                            "image_data_url": req.get("image_data_url"),
+                            "ack": None,
+                        }
+                    )
+        except asyncio.CancelledError:
+            raise
+
+    steer_fwd_task = asyncio.create_task(_steer_forwarder()) if steer_queue is not None else None
+
+    # 3. Helper to run ONE bot speaker and push SSE events into `out_q`
+    try:
+        tz = ZoneInfo(cfg["timezone"])
+        now_local = datetime.now(tz).strftime("%Y-%m-%d %H:%M %Z")
+    except Exception:
+        now_local = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    use_codex = cfg.get("engine_mode", "codex") == "codex" and get_codex_status().get("logged_in")
+    codex_model_override = (cfg.get("codex_model") or "").strip() or None
+    configured_effort = (
+        reasoning_effort_override
+        if reasoning_effort_override is not None
+        else cfg.get("reasoning_effort", "auto")
+    )
+    oai = AsyncOpenAI(
+        api_key=settings.openai_api_key or "not-set",
+        base_url=settings.openai_base_url,
+    )
+
+    async def _run_speaker(
+        bot: dict[str, Any],
+        out_q: asyncio.Queue[tuple[str, Any]],
+        wave_hint: str,
+        first_speaker_msg_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        bot_id = bot["id"]
+        bot_name = str(bot.get("title") or "Yuki").strip() or "Yuki"
+        bot_avatar = _bot_icon_key(bot)
+        bot_role = str(bot.get("role_desc") or ("主脑 · 总控与陪伴" if bot.get("kind") == "master" else "专属执行助手")).strip()
+        msg_id = first_speaker_msg_id or uuid.uuid4().hex
+        local_steer_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        active_speaker_steers.add(local_steer_q)
+
+        tool_events_log: list[str] = []
+        text_parts: list[str] = []
+
+        await out_q.put(
+            (
+                "sse",
+                _sse(
+                    "speaker_start",
+                    {
+                        "conversation_id": group_id,
+                        "message_id": msg_id,
+                        "sender_id": bot_id,
+                        "sender_name": bot_name,
+                        "sender_avatar": bot_avatar,
+                        "sender_role": bot_role,
+                        "status": f"{bot_name} 正在思考…",
+                    },
+                ),
+            )
+        )
+
+        try:
+            all_msgs = database.list_messages(group_id, limit=60)
+            t_state = database.get_group_member_thread(group_id, bot_id)
+            existing_tid = t_state["codex_thread_id"]
+            last_seen_id = t_state["last_seen_msg_id"]
+            transcript = _build_incremental_transcript(all_msgs, last_seen_id, bot_id)
+
+            recalled = database.search_memories(
+                user_message,
+                limit=8,
+                scope_project=group.get("project_id") or None,
+                include_pinned=False,
+            )
+            mem_ctx = ""
+            if recalled:
+                mem_ctx = "\n\n【相关共享记忆】\n" + "\n".join(
+                    f"- [{m['category']}] {m['content']}" for m in recalled
+                )
+
+            prompt_body = (
+                f"【当前时间：{now_local}｜群聊：{group.get('title', '群聊')}】\n"
+                f"{wave_hint}\n\n"
+                f"【群聊最新消息记录】\n{transcript}"
+                f"{attachment_llm_context}"
+                f"{mem_ctx}"
+            )
+            dev_inst = _build_member_developer_instructions(
+                database=database,
+                group=group,
+                bot=bot,
+                members=members,
+                persona_id=persona_id,
+            )
+            effort, effort_label = choose_reasoning_effort(
+                user_message=user_message,
+                has_image=bool(user_img_data_url),
+                configured=configured_effort,
+                bot_name=bot_name,
+            )
+            if effort_label:
+                tool_events_log.append(effort_label)
+                await out_q.put(
+                    (
+                        "sse",
+                        _sse(
+                            "status",
+                            {
+                                "text": effort_label,
+                                "message_id": msg_id,
+                                "sender_id": bot_id,
+                                "sender_name": bot_name,
+                                "sender_avatar": bot_avatar,
+                                "sender_role": bot_role,
+                            },
+                        ),
+                    )
+                )
+
+            if use_codex:
+                async for cev in stream_codex_turn(
+                    prompt=prompt_body,
+                    developer_instructions=dev_inst,
+                    thread_id=existing_tid or None,
+                    model=codex_model_override,
+                    effort=effort,
+                    cwd="/app/project",
+                    image_data_url=user_img_data_url,
+                    conversation_id=group_id,
+                    sender_name=bot_name,
+                    sender_session_id=str(bot.get("session_id") or ""),
+                    project_id=str(group.get("project_id") or "general"),
+                    steer_queue=local_steer_q,
+                ):
+                    ctype = cev.get("type")
+                    if ctype == "thread" and cev.get("thread_id"):
+                        database.upsert_group_member_thread(
+                            group_id, bot_id, codex_thread_id=str(cev["thread_id"])
+                        )
+                    elif ctype == "status" and cev.get("text"):
+                        st_txt = str(cev["text"])
+                        tool_events_log.append(st_txt)
+                        await out_q.put(
+                            (
+                                "sse",
+                                _sse(
+                                    "status",
+                                    {
+                                        "text": st_txt,
+                                        "message_id": msg_id,
+                                        "sender_id": bot_id,
+                                        "sender_name": bot_name,
+                                        "sender_avatar": bot_avatar,
+                                        "sender_role": bot_role,
+                                    },
+                                ),
+                            )
+                        )
+                    elif ctype == "delta" and cev.get("text"):
+                        chunk = str(cev["text"])
+                        text_parts.append(chunk)
+                        await out_q.put(
+                            (
+                                "sse",
+                                _sse(
+                                    "delta",
+                                    {
+                                        "text": chunk,
+                                        "message_id": msg_id,
+                                        "sender_id": bot_id,
+                                    },
+                                ),
+                            )
+                        )
+                    elif ctype == "done":
+                        if cev.get("thread_id"):
+                            database.upsert_group_member_thread(
+                                group_id, bot_id, codex_thread_id=str(cev["thread_id"])
+                            )
+                        if not text_parts and cev.get("text"):
+                            chunk = str(cev["text"])
+                            text_parts.append(chunk)
+                            await out_q.put(
+                                (
+                                    "sse",
+                                    _sse(
+                                        "delta",
+                                        {
+                                            "text": chunk,
+                                            "message_id": msg_id,
+                                            "sender_id": bot_id,
+                                        },
+                                    ),
+                                )
+                            )
+                    elif ctype == "error":
+                        err_txt = str(cev.get("message") or "执行出错")
+                        text_parts.append(f"⚠️ {err_txt}")
+                        await out_q.put(
+                            (
+                                "sse",
+                                _sse(
+                                    "delta",
+                                    {
+                                        "text": f"⚠️ {err_txt}",
+                                        "message_id": msg_id,
+                                        "sender_id": bot_id,
+                                    },
+                                ),
+                            )
+                        )
+                        break
+            else:
+                # OpenAI API fallback if Codex is not logged in
+                model_name = (model_override or "").strip() or cfg["default_model"]
+                stream = await oai.chat.completions.create(
+                    model=model_name,
+                    messages=[
+                        {"role": "system", "content": dev_inst},
+                        {"role": "user", "content": prompt_body},
+                    ],
+                    stream=True,
+                )
+                async for chunk_ev in stream:
+                    if not chunk_ev.choices:
+                        continue
+                    d = chunk_ev.choices[0].delta.content or ""
+                    if d:
+                        text_parts.append(d)
+                        await out_q.put(
+                            (
+                                "sse",
+                                _sse(
+                                    "delta",
+                                    {
+                                        "text": d,
+                                        "message_id": msg_id,
+                                        "sender_id": bot_id,
+                                    },
+                                ),
+                            )
+                        )
+
+            final_text = "".join(text_parts).strip()
+            if not final_text and not tool_events_log:
+                return None
+            saved = database.add_message(
+                conversation_id=group_id,
+                role="assistant",
+                content=final_text or "（已完成执行）",
+                tool_events=tool_events_log,
+                message_id=msg_id,
+                sender_id=bot_id,
+                sender_name=bot_name,
+                sender_avatar=bot_avatar,
+                sender_role=bot_role,
+            )
+            database.upsert_group_member_thread(group_id, bot_id, last_seen_msg_id=saved["id"])
+            try:
+                database.add_team_event(
+                    bot_name=bot_name,
+                    summary=f"[群聊·{group.get('title', '')}] {final_text[:200]}",
+                    session_id=str(bot.get("session_id") or ""),
+                    conversation_id=group_id,
+                    project_id=str(group.get("project_id") or "general"),
+                    kind="group_chat",
+                )
+            except Exception:
+                pass
+            await out_q.put(("sse", _sse("speaker_done", {"message": saved})))
+            return saved
+        except asyncio.CancelledError:
+            partial = "".join(text_parts).strip()
+            if partial or tool_events_log:
+                try:
+                    saved_partial = database.add_message(
+                        conversation_id=group_id,
+                        role="assistant",
+                        content=partial or "（已中止，以上为已执行的思考与工具调用记录）",
+                        tool_events=tool_events_log,
+                        message_id=msg_id,
+                        sender_id=bot_id,
+                        sender_name=bot_name,
+                        sender_avatar=bot_avatar,
+                        sender_role=bot_role,
+                    )
+                    await out_q.put(("sse", _sse("speaker_done", {"message": saved_partial})))
+                except Exception:
+                    pass
+            raise
+        finally:
+            active_speaker_steers.discard(local_steer_q)
+            while not local_steer_q.empty():
+                try:
+                    leftover = local_steer_q.get_nowait()
+                    if isinstance(leftover, dict):
+                        f = leftover.get("ack")
+                        if f and not f.done():
+                            f.set_result(False)
+                except Exception:
+                    break
+
+    async def _run_wave(
+        wave_bots: list[dict[str, Any]],
+        wave_hint: str,
+        first_msg_id: str | None = None,
+    ) -> AsyncGenerator[tuple[str, Any], None]:
+        """Run 1+ bots in parallel, yielding ('sse', frame) live and finally ('results', saved_list)."""
+        out_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+        async def _worker(idx: int, b: dict[str, Any]) -> dict[str, Any] | None:
+            try:
+                return await _run_speaker(
+                    b,
+                    out_q,
+                    wave_hint,
+                    first_speaker_msg_id=(first_msg_id if idx == 0 else None),
+                )
+            finally:
+                await out_q.put(("worker_done", None))
+
+        tasks = [asyncio.create_task(_worker(i, b)) for i, b in enumerate(wave_bots)]
+        remaining = len(tasks)
+        try:
+            while remaining > 0:
+                kind, payload = await out_q.get()
+                if kind == "worker_done":
+                    remaining -= 1
+                else:
+                    yield (kind, payload)
+            results = []
+            for t in tasks:
+                res = await t
+                if res is not None:
+                    results.append(res)
+            yield ("results", results)
+        except asyncio.CancelledError:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    # 4. Determine initial speaking plan
+    is_all_mention, explicit_mentions = _parse_mentions(user_message, members)
+    group_mode = str(group.get("group_mode") or "smart")
+    all_saved: list[dict[str, Any]] = []
+    spoken_ids: set[str] = set()
+    used_initial_msg_id = False
+
+    try:
+        if is_all_mention or (group_mode == "roundtable" and not explicit_mentions):
+            # Roundtable: specialists speak in sequence, then master Yuki summarizes
+            specialists = [m for m in members if m.get("kind") != "master"]
+            masters = [m for m in members if m.get("kind") == "master"]
+            order = specialists + masters
+            for idx, bot in enumerate(order):
+                is_final_host = bot.get("kind") == "master" and len(order) > 1
+                hint = (
+                    "【圆桌总结轮】群内所有成员已发表观点，请你作为主脑整合各方意见，指出共识与分歧，给出清晰可落地的结论。"
+                    if is_final_host
+                    else f"【圆桌讨论 第 {idx + 1}/{len(order)} 位发言】请结合你的职责发表独立见解，可回应前面队友的观点，简洁精炼，不要客套。"
+                )
+                mid_arg = message_id if not used_initial_msg_id else None
+                used_initial_msg_id = True
+                async for kind, payload in _run_wave([bot], hint, first_msg_id=mid_arg):
+                    if kind == "sse":
+                        yield payload
+                    elif kind == "results":
+                        all_saved.extend(payload)
+                        spoken_ids.add(bot["id"])
+        else:
+            # Wave 0: either user's explicit @mentions (parallel!) or smart coordinator host
+            if explicit_mentions:
+                initial_wave = explicit_mentions
+                wave_hint = (
+                    "【用户点名发言】用户在群里直接 @ 了你，请紧扣你的职责直接响应或动手查证。"
+                    if len(initial_wave) == 1
+                    else "【用户并发点名】用户同时 @ 了多位成员，请聚焦属于你职责的那一部分，简洁高效输出。"
+                )
+            else:
+                host = _pick_best_initial_speaker(user_message, members)
+                initial_wave = [host]
+                wave_hint = (
+                    "【智能调度群聊】用户未点名特定成员。若问题简单可直接回答完；若需要某位专职成员查证或执行，可简短说明后在末尾 `@对方名字` 交给 TA。"
+                )
+
+            current_wave = initial_wave
+            for hop in range(MAX_AUTO_HOPS + 1):
+                if not current_wave:
+                    break
+                mid_arg = message_id if not used_initial_msg_id else None
+                used_initial_msg_id = True
+                wave_saved: list[dict[str, Any]] = []
+                async for kind, payload in _run_wave(current_wave, wave_hint, first_msg_id=mid_arg):
+                    if kind == "sse":
+                        yield payload
+                    elif kind == "results":
+                        wave_saved = payload
+                        all_saved.extend(payload)
+                for b in current_wave:
+                    spoken_ids.add(b["id"])
+
+                if hop >= MAX_AUTO_HOPS:
+                    break
+
+                # Scan wave replies for `@Teammate` handoffs (never re-trigger someone who already spoke!)
+                next_wave: list[dict[str, Any]] = []
+                next_seen: set[str] = set()
+                for msg_item in wave_saved:
+                    _, mentioned = _parse_mentions(str(msg_item.get("content") or ""), members)
+                    for mb in mentioned:
+                        if mb["id"] not in spoken_ids and mb["id"] not in next_seen:
+                            next_seen.add(mb["id"])
+                            next_wave.append(mb)
+                if not next_wave:
+                    break
+                current_wave = next_wave
+                wave_hint = (
+                    "【队友接力 @ 了你】请承接上面队友的讨论与指派，直接推进或给出你的专业结论；若任务已收尾，不要再无谓 @ 其他人。"
+                )
+
+        if all_saved:
+            schedule_auto_memory(
+                database,
+                user_message,
+                "\n".join(f"[{m.get('sender_name', '')}] {m.get('content', '')[:800]}" for m in all_saved),
+                bot_name=str(group.get("title") or "群聊"),
+                project_id=str(group.get("project_id") or "general"),
+                conversation_id=group_id,
+                kind="group_chat",
+            )
+
+        yield _sse(
+            "done",
+            {
+                "message": all_saved[-1] if all_saved else None,
+                "messages": all_saved,
+            },
+        )
+    finally:
+        if steer_fwd_task is not None:
+            steer_fwd_task.cancel()

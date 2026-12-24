@@ -6,6 +6,7 @@ use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::api::ConversationItem;
 use crate::app::{NavPage, YukiDesktopApp};
 use crate::icons::{
     BOT_ICON_SPECS, bot_vector_badge, bot_vector_badge_animated, bot_vector_icon, icon_color,
@@ -269,6 +270,320 @@ impl Render for YukiDesktopApp {
                                     ),
                             )
                         }),
+                )
+            })
+            .when(self.show_group_modal, |el| {
+                let is_edit = self.editing_group_id.is_some();
+                let is_rt = self.group_mode_draft == "roundtable";
+                let candidates: Vec<ConversationItem> = self
+                    .conversations
+                    .iter()
+                    .filter(|c| c.kind == "master" || c.kind == "worker")
+                    .cloned()
+                    .collect();
+                el.child(
+                    div()
+                        .id("group-modal-scrim")
+                        .absolute()
+                        .inset_0()
+                        .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_group_modal = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("group-modal-box")
+                                .w(px(430.))
+                                .p_5()
+                                .rounded(px(14.))
+                                .bg(p.card_bg)
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_click(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.ink)
+                                        .child(if is_edit {
+                                            "管理机器人群聊"
+                                        } else {
+                                            "新建机器人群聊"
+                                        }),
+                                )
+                                .child(Input::new(&self.group_title_input))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.ink_2)
+                                                .child("选择群成员（可随时增删）"),
+                                        )
+                                        .child(
+                                            div()
+                                                .max_h(px(210.))
+                                                .id("group-member-pick-list")
+                                                .overflow_y_scroll()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .children(candidates.into_iter().enumerate().map(
+                                                    |(idx, bot)| {
+                                                        let checked = self
+                                                            .group_selected_members
+                                                            .contains(&bot.id);
+                                                        let bid = bot.id.clone();
+                                                        let is_m = bot.kind == "master";
+                                                        let key = resolve_icon_key(
+                                                            &bot.avatar,
+                                                            &bot.role_desc,
+                                                            &bot.title,
+                                                        );
+                                                        div()
+                                                            .id(("grp-mem-row", idx))
+                                                            .px_2p5()
+                                                            .py_1p5()
+                                                            .rounded(px(8.))
+                                                            .cursor_pointer()
+                                                            .bg(if checked {
+                                                                p.accent_soft
+                                                            } else {
+                                                                p.layer
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if checked {
+                                                                Hsla::from(p.accent)
+                                                            } else {
+                                                                p.border
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if !this
+                                                                        .group_selected_members
+                                                                        .remove(&bid)
+                                                                    {
+                                                                        this.group_selected_members
+                                                                            .insert(bid.clone());
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(if is_m {
+                                                                div()
+                                                                    .size(px(24.))
+                                                                    .rounded(px(99.))
+                                                                    .bg(p.card_bg)
+                                                                    .border_1()
+                                                                    .border_color(Hsla::from(
+                                                                        p.accent,
+                                                                    ))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .child(snowflake_emblem(
+                                                                        ("grp-pick-snow", idx),
+                                                                        14.0,
+                                                                        p.ink,
+                                                                        p.accent,
+                                                                        p.card_bg,
+                                                                        false,
+                                                                    ))
+                                                                    .into_any_element()
+                                                            } else {
+                                                                bot_vector_badge(
+                                                                    key,
+                                                                    24.0,
+                                                                    p.is_dark,
+                                                                )
+                                                                .into_any_element()
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(12.5))
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(p.ink)
+                                                                            .child(bot.title),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(p.ink_3)
+                                                                            .child(if bot.role_desc.is_empty() {
+                                                                                "小队成员".to_string()
+                                                                            } else {
+                                                                                bot.role_desc
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.))
+                                                                    .font_weight(FontWeight::BOLD)
+                                                                    .text_color(if checked {
+                                                                        p.accent
+                                                                    } else {
+                                                                        p.ink_3
+                                                                    })
+                                                                    .child(if checked {
+                                                                        "✓"
+                                                                    } else {
+                                                                        "○"
+                                                                    }),
+                                                            )
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.ink_2)
+                                                .child("默认发言调度模式"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .id("grp-mode-smart")
+                                                        .flex_1()
+                                                        .px_2p5()
+                                                        .py_2()
+                                                        .rounded(px(8.))
+                                                        .cursor_pointer()
+                                                        .bg(if !is_rt {
+                                                            p.accent_soft
+                                                        } else {
+                                                            p.layer
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if !is_rt {
+                                                            Hsla::from(p.accent)
+                                                        } else {
+                                                            p.border
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.group_mode_draft = "smart".into();
+                                                            cx.notify();
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(p.ink)
+                                                                .child("智能调度（推荐）"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(p.ink_3)
+                                                                .child("@点名并发干活，不刷屏"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("grp-mode-rt")
+                                                        .flex_1()
+                                                        .px_2p5()
+                                                        .py_2()
+                                                        .rounded(px(8.))
+                                                        .cursor_pointer()
+                                                        .bg(if is_rt {
+                                                            p.accent_soft
+                                                        } else {
+                                                            p.layer
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_rt {
+                                                            Hsla::from(p.accent)
+                                                        } else {
+                                                            p.border
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.group_mode_draft =
+                                                                "roundtable".into();
+                                                            cx.notify();
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(p.ink)
+                                                                .child("圆桌讨论"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(p.ink_3)
+                                                                .child("全员轮流表态 + Yuki 总结"),
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("grp-modal-cancel")
+                                                .ghost()
+                                                .small()
+                                                .label("取消")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_group_modal = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("grp-modal-save")
+                                                .primary()
+                                                .small()
+                                                .label(if is_edit {
+                                                    "保存修改"
+                                                } else {
+                                                    "创建群聊"
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.save_group_modal(window, cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
                 )
             })
             .when_some(self.pending_delete_bot.clone(), |el, (bid, btitle)| {
@@ -888,14 +1203,29 @@ impl YukiDesktopApp {
                             .child("机器人小队"),
                     )
                     .child(
-                        Button::new("chat-new-btn")
-                            .primary()
-                            .xsmall()
-                            .label(if self.show_new_bot_form { "收起" } else { "+ 新机器人" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_new_bot_form = !this.show_new_bot_form;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("chat-new-group-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("+ 建群")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_create_group_modal(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("chat-new-btn")
+                                    .primary()
+                                    .xsmall()
+                                    .label(if self.show_new_bot_form { "收起" } else { "+ 成员" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_new_bot_form = !this.show_new_bot_form;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .when(self.show_new_bot_form, |el| {
@@ -990,6 +1320,7 @@ impl YukiDesktopApp {
                             .children(self.conversations.iter().enumerate().map(|(i, conv)| {
                                 let selected = self.current_conv_id.as_deref() == Some(conv.id.as_str());
                                 let is_master = conv.kind == "master";
+                                let is_group = conv.kind == "group";
                                 let is_running = conv.bot_status == "running"
                                     || self.is_conv_streaming(&conv.id);
                                 let cid = conv.id.clone();
@@ -1000,6 +1331,16 @@ impl YukiDesktopApp {
                                     conv.role_desc.clone()
                                 } else if is_master {
                                     "主脑 · 总控与陪伴".to_string()
+                                } else if is_group {
+                                    format!(
+                                        "{} 位成员 · {}",
+                                        conv.member_ids.len().max(1),
+                                        if conv.group_mode == "roundtable" {
+                                            "圆桌讨论"
+                                        } else {
+                                            "智能调度"
+                                        }
+                                    )
                                 } else {
                                     "专属执行助手".to_string()
                                 };
@@ -1048,6 +1389,22 @@ impl YukiDesktopApp {
                                                 is_running,
                                             ))
                                             .into_any_element()
+                                    } else if is_group {
+                                        div()
+                                            .size(px(30.))
+                                            .rounded(px(9.))
+                                            .bg(p.accent_soft)
+                                            .border_1()
+                                            .border_color(Hsla::from(p.accent).opacity(0.75))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.accent)
+                                            .child("群")
+                                            .into_any_element()
                                     } else {
                                         let key = resolve_icon_key(&conv.avatar, &conv.role_desc, &conv.title);
                                         bot_vector_badge_animated(
@@ -1094,6 +1451,20 @@ impl YukiDesktopApp {
                                                                 .child("主脑"),
                                                         )
                                                     })
+                                                    .when(is_group && !is_running, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .rounded(px(99.))
+                                                                .bg(p.layer)
+                                                                .border_1()
+                                                                .border_color(p.border)
+                                                                .text_size(px(9.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(p.ink_2)
+                                                                .child("群聊"),
+                                                        )
+                                                    })
                                                     .when(!is_master && is_running, |el| {
                                                         el.child(
                                                             div()
@@ -1102,7 +1473,7 @@ impl YukiDesktopApp {
                                                                 .bg(p.accent_soft)
                                                                 .text_size(px(9.5))
                                                                 .text_color(p.accent)
-                                                                .child("干活中"),
+                                                                .child(if is_group { "讨论中" } else { "干活中" }),
                                                         )
                                                     }),
                                             )
@@ -1341,17 +1712,41 @@ impl YukiDesktopApp {
                                 .enumerate()
                                 .map(|(offset, m)| {
                                     let idx = start_idx + offset;
-                                    let is_active = cur_streaming
-                                        && active_id.as_deref() == Some(m.id.as_str());
+                                    let (msg_streaming, msg_status) = self.streaming_state_for_msg(&m.id);
+                                    let is_active = msg_streaming
+                                        || (cur_streaming && active_id.as_deref() == Some(m.id.as_str()));
+                                    let eff_status = if msg_status.is_some() {
+                                        msg_status
+                                    } else if is_active {
+                                        live_status.clone()
+                                    } else {
+                                        None
+                                    };
+                                    let (row_icon, row_name) = if !m.sender_name.is_empty() {
+                                        let is_yuki_sender = m.sender_avatar == "snowflake"
+                                            || m.sender_id == "yuki-master";
+                                        let ic = if is_yuki_sender {
+                                            None
+                                        } else {
+                                            Some(resolve_icon_key(
+                                                &m.sender_avatar,
+                                                &m.sender_role,
+                                                &m.sender_name,
+                                            ))
+                                        };
+                                        (ic, m.sender_name.clone())
+                                    } else {
+                                        (active_worker_icon, active_bot_name.clone())
+                                    };
                                     self.render_message_row(
                                         p,
                                         idx,
                                         m,
                                         is_active,
-                                        if is_active { live_status.as_deref() } else { None },
+                                        eff_status.as_deref(),
                                         if is_active { stream_elapsed } else { None },
-                                        active_worker_icon,
-                                        &active_bot_name,
+                                        row_icon,
+                                        &row_name,
                                         cx,
                                     )
                                 }),
@@ -1525,6 +1920,71 @@ impl YukiDesktopApp {
                                 }),
                         )
                     })
+                    .when_some(
+                        active_bot.as_ref().filter(|b| b.kind == "group").cloned(),
+                        |el, grp| {
+                            let member_bots: Vec<ConversationItem> = grp
+                                .member_ids
+                                .iter()
+                                .filter_map(|mid| {
+                                    self.conversations.iter().find(|c| c.id == *mid).cloned()
+                                })
+                                .collect();
+                            el.child(
+                                div()
+                                    .px_3()
+                                    .pt_2()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.ink_3)
+                                            .child("点名:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("mention-chip-all")
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(99.))
+                                            .bg(p.layer)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(Hsla::from(p.accent)))
+                                            .text_size(px(11.))
+                                            .text_color(p.ink_2)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.insert_mention_into_input("所有人", window, cx);
+                                            }))
+                                            .child("@所有人"),
+                                    )
+                                    .children(member_bots.into_iter().enumerate().map(|(mi, mb)| {
+                                        let mname = mb.title.clone();
+                                        div()
+                                            .id(("mention-chip", mi))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(99.))
+                                            .bg(p.accent_soft)
+                                            .border_1()
+                                            .border_color(Hsla::from(p.accent).opacity(0.45))
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(Hsla::from(p.accent)))
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.accent)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.insert_mention_into_input(&mname, window, cx);
+                                            }))
+                                            .child(format!("@{}", mb.title))
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .px_3()
@@ -1602,9 +2062,26 @@ impl YukiDesktopApp {
             .child({
         let worker_header = active_bot
             .as_ref()
-            .filter(|b| b.kind == "worker")
+            .filter(|b| b.kind == "worker" || b.kind == "group")
             .map(|b| {
-                let role_txt = if b.role_desc.is_empty() {
+                let is_group = b.kind == "group";
+                let role_txt = if is_group {
+                    let names: Vec<String> = b
+                        .member_ids
+                        .iter()
+                        .filter_map(|mid| {
+                            self.conversations
+                                .iter()
+                                .find(|c| c.id == *mid)
+                                .map(|c| c.title.clone())
+                        })
+                        .collect();
+                    if names.is_empty() {
+                        b.role_desc.clone()
+                    } else {
+                        format!("成员：{}", names.join(" · "))
+                    }
+                } else if b.role_desc.is_empty() {
                     "专属执行助手".to_string()
                 } else {
                     b.role_desc.clone()
@@ -1614,6 +2091,12 @@ impl YukiDesktopApp {
                     .iter()
                     .find(|c| c.kind == "master")
                     .map(|c| c.id.clone());
+                let grp_for_edit = if is_group { Some(b.clone()) } else { None };
+                let mode_label = if b.group_mode == "roundtable" {
+                    "模式：圆桌讨论"
+                } else {
+                    "模式：智能调度"
+                };
                 div()
                     .w_full()
                     .px_6()
@@ -1631,7 +2114,24 @@ impl YukiDesktopApp {
                             .flex()
                             .items_center()
                             .gap_2p5()
-                            .child(bot_vector_badge(key, 28.0, p.is_dark))
+                            .child(if is_group {
+                                div()
+                                    .size(px(28.))
+                                    .rounded(px(8.))
+                                    .bg(p.accent_soft)
+                                    .border_1()
+                                    .border_color(Hsla::from(p.accent))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.accent)
+                                    .child("群")
+                                    .into_any_element()
+                            } else {
+                                bot_vector_badge(key, 28.0, p.is_dark).into_any_element()
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -1651,17 +2151,45 @@ impl YukiDesktopApp {
                                     ),
                             )
                     })
-                    .when_some(master_id, |el, mid| {
-                        el.child(
-                            Button::new("back-to-yuki-master")
-                                .ghost()
-                                .xsmall()
-                                .label("回到 ❄ Yuki 主脑")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_conversation(mid.clone(), cx);
-                                })),
-                        )
-                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(is_group, |el| {
+                                el.child(
+                                    Button::new("group-mode-toggle")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(mode_label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_active_group_mode(cx);
+                                        })),
+                                )
+                            })
+                            .when_some(grp_for_edit, |el, g| {
+                                el.child(
+                                    Button::new("group-edit-members")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("管理成员")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_edit_group_modal(g.clone(), window, cx);
+                                        })),
+                                )
+                            })
+                            .when_some(master_id.filter(|_| !is_group), |el, mid| {
+                                el.child(
+                                    Button::new("back-to-yuki-master")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("回到 ❄ Yuki 主脑")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_conversation(mid.clone(), cx);
+                                        })),
+                                )
+                            }),
+                    )
                     .into_any_element()
             });
 
@@ -3392,6 +3920,55 @@ impl YukiDesktopApp {
             .flex()
             .flex_col()
             .items_start();
+
+        if !m.sender_name.is_empty() {
+            let is_yuki_sender = m.sender_avatar == "snowflake" || m.sender_id == "yuki-master";
+            col = col.child(
+                div()
+                    .mb_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(if is_yuki_sender {
+                        div()
+                            .size(px(22.))
+                            .rounded(px(99.))
+                            .bg(p.accent_soft)
+                            .border_1()
+                            .border_color(Hsla::from(p.accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(snowflake_emblem(
+                                ("msg-sender-snow", idx),
+                                13.0,
+                                p.ink,
+                                p.accent,
+                                p.card_bg,
+                                is_active_stream,
+                            ))
+                            .into_any_element()
+                    } else {
+                        let key = resolve_icon_key(&m.sender_avatar, &m.sender_role, &m.sender_name);
+                        bot_vector_badge(key, 22.0, p.is_dark).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.ink)
+                            .child(m.sender_name.clone()),
+                    )
+                    .when(!m.sender_role.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.ink_3)
+                                .child(m.sender_role.clone()),
+                        )
+                    }),
+            );
+        }
 
         if show_trace {
             let trace_is_live = is_active_stream && (live_status.is_some() || m.content.is_empty());

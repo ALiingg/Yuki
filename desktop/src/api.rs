@@ -119,6 +119,10 @@ pub struct ConversationItem {
     #[serde(default)]
     pub project_id: String,
     #[serde(default)]
+    pub member_ids: Vec<String>,
+    #[serde(default = "default_group_mode")]
+    pub group_mode: String,
+    #[serde(default)]
     pub last_message: Option<String>,
 }
 
@@ -128,6 +132,10 @@ fn default_bot_kind() -> String {
 
 fn default_bot_avatar() -> String {
     "🤖".to_string()
+}
+
+fn default_group_mode() -> String {
+    "smart".to_string()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -141,6 +149,14 @@ pub struct MessageItem {
     pub image_url: Option<String>,
     #[serde(default)]
     pub tool_events: Vec<String>,
+    #[serde(default)]
+    pub sender_id: String,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub sender_avatar: String,
+    #[serde(default)]
+    pub sender_role: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -255,8 +271,23 @@ pub enum ChatStreamEvent {
         conversation_id: String,
         message_id: String,
     },
-    Status(String),
-    Delta(String),
+    SpeakerStart {
+        message_id: String,
+        sender_id: String,
+        sender_name: String,
+        sender_avatar: String,
+        sender_role: String,
+        status: String,
+    },
+    SpeakerDone(MessageItem),
+    Status {
+        text: String,
+        message_id: String,
+    },
+    Delta {
+        text: String,
+        message_id: String,
+    },
     Image { url: String },
     TaskStarted(SubagentTaskItem),
     Done(Option<MessageItem>),
@@ -285,6 +316,10 @@ pub enum BgEvent {
         conversation_id: String,
         message_id: String,
         status: String,
+        sender_id: String,
+        sender_name: String,
+        sender_avatar: String,
+        sender_role: String,
     },
     TakeoverDelta {
         conversation_id: String,
@@ -332,6 +367,14 @@ pub struct ActiveTurnItem {
     pub tool_events: Vec<String>,
     #[serde(default)]
     pub image_url: Option<String>,
+    #[serde(default)]
+    pub sender_id: String,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub sender_avatar: String,
+    #[serde(default)]
+    pub sender_role: String,
 }
 
 #[derive(Clone)]
@@ -418,6 +461,62 @@ impl YukiClient {
         let resp = Self::apply_auth(
             self.http
                 .post(Self::url(cfg, "/api/conversations"))
+                .json(&body),
+            cfg,
+        )
+        .send()
+        .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn create_group(
+        &self,
+        cfg: &DesktopConfig,
+        title: &str,
+        member_ids: &[String],
+        group_mode: &str,
+    ) -> Result<ConversationItem> {
+        let body = serde_json::json!({
+            "title": title,
+            "member_ids": member_ids,
+            "group_mode": group_mode,
+        });
+        let resp = Self::apply_auth(
+            self.http.post(Self::url(cfg, "/api/groups")).json(&body),
+            cfg,
+        )
+        .send()
+        .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn update_group(
+        &self,
+        cfg: &DesktopConfig,
+        group_id: &str,
+        title: Option<&str>,
+        member_ids: Option<&[String]>,
+        group_mode: Option<&str>,
+    ) -> Result<ConversationItem> {
+        let mut body = serde_json::Map::new();
+        if let Some(t) = title {
+            body.insert("title".into(), serde_json::Value::String(t.to_string()));
+        }
+        if let Some(m) = member_ids {
+            body.insert(
+                "member_ids".into(),
+                serde_json::to_value(m).unwrap_or_default(),
+            );
+        }
+        if let Some(gm) = group_mode {
+            body.insert(
+                "group_mode".into(),
+                serde_json::Value::String(gm.to_string()),
+            );
+        }
+        let resp = Self::apply_auth(
+            self.http
+                .patch(Self::url(cfg, &format!("/api/groups/{group_id}")))
                 .json(&body),
             cfg,
         )
@@ -855,14 +954,54 @@ impl YukiClient {
                                         .await;
                                 }
                             }
+                            "speaker_start" => {
+                                let mid = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let sid = v.get("sender_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let sname = v.get("sender_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let sav = v.get("sender_avatar").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let srole = v.get("sender_role").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let st = v.get("status").and_then(|x| x.as_str()).unwrap_or("正在思考…").to_string();
+                                if !mid.is_empty() {
+                                    let _ = tx
+                                        .send(ChatStreamEvent::SpeakerStart {
+                                            message_id: mid,
+                                            sender_id: sid,
+                                            sender_name: sname,
+                                            sender_avatar: sav,
+                                            sender_role: srole,
+                                            status: st,
+                                        })
+                                        .await;
+                                }
+                            }
+                            "speaker_done" => {
+                                if let Some(msg) = v
+                                    .get("message")
+                                    .and_then(|m| serde_json::from_value::<MessageItem>(m.clone()).ok())
+                                {
+                                    let _ = tx.send(ChatStreamEvent::SpeakerDone(msg)).await;
+                                }
+                            }
                             "status" => {
                                 if let Some(t) = v.get("text").and_then(|x| x.as_str()) {
-                                    let _ = tx.send(ChatStreamEvent::Status(t.to_string())).await;
+                                    let mid = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                    let _ = tx
+                                        .send(ChatStreamEvent::Status {
+                                            text: t.to_string(),
+                                            message_id: mid,
+                                        })
+                                        .await;
                                 }
                             }
                             "delta" => {
                                 if let Some(t) = v.get("text").and_then(|x| x.as_str()) {
-                                    let _ = tx.send(ChatStreamEvent::Delta(t.to_string())).await;
+                                    let mid = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                    let _ = tx
+                                        .send(ChatStreamEvent::Delta {
+                                            text: t.to_string(),
+                                            message_id: mid,
+                                        })
+                                        .await;
                                 }
                             }
                             "image" => {
@@ -1026,12 +1165,20 @@ impl YukiClient {
                                     .and_then(|x| x.as_str())
                                     .unwrap_or("Yuki 正在整理汇报…")
                                     .to_string();
+                                let sender_id = v.get("sender_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let sender_name = v.get("sender_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let sender_avatar = v.get("sender_avatar").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let sender_role = v.get("sender_role").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                 if !cid.is_empty() && !mid.is_empty() {
                                     let _ = tx
                                         .send(BgEvent::TakeoverStart {
                                             conversation_id: cid,
                                             message_id: mid,
                                             status,
+                                            sender_id,
+                                            sender_name,
+                                            sender_avatar,
+                                            sender_role,
                                         })
                                         .await;
                                 }

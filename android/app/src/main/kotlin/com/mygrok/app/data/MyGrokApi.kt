@@ -135,6 +135,59 @@ class MyGrokApi {
         }
     }
 
+    suspend fun createGroup(
+        settings: AppSettings,
+        title: String,
+        memberIds: List<String>,
+        groupMode: String = "smart"
+    ): ConversationItem = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            put("title", title)
+            putJsonArray("member_ids") {
+                memberIds.forEach { add(it) }
+            }
+            put("group_mode", groupMode)
+        }.toString()
+        val req = Request.Builder()
+            .url("${baseUrl(settings)}/api/groups")
+            .withAuth(settings)
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+            json.decodeFromString(body)
+        }
+    }
+
+    suspend fun updateGroup(
+        settings: AppSettings,
+        groupId: String,
+        title: String? = null,
+        memberIds: List<String>? = null,
+        groupMode: String? = null
+    ): ConversationItem = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            if (title != null) put("title", title)
+            if (memberIds != null) {
+                putJsonArray("member_ids") {
+                    memberIds.forEach { add(it) }
+                }
+            }
+            if (groupMode != null) put("group_mode", groupMode)
+        }.toString()
+        val req = Request.Builder()
+            .url("${baseUrl(settings)}/api/groups/$groupId")
+            .withAuth(settings)
+            .patch(payload.toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: $body")
+            json.decodeFromString(body)
+        }
+    }
+
     suspend fun deleteConversation(settings: AppSettings, convId: String) =
         withContext(Dispatchers.IO) {
             val req = Request.Builder()
@@ -483,8 +536,12 @@ class MyGrokApi {
                                     val cid = obj["conversation_id"]?.jsonPrimitive?.content.orEmpty()
                                     val mid = obj["message_id"]?.jsonPrimitive?.content.orEmpty()
                                     val st = obj["status"]?.jsonPrimitive?.content ?: "Yuki 正在整理汇报…"
+                                    val sid = obj["sender_id"]?.jsonPrimitive?.content.orEmpty()
+                                    val sname = obj["sender_name"]?.jsonPrimitive?.content.orEmpty()
+                                    val sav = obj["sender_avatar"]?.jsonPrimitive?.content.orEmpty()
+                                    val srole = obj["sender_role"]?.jsonPrimitive?.content.orEmpty()
                                     if (cid.isNotBlank() && mid.isNotBlank()) {
-                                        emit(BackgroundEvent.TakeoverStart(cid, mid, st))
+                                        emit(BackgroundEvent.TakeoverStart(cid, mid, st, sid, sname, sav, srole))
                                     }
                                 }
                                 "takeover_delta" -> {
@@ -627,11 +684,35 @@ class MyGrokApi {
                                             messageId = obj["message_id"]?.jsonPrimitive?.content.orEmpty()
                                         )
                                     )
+                                    "speaker_start" -> {
+                                        val mid = obj["message_id"]?.jsonPrimitive?.content.orEmpty()
+                                        val sid = obj["sender_id"]?.jsonPrimitive?.content.orEmpty()
+                                        val sname = obj["sender_name"]?.jsonPrimitive?.content.orEmpty()
+                                        val sav = obj["sender_avatar"]?.jsonPrimitive?.content.orEmpty()
+                                        val srole = obj["sender_role"]?.jsonPrimitive?.content.orEmpty()
+                                        val st = obj["status"]?.jsonPrimitive?.content ?: "正在思考…"
+                                        if (mid.isNotBlank()) {
+                                            emit(StreamEvent.SpeakerStart(mid, sid, sname, sav, srole, st))
+                                        }
+                                    }
+                                    "speaker_done" -> {
+                                        val msgElem = obj["message"]
+                                        val parsed = msgElem?.let {
+                                            json.decodeFromJsonElement(MessageItem.serializer(), it)
+                                        }
+                                        if (parsed != null) emit(StreamEvent.SpeakerDone(parsed))
+                                    }
                                 "status" -> emit(
-                                    StreamEvent.Status(obj["text"]?.jsonPrimitive?.content.orEmpty())
+                                    StreamEvent.Status(
+                                        text = obj["text"]?.jsonPrimitive?.content.orEmpty(),
+                                        messageId = obj["message_id"]?.jsonPrimitive?.content.orEmpty()
+                                    )
                                 )
                                 "delta" -> emit(
-                                    StreamEvent.Delta(obj["text"]?.jsonPrimitive?.content.orEmpty())
+                                    StreamEvent.Delta(
+                                        text = obj["text"]?.jsonPrimitive?.content.orEmpty(),
+                                        messageId = obj["message_id"]?.jsonPrimitive?.content.orEmpty()
+                                    )
                                 )
                                 "image" -> emit(
                                     StreamEvent.Image(

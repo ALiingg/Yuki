@@ -21,6 +21,8 @@ data class ConversationItem(
     @SerialName("bot_status") val botStatus: String = "idle",
     @SerialName("session_id") val sessionId: String = "",
     @SerialName("project_id") val projectId: String = "general",
+    @SerialName("member_ids") val memberIds: List<String> = emptyList(),
+    @SerialName("group_mode") val groupMode: String = "smart",
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("updated_at") val updatedAt: String = "",
     @SerialName("last_message") val lastMessage: String? = null
@@ -34,6 +36,10 @@ data class MessageItem(
     val content: String,
     @SerialName("image_url") val imageUrl: String? = null,
     @SerialName("tool_events") val toolEvents: List<String> = emptyList(),
+    @SerialName("sender_id") val senderId: String = "",
+    @SerialName("sender_name") val senderName: String = "",
+    @SerialName("sender_avatar") val senderAvatar: String = "",
+    @SerialName("sender_role") val senderRole: String = "",
     @SerialName("created_at") val createdAt: String = ""
 )
 
@@ -111,8 +117,17 @@ sealed interface StreamEvent {
         val persona: String,
         val messageId: String = ""
     ) : StreamEvent
-    data class Status(val text: String) : StreamEvent
-    data class Delta(val text: String) : StreamEvent
+    data class SpeakerStart(
+        val messageId: String,
+        val senderId: String,
+        val senderName: String,
+        val senderAvatar: String,
+        val senderRole: String,
+        val status: String
+    ) : StreamEvent
+    data class SpeakerDone(val message: MessageItem) : StreamEvent
+    data class Status(val text: String, val messageId: String = "") : StreamEvent
+    data class Delta(val text: String, val messageId: String = "") : StreamEvent
     data class Image(val url: String, val prompt: String) : StreamEvent
     data class TaskStarted(val task: SubagentTaskItem) : StreamEvent
     data class Done(val message: MessageItem?) : StreamEvent
@@ -138,7 +153,11 @@ sealed interface BackgroundEvent {
     data class TakeoverStart(
         val conversationId: String,
         val messageId: String,
-        val status: String
+        val status: String,
+        val senderId: String = "",
+        val senderName: String = "",
+        val senderAvatar: String = "",
+        val senderRole: String = ""
     ) : BackgroundEvent
     data class TakeoverDelta(
         val conversationId: String,
@@ -160,7 +179,11 @@ data class ActiveTurnItem(
     val status: String? = null,
     val content: String = "",
     @SerialName("tool_events") val toolEvents: List<String> = emptyList(),
-    @SerialName("image_url") val imageUrl: String? = null
+    @SerialName("image_url") val imageUrl: String? = null,
+    @SerialName("sender_id") val senderId: String = "",
+    @SerialName("sender_name") val senderName: String = "",
+    @SerialName("sender_avatar") val senderAvatar: String = "",
+    @SerialName("sender_role") val senderRole: String = ""
 )
 
 @Serializable

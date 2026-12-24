@@ -34,6 +34,10 @@ class ActiveTurn:
     content: str = ""
     tool_events: list[str] = field(default_factory=list)
     image_url: str | None = None
+    sender_id: str = ""
+    sender_name: str = ""
+    sender_avatar: str = ""
+    sender_role: str = ""
     started_at: float = field(default_factory=time.time)
     done: bool = False
     replaced: bool = False
@@ -50,6 +54,10 @@ class ActiveTurn:
             "content": self.content,
             "tool_events": list(self.tool_events),
             "image_url": self.image_url,
+            "sender_id": self.sender_id,
+            "sender_name": self.sender_name,
+            "sender_avatar": self.sender_avatar,
+            "sender_role": self.sender_role,
             "started_at": self.started_at,
         }
 
@@ -240,6 +248,7 @@ def start_detached_chat_turn(
 
                 if ev_name == "meta":
                     real_cid = str(payload.get("conversation_id") or "").strip()
+                    is_group_meta = bool(payload.get("is_group"))
                     if real_cid:
                         if current_key != real_cid:
                             if _ACTIVE_TURNS.get(current_key) is turn:
@@ -247,7 +256,7 @@ def start_detached_chat_turn(
                             current_key = real_cid
                             turn.conversation_id = real_cid
                             _ACTIVE_TURNS[real_cid] = turn
-                        if not published_start:
+                        if not published_start and not is_group_meta:
                             published_start = True
                             event_bus.publish(
                                 "takeover_start",
@@ -258,8 +267,51 @@ def start_detached_chat_turn(
                                     "source": "chat_turn",
                                 },
                             )
+                elif ev_name == "speaker_start":
+                    sp_mid = str(payload.get("message_id") or message_id)
+                    sp_sid = str(payload.get("sender_id") or "")
+                    sp_name = str(payload.get("sender_name") or "")
+                    sp_avatar = str(payload.get("sender_avatar") or "")
+                    sp_role = str(payload.get("sender_role") or "")
+                    sp_status = str(payload.get("status") or f"{sp_name} 正在思考…")
+                    turn.message_id = sp_mid
+                    turn.sender_id = sp_sid
+                    turn.sender_name = sp_name
+                    turn.sender_avatar = sp_avatar
+                    turn.sender_role = sp_role
+                    turn.status = sp_status
+                    turn.content = ""
+                    turn.tool_events = []
+                    if turn.conversation_id:
+                        event_bus.publish(
+                            "takeover_start",
+                            {
+                                "conversation_id": turn.conversation_id,
+                                "message_id": sp_mid,
+                                "status": sp_status,
+                                "sender_id": sp_sid,
+                                "sender_name": sp_name,
+                                "sender_avatar": sp_avatar,
+                                "sender_role": sp_role,
+                                "source": "group_chat",
+                            },
+                        )
+                elif ev_name == "speaker_done":
+                    sp_msg = payload.get("message")
+                    sp_mid = str((sp_msg or {}).get("id") or turn.message_id)
+                    if turn.conversation_id and sp_msg:
+                        event_bus.publish(
+                            "turn_done",
+                            {
+                                "conversation_id": turn.conversation_id,
+                                "message_id": sp_mid,
+                                "message": sp_msg,
+                                "group_speaker_done": True,
+                            },
+                        )
                 elif ev_name == "status":
                     st = str(payload.get("text") or "").strip()
+                    st_mid = str(payload.get("message_id") or turn.message_id)
                     if st:
                         turn.status = st
                         turn.tool_events.append(st)
@@ -268,13 +320,18 @@ def start_detached_chat_turn(
                                 "takeover_start",
                                 {
                                     "conversation_id": turn.conversation_id,
-                                    "message_id": message_id,
+                                    "message_id": st_mid,
                                     "status": st,
+                                    "sender_id": str(payload.get("sender_id") or turn.sender_id),
+                                    "sender_name": str(payload.get("sender_name") or turn.sender_name),
+                                    "sender_avatar": str(payload.get("sender_avatar") or turn.sender_avatar),
+                                    "sender_role": str(payload.get("sender_role") or turn.sender_role),
                                     "source": "chat_turn",
                                 },
                             )
                 elif ev_name == "delta":
                     chunk = str(payload.get("text") or "")
+                    d_mid = str(payload.get("message_id") or turn.message_id)
                     if chunk:
                         turn.status = None
                         turn.content += chunk
@@ -283,7 +340,7 @@ def start_detached_chat_turn(
                                 "takeover_delta",
                                 {
                                     "conversation_id": turn.conversation_id,
-                                    "message_id": message_id,
+                                    "message_id": d_mid,
                                     "delta": chunk,
                                 },
                             )
@@ -300,9 +357,15 @@ def start_detached_chat_turn(
                             try:
                                 conv_info = database.get_conversation(turn.conversation_id) or {}
                                 bot_title = str(conv_info.get("title") or "Yuki").strip() or "Yuki"
+                                sender_prefix = (
+                                    f"{saved_msg.get('sender_name')}: "
+                                    if conv_info.get("kind") == "group" and isinstance(saved_msg, dict) and saved_msg.get("sender_name")
+                                    else ""
+                                )
+                                notif_title = bot_title if conv_info.get("kind") == "group" else f"{bot_title} 回复了你"
                                 reply_notif = database.add_notification(
-                                    title=f"{bot_title} 回复了你",
-                                    body=reply_txt[:240],
+                                    title=notif_title,
+                                    body=(sender_prefix + reply_txt)[:240],
                                     kind="reply",
                                     conversation_id=turn.conversation_id,
                                 )
@@ -312,7 +375,7 @@ def start_detached_chat_turn(
                             "turn_done",
                             {
                                 "conversation_id": turn.conversation_id,
-                                "message_id": message_id,
+                                "message_id": str((saved_msg or {}).get("id") or turn.message_id),
                                 "message": saved_msg,
                                 "notification": reply_notif,
                             },

@@ -34,9 +34,11 @@ pub enum NavPage {
 
 pub struct ActiveStream {
     pub seq: u64,
+    pub is_group: bool,
     pub user_msg: MessageItem,
     pub assistant_msg: MessageItem,
     pub live_status: Option<String>,
+    pub speaker_msgs: HashMap<String, (MessageItem, Option<String>)>,
     pub started_at: std::time::Instant,
     pub handle: tokio::task::JoinHandle<()>,
 }
@@ -104,8 +106,13 @@ pub struct YukiDesktopApp {
     pub image_loading: HashSet<String>,
     pub shared_config: Arc<std::sync::RwLock<DesktopConfig>>,
 
-    // Bot roster create form & delete confirmation
+    // Bot roster create form, group chat modal & delete confirmation
     pub show_new_bot_form: bool,
+    pub show_group_modal: bool,
+    pub editing_group_id: Option<String>,
+    pub group_title_input: Entity<InputState>,
+    pub group_selected_members: HashSet<String>,
+    pub group_mode_draft: String,
     pub pending_delete_bot: Option<(String, String)>,
     pub new_bot_name_input: Entity<InputState>,
     pub new_bot_role_input: Entity<InputState>,
@@ -197,6 +204,8 @@ impl YukiDesktopApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("名字（留空随机，如 Ren / Sora）"));
         let new_bot_role_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("职位，如：SenMaaS 生产运维"));
+        let group_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("群聊名称，如：SenMaaS 运维作战群"));
 
         let ws_new_path_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("新建文件路径，如 notes/todo.md"));
@@ -325,6 +334,11 @@ impl YukiDesktopApp {
             image_loading: HashSet::new(),
             shared_config,
             show_new_bot_form: false,
+            show_group_modal: false,
+            editing_group_id: None,
+            group_title_input,
+            group_selected_members: HashSet::new(),
+            group_mode_draft: "smart".into(),
             pending_delete_bot: None,
             new_bot_name_input,
             new_bot_role_input,
@@ -844,6 +858,10 @@ impl YukiDesktopApp {
                             content: t.content.clone(),
                             image_url: t.image_url.clone(),
                             tool_events: t.tool_events.clone(),
+                            sender_id: t.sender_id.clone(),
+                            sender_name: t.sender_name.clone(),
+                            sender_avatar: t.sender_avatar.clone(),
+                            sender_role: t.sender_role.clone(),
                         };
                         app.active_takeovers.insert(
                             t.conversation_id.clone(),
@@ -983,6 +1001,10 @@ impl YukiDesktopApp {
                                     conversation_id,
                                     message_id,
                                     status,
+                                    sender_id,
+                                    sender_name,
+                                    sender_avatar,
+                                    sender_role,
                                 } => {
                                     // Originating client already streams directly via /api/chat/stream
                                     if app.active_streams.contains_key(&conversation_id) {
@@ -1003,6 +1025,10 @@ impl YukiDesktopApp {
                                                 content: String::new(),
                                                 image_url: None,
                                                 tool_events: vec![status.clone()],
+                                                sender_id: sender_id.clone(),
+                                                sender_name: sender_name.clone(),
+                                                sender_avatar: sender_avatar.clone(),
+                                                sender_role: sender_role.clone(),
                                             };
                                             *tk = ActiveTakeover {
                                                 assistant_msg: fresh.clone(),
@@ -1019,6 +1045,10 @@ impl YukiDesktopApp {
                                             content: String::new(),
                                             image_url: None,
                                             tool_events: vec![status.clone()],
+                                            sender_id: sender_id.clone(),
+                                            sender_name: sender_name.clone(),
+                                            sender_avatar: sender_avatar.clone(),
+                                            sender_role: sender_role.clone(),
                                         };
                                         app.active_takeovers.insert(
                                             conversation_id.clone(),
@@ -1061,6 +1091,10 @@ impl YukiDesktopApp {
                                                 content: String::new(),
                                                 image_url: None,
                                                 tool_events: Vec::new(),
+                                                sender_id: String::new(),
+                                                sender_name: String::new(),
+                                                sender_avatar: String::new(),
+                                                sender_role: String::new(),
                                             },
                                             live_status: None,
                                             started_at: std::time::Instant::now(),
@@ -1387,6 +1421,25 @@ impl YukiDesktopApp {
             })
     }
 
+    pub fn streaming_state_for_msg(&self, msg_id: &str) -> (bool, Option<String>) {
+        let key = self.current_conv_key();
+        if let Some(st) = self.active_streams.get(&key) {
+            if st.is_group {
+                if let Some((_, status)) = st.speaker_msgs.get(msg_id) {
+                    return (true, status.clone());
+                }
+            } else if st.assistant_msg.id == msg_id {
+                return (true, st.live_status.clone());
+            }
+        }
+        if let Some(tk) = self.active_takeovers.get(&key) {
+            if tk.assistant_msg.id == msg_id {
+                return (true, tk.live_status.clone());
+            }
+        }
+        (false, None)
+    }
+
     fn find_stream_key_by_gen(&self, seq: u64) -> Option<String> {
         self.active_streams
             .iter()
@@ -1406,7 +1459,13 @@ impl YukiDesktopApp {
             if !has_user {
                 msgs.push(st.user_msg.clone());
             }
-            if !msgs.iter().any(|m| m.id == st.assistant_msg.id) {
+            if st.is_group {
+                for (sp_msg, _) in st.speaker_msgs.values() {
+                    if !msgs.iter().any(|m| m.id == sp_msg.id) {
+                        msgs.push(sp_msg.clone());
+                    }
+                }
+            } else if !msgs.iter().any(|m| m.id == st.assistant_msg.id) {
                 msgs.push(st.assistant_msg.clone());
             }
         }
@@ -1424,6 +1483,9 @@ impl YukiDesktopApp {
             .as_deref()
             .and_then(|cid| self.conversations.iter().find(|c| c.id == cid))
         {
+            Some(b) if b.kind == "group" => {
+                format!("在「{}」发消息，点下方 @ 芯片或输入 @名字 点名…", b.title)
+            }
             Some(b) if b.kind != "master" => {
                 format!("给 {} 发消息…（Enter 发送 · Shift+Enter 换行）", b.title)
             }
@@ -1564,6 +1626,165 @@ impl YukiDesktopApp {
             }
         })
         .detach();
+    }
+
+    pub fn open_create_group_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_group_id = None;
+        self.group_mode_draft = "smart".into();
+        self.group_selected_members.clear();
+        for c in &self.conversations {
+            if c.kind == "master" || c.kind == "worker" {
+                self.group_selected_members.insert(c.id.clone());
+            }
+        }
+        self.group_title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.show_group_modal = true;
+        cx.notify();
+    }
+
+    pub fn open_edit_group_modal(
+        &mut self,
+        group: ConversationItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_group_id = Some(group.id.clone());
+        self.group_mode_draft = if group.group_mode == "roundtable" {
+            "roundtable".into()
+        } else {
+            "smart".into()
+        };
+        self.group_selected_members = group.member_ids.into_iter().collect();
+        self.group_title_input
+            .update(cx, |s, cx| s.set_value(group.title, window, cx));
+        self.show_group_modal = true;
+        cx.notify();
+    }
+
+    pub fn save_group_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.group_title_input.read(cx).value().trim().to_string();
+        let final_title = if title.is_empty() {
+            "机器人作战群".to_string()
+        } else {
+            title
+        };
+        let mut member_ids: Vec<String> = self
+            .conversations
+            .iter()
+            .filter(|c| (c.kind == "master" || c.kind == "worker") && self.group_selected_members.contains(&c.id))
+            .map(|c| c.id.clone())
+            .collect();
+        if member_ids.is_empty() {
+            if let Some(m) = self.conversations.iter().find(|c| c.kind == "master") {
+                member_ids.push(m.id.clone());
+            }
+        }
+        let mode = self.group_mode_draft.clone();
+        let editing_id = self.editing_group_id.clone();
+        self.show_group_modal = false;
+        self.editing_group_id = None;
+        self.group_title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let res = if let Some(gid) = editing_id {
+                client
+                    .update_group(&cfg, &gid, Some(&final_title), Some(&member_ids), Some(&mode))
+                    .await
+            } else {
+                client
+                    .create_group(&cfg, &final_title, &member_ids, &mode)
+                    .await
+            };
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(group) => {
+                        let gid = group.id.clone();
+                        let gname = group.title.clone();
+                        app.conversations.retain(|c| c.id != gid);
+                        let pos = app
+                            .conversations
+                            .iter()
+                            .position(|c| c.kind != "master")
+                            .unwrap_or(app.conversations.len());
+                        app.conversations.insert(pos, group);
+                        app.select_conversation(gid, cx);
+                        app.set_banner(format!("群聊已就绪：{gname}"), false, cx);
+                    }
+                    Err(e) => {
+                        app.set_banner(format!("保存群聊失败：{e}"), true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_active_group_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(group) = self
+            .current_conv_id
+            .as_deref()
+            .and_then(|cid| self.conversations.iter().find(|c| c.id == cid))
+            .filter(|c| c.kind == "group")
+            .cloned()
+        else {
+            return;
+        };
+        let next_mode = if group.group_mode == "roundtable" {
+            "smart"
+        } else {
+            "roundtable"
+        };
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let gid = group.id.clone();
+        let mode_s = next_mode.to_string();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx
+                .send(client.update_group(&cfg, &gid, None, None, Some(&mode_s)).await)
+                .await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(updated)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    let lbl = if updated.group_mode == "roundtable" {
+                        "已切换为「圆桌讨论」模式（全员轮流发言 + Yuki 总结）"
+                    } else {
+                        "已切换为「智能调度」模式（按 @点名 或 Yuki 精准分配）"
+                    };
+                    if let Some(c) = app.conversations.iter_mut().find(|c| c.id == updated.id) {
+                        *c = updated;
+                    }
+                    app.set_banner(lbl, false, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn insert_mention_into_input(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.chat_input.read(cx).value().to_string();
+        let sep = if cur.is_empty() || cur.ends_with(' ') || cur.ends_with('\n') {
+            ""
+        } else {
+            " "
+        };
+        let next = format!("{cur}{sep}@{name} ");
+        self.chat_input.update(cx, |s, cx| {
+            s.set_value(next, window, cx);
+            s.focus(window, cx);
+        });
     }
 
     pub fn reload_current_messages(&mut self, cx: &mut Context<Self>) {
@@ -1867,6 +2088,13 @@ impl YukiDesktopApp {
             format!("{prompt}\n\n{}", lines.join("\n"))
         };
 
+        let is_group = self
+            .current_conv_id
+            .as_deref()
+            .and_then(|cid| self.conversations.iter().find(|c| c.id == cid))
+            .map(|c| c.kind == "group")
+            .unwrap_or(false);
+
         let user_msg = MessageItem {
             id: user_id,
             conversation_id: conv_id.clone().unwrap_or_default(),
@@ -1874,6 +2102,10 @@ impl YukiDesktopApp {
             content: display_prompt,
             image_url: img_data_url.clone(),
             tool_events: Vec::new(),
+            sender_id: "user".into(),
+            sender_name: "你".into(),
+            sender_avatar: String::new(),
+            sender_role: String::new(),
         };
         let assistant_msg = MessageItem {
             id: ai_id.clone(),
@@ -1882,10 +2114,16 @@ impl YukiDesktopApp {
             content: String::new(),
             image_url: None,
             tool_events: Vec::new(),
+            sender_id: String::new(),
+            sender_name: String::new(),
+            sender_avatar: String::new(),
+            sender_role: String::new(),
         };
 
         self.messages.push(user_msg.clone());
-        self.messages.push(assistant_msg.clone());
+        if !is_group {
+            self.messages.push(assistant_msg.clone());
+        }
         self.scroll_chat_to_bottom(true);
 
         let client = self.client.clone();
@@ -1902,9 +2140,11 @@ impl YukiDesktopApp {
             initial_key,
             ActiveStream {
                 seq: my_gen,
+                is_group,
                 user_msg,
                 assistant_msg,
                 live_status: Some(format!("{bot_name} 正在思考…")),
+                speaker_msgs: HashMap::new(),
                 started_at: std::time::Instant::now(),
                 handle: join,
             },
@@ -1930,7 +2170,7 @@ impl YukiDesktopApp {
                             return false;
                         };
                         let mut is_viewing = app.current_conv_key() == stream_key;
-                        let mut delta_buf = String::new();
+                        let mut delta_bufs: HashMap<String, String> = HashMap::new();
                         let mut need_scroll = false;
 
                         let flush_deltas =
@@ -1938,30 +2178,46 @@ impl YukiDesktopApp {
                              stream_key: &str,
                              is_viewing: bool,
                              ai_id: &str,
-                             delta_buf: &mut String,
+                             delta_bufs: &mut HashMap<String, String>,
                              need_scroll: &mut bool| {
-                                if delta_buf.is_empty() {
+                                if delta_bufs.is_empty() {
                                     return;
                                 }
-                                if let Some(st) = app.active_streams.get_mut(stream_key) {
-                                    st.live_status = None;
-                                    st.assistant_msg.content.push_str(delta_buf);
-                                }
-                                if is_viewing {
-                                    if let Some(m) =
-                                        app.messages.iter_mut().find(|m| m.id == ai_id)
-                                    {
-                                        m.content.push_str(delta_buf);
+                                for (target_id, chunk) in delta_bufs.drain() {
+                                    if chunk.is_empty() {
+                                        continue;
                                     }
-                                    *need_scroll = true;
+                                    let tid = if target_id.is_empty() {
+                                        ai_id.to_string()
+                                    } else {
+                                        target_id
+                                    };
+                                    if let Some(st) = app.active_streams.get_mut(stream_key) {
+                                        if st.is_group {
+                                            if let Some((sp_msg, sp_st)) = st.speaker_msgs.get_mut(&tid) {
+                                                *sp_st = None;
+                                                sp_msg.content.push_str(&chunk);
+                                            }
+                                        } else {
+                                            st.live_status = None;
+                                            st.assistant_msg.content.push_str(&chunk);
+                                        }
+                                    }
+                                    if is_viewing {
+                                        if let Some(m) =
+                                            app.messages.iter_mut().find(|m| m.id == tid)
+                                        {
+                                            m.content.push_str(&chunk);
+                                        }
+                                        *need_scroll = true;
+                                    }
                                 }
-                                delta_buf.clear();
                             };
 
                         for ev in batch.drain(..) {
                             match ev {
-                                ChatStreamEvent::Delta(chunk) => {
-                                    delta_buf.push_str(&chunk);
+                                ChatStreamEvent::Delta { text, message_id } => {
+                                    delta_bufs.entry(message_id).or_default().push_str(&text);
                                 }
                                 other => {
                                     only_deltas = false;
@@ -1970,7 +2226,7 @@ impl YukiDesktopApp {
                                         &stream_key,
                                         is_viewing,
                                         &ai_id,
-                                        &mut delta_buf,
+                                        &mut delta_bufs,
                                         &mut need_scroll,
                                     );
                                     match other {
@@ -1978,7 +2234,7 @@ impl YukiDesktopApp {
                                             conversation_id,
                                             message_id,
                                         } => {
-                                            if !message_id.is_empty() && ai_id != message_id {
+                                            if !is_group && !message_id.is_empty() && ai_id != message_id {
                                                 let old_ai = ai_id.clone();
                                                 ai_id = message_id.clone();
                                                 if let Some(st) = app.active_streams.get_mut(&stream_key) {
@@ -2008,15 +2264,73 @@ impl YukiDesktopApp {
                                                 is_viewing = app.current_conv_key() == stream_key;
                                             }
                                         }
-                                        ChatStreamEvent::Status(s) => {
+                                        ChatStreamEvent::SpeakerStart {
+                                            message_id,
+                                            sender_id,
+                                            sender_name,
+                                            sender_avatar,
+                                            sender_role,
+                                            status,
+                                        } => {
+                                            let sp_msg = MessageItem {
+                                                id: message_id.clone(),
+                                                conversation_id: stream_key.clone(),
+                                                role: "assistant".into(),
+                                                content: String::new(),
+                                                image_url: None,
+                                                tool_events: Vec::new(),
+                                                sender_id,
+                                                sender_name,
+                                                sender_avatar,
+                                                sender_role,
+                                            };
+                                            if let Some(st) = app.active_streams.get_mut(&stream_key) {
+                                                st.live_status = Some(status.clone());
+                                                st.speaker_msgs.insert(
+                                                    message_id.clone(),
+                                                    (sp_msg.clone(), Some(status)),
+                                                );
+                                            }
+                                            if is_viewing && !app.messages.iter().any(|m| m.id == message_id) {
+                                                app.messages.push(sp_msg);
+                                                need_scroll = true;
+                                            }
+                                        }
+                                        ChatStreamEvent::SpeakerDone(sv) => {
+                                            if let Some(st) = app.active_streams.get_mut(&stream_key) {
+                                                st.speaker_msgs.remove(&sv.id);
+                                            }
+                                            if is_viewing {
+                                                if let Some(m) = app.messages.iter_mut().find(|m| m.id == sv.id) {
+                                                    *m = sv;
+                                                } else {
+                                                    app.messages.push(sv);
+                                                }
+                                                app.ensure_message_images_loaded(cx);
+                                                need_scroll = true;
+                                            }
+                                        }
+                                        ChatStreamEvent::Status { text: s, message_id } => {
+                                            let tid = if message_id.is_empty() {
+                                                ai_id.clone()
+                                            } else {
+                                                message_id
+                                            };
                                             if let Some(st) = app.active_streams.get_mut(&stream_key)
                                             {
-                                                st.live_status = Some(s.clone());
-                                                st.assistant_msg.tool_events.push(s.clone());
+                                                if st.is_group {
+                                                    if let Some((sp_msg, sp_st)) = st.speaker_msgs.get_mut(&tid) {
+                                                        *sp_st = Some(s.clone());
+                                                        sp_msg.tool_events.push(s.clone());
+                                                    }
+                                                } else {
+                                                    st.live_status = Some(s.clone());
+                                                    st.assistant_msg.tool_events.push(s.clone());
+                                                }
                                             }
                                             if is_viewing {
                                                 if let Some(m) =
-                                                    app.messages.iter_mut().find(|m| m.id == ai_id)
+                                                    app.messages.iter_mut().find(|m| m.id == tid)
                                                 {
                                                     m.tool_events.push(s);
                                                 }
@@ -2046,23 +2360,27 @@ impl YukiDesktopApp {
                                             app.active_streams.remove(&stream_key);
                                             if is_viewing {
                                                 if let Some(sv) = saved {
-                                                    if let Some(m) = app
-                                                        .messages
-                                                        .iter_mut()
-                                                        .find(|m| m.id == ai_id)
-                                                    {
-                                                        if !sv.id.is_empty() {
-                                                            m.id = sv.id;
+                                                    if !is_group {
+                                                        if let Some(m) = app
+                                                            .messages
+                                                            .iter_mut()
+                                                            .find(|m| m.id == ai_id)
+                                                        {
+                                                            if !sv.id.is_empty() {
+                                                                m.id = sv.id;
+                                                            }
+                                                            if !sv.content.is_empty() {
+                                                                m.content = sv.content;
+                                                            }
+                                                            if sv.image_url.is_some() {
+                                                                m.image_url = sv.image_url;
+                                                            }
+                                                            if !sv.tool_events.is_empty() {
+                                                                m.tool_events = sv.tool_events;
+                                                            }
                                                         }
-                                                        if !sv.content.is_empty() {
-                                                            m.content = sv.content;
-                                                        }
-                                                        if sv.image_url.is_some() {
-                                                            m.image_url = sv.image_url;
-                                                        }
-                                                        if !sv.tool_events.is_empty() {
-                                                            m.tool_events = sv.tool_events;
-                                                        }
+                                                    } else if let Some(m) = app.messages.iter_mut().find(|m| m.id == sv.id) {
+                                                        *m = sv;
                                                     }
                                                     app.ensure_message_images_loaded(cx);
                                                 }
@@ -2088,7 +2406,7 @@ impl YukiDesktopApp {
                                             }
                                             return false;
                                         }
-                                        ChatStreamEvent::Delta(_) => unreachable!(),
+                                        ChatStreamEvent::Delta { .. } => unreachable!(),
                                     }
                                 }
                             }
@@ -2099,7 +2417,7 @@ impl YukiDesktopApp {
                             &stream_key,
                             is_viewing,
                             &ai_id,
-                            &mut delta_buf,
+                            &mut delta_bufs,
                             &mut need_scroll,
                         );
                         if need_scroll {
