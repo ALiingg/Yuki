@@ -110,6 +110,7 @@ class UpdateBotReq(BaseModel):
 class ChatStreamReq(BaseModel):
     conversation_id: str | None = None
     message: str = Field(..., min_length=1)
+    from_dingtalk: bool = False
     persona: str = "grok"
     image_base64: str | None = None
     attachments: list[dict[str, Any]] = Field(default_factory=list)
@@ -459,6 +460,7 @@ async def chat_stream(req: ChatStreamReq) -> StreamingResponse:
         database=db,
         conversation_id=req.conversation_id,
         user_message=req.message,
+        from_dingtalk=req.from_dingtalk,
         persona_id=req.persona,
         image_base64=req.image_base64,
         attachments=req.attachments,

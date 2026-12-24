@@ -15,6 +15,7 @@ from app.reasoning import choose_reasoning_effort
 from app.subagents import (
     cancel_subagent_task,
     ensure_worker_bot,
+    event_bus,
     get_subagent_status_snapshot,
     handoff_subagent_task,
     launch_subagent_task,
@@ -60,6 +61,7 @@ async def stream_chat_turn(
     database: Database,
     conversation_id: str | None,
     user_message: str,
+    from_dingtalk: bool = False,
     persona_id: str = "grok",
     image_base64: str | None = None,
     attachments: list[dict[str, Any]] | None = None,
@@ -80,7 +82,6 @@ async def stream_chat_turn(
         database.update_conversation(conversation_id, persona=persona_id)
 
     is_worker_bot = conv.get("kind") == "worker"
-    yield _sse("meta", {"conversation_id": conversation_id, "persona": persona_id})
 
     # 2. Persist user message (with compact attachment summary if files were uploaded)
     att_list = attachments or []
@@ -119,12 +120,32 @@ async def stream_chat_turn(
         if (image_base64 and image_base64.startswith("data:"))
         else (f"data:image/jpeg;base64,{image_base64}" if image_base64 else None)
     )
-    database.add_message(
+    saved_user = database.add_message(
         conversation_id=conversation_id,
         role="user",
         content=user_display_content,
         image_url=user_img_data_url,
     )
+    if from_dingtalk and isinstance(saved_user, dict):
+        event_bus.publish(
+            "proactive_message",
+            {
+                "conversation_id": conversation_id,
+                "message_id": saved_user.get("id", ""),
+                "message": saved_user,
+                "notification": {
+                    "id": f"dt-{saved_user.get('id', '')}",
+                    "conversation_id": conversation_id,
+                    "title": "钉钉消息同步",
+                    "body": "",
+                    "kind": "dingtalk_sync",
+                    "is_read": True,
+                    "created_at": saved_user.get("created_at", ""),
+                },
+                "spoken_summary": "",
+            },
+        )
+    yield _sse("meta", {"conversation_id": conversation_id, "persona": persona_id})
 
     # 3. Build system prompt with live time + workspace SOUL/USER + recalled memories
     persona = get_persona(persona_id)
