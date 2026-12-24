@@ -41,19 +41,21 @@ pub fn local_username() -> String {
 
 pub fn spawn_pc_bridge(
     rt: Arc<tokio::runtime::Runtime>,
-    cfg: DesktopConfig,
+    cfg: Arc<std::sync::RwLock<DesktopConfig>>,
     enabled: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
 ) {
     rt.spawn(async move {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(40))
+            .tcp_keepalive(Some(Duration::from_secs(20)))
             .build()
             .unwrap_or_else(|_| Client::new());
 
-        let base = cfg.server_url.trim_end_matches('/').to_string();
         let host = local_hostname();
         let user = local_username();
+        let mut backoff_secs: u64 = 2;
 
         loop {
             if !enabled.load(Ordering::Relaxed) {
@@ -61,6 +63,10 @@ pub fn spawn_pc_bridge(
                 tokio::time::sleep(Duration::from_millis(600)).await;
                 continue;
             }
+
+            let snap = cfg.read().map(|g| g.clone()).unwrap_or_default();
+            let base = snap.server_url.trim_end_matches('/').to_string();
+            let token = snap.auth_token.trim().to_string();
 
             let url = format!("{base}/api/pc/stream");
             let mut req = http
@@ -71,15 +77,16 @@ pub fn spawn_pc_bridge(
                     ("os_name", "windows"),
                 ])
                 .header("Accept", "text/event-stream");
-            if !cfg.auth_token.trim().is_empty() {
-                req = req.header("Authorization", format!("Bearer {}", cfg.auth_token.trim()));
+            if !token.is_empty() {
+                req = req.header("Authorization", format!("Bearer {token}"));
             }
 
             match req.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     connected.store(true, Ordering::Relaxed);
+                    backoff_secs = 2;
                     let mut stream = resp.bytes_stream();
-                    let mut buf = String::new();
+                    let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
                     let mut cur_event = String::new();
 
                     while let Some(chunk_res) = stream.next().await {
@@ -89,10 +96,13 @@ pub fn spawn_pc_bridge(
                         let Ok(bytes) = chunk_res else {
                             break;
                         };
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(pos) = buf.find('\n') {
-                            let line = buf[..pos].trim_end_matches('\r').to_string();
-                            buf.drain(..=pos);
+                        raw_buf.extend_from_slice(&bytes);
+                        while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                            let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+                            while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
+                                line_bytes.pop();
+                            }
+                            let line = String::from_utf8_lossy(&line_bytes);
                             if line.is_empty() {
                                 cur_event.clear();
                                 continue;
@@ -104,7 +114,7 @@ pub fn spawn_pc_bridge(
                                     if let Ok(job) = serde_json::from_str::<PcJob>(data.trim()) {
                                         let http_c = http.clone();
                                         let base_c = base.clone();
-                                        let token_c = cfg.auth_token.clone();
+                                        let token_c = token.clone();
                                         tokio::spawn(async move {
                                             let jid = job.job_id.clone();
                                             let res_val = tokio::task::spawn_blocking(move || {
@@ -117,10 +127,10 @@ pub fn spawn_pc_bridge(
 
                                             let post_url = format!("{base_c}/api/pc/result/{jid}");
                                             let mut p = http_c.post(&post_url).json(&res_val);
-                                            if !token_c.trim().is_empty() {
+                                            if !token_c.is_empty() {
                                                 p = p.header(
                                                     "Authorization",
-                                                    format!("Bearer {}", token_c.trim()),
+                                                    format!("Bearer {token_c}"),
                                                 );
                                             }
                                             let _ = p.send().await;
@@ -137,7 +147,8 @@ pub fn spawn_pc_bridge(
                 }
             }
 
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(15);
         }
     });
 }
@@ -204,44 +215,61 @@ fn run_powershell(args: &Value) -> Value {
         Err(e) => return json!({"ok": false, "error": format!("无法启动 PowerShell: {e}")}),
     };
 
+    // Drain stdout & stderr concurrently on reader threads so >4KB Windows pipes NEVER deadlock!
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(p) = stdout_pipe {
+            let _ = p.take(512 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(p) = stderr_pipe {
+            let _ = p.take(128 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let start = std::time::Instant::now();
     let deadline = Duration::from_secs(timeout_s);
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if start.elapsed() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     return json!({"ok": false, "error": format!("命令超时（>{timeout_s}s）")});
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(35));
             }
             Err(e) => {
                 let _ = child.kill();
                 return json!({"ok": false, "error": format!("等待进程失败: {e}")});
             }
         }
-    }
+    };
 
-    match child.wait_with_output() {
-        Ok(out) => {
-            let code = out.status.code().unwrap_or(-1);
-            let stdout_raw = String::from_utf8_lossy(&out.stdout);
-            let stderr_raw = String::from_utf8_lossy(&out.stderr);
-            let (stdout, out_trunc) = truncate_chars(&stdout_raw, 24_000);
-            let (stderr, _) = truncate_chars(&stderr_raw, 8_000);
-            json!({
-                "ok": code == 0,
-                "returncode": code,
-                "stdout": stdout,
-                "stderr": stderr,
-                "truncated": out_trunc,
-                "hostname": local_hostname(),
-            })
-        }
-        Err(e) => json!({"ok": false, "error": format!("读取命令输出失败: {e}")}),
-    }
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    let code = status.code().unwrap_or(-1);
+    let stdout_raw = String::from_utf8_lossy(&out_bytes);
+    let stderr_raw = String::from_utf8_lossy(&err_bytes);
+    let (stdout, out_trunc) = truncate_chars(&stdout_raw, 24_000);
+    let (stderr, _) = truncate_chars(&stderr_raw, 8_000);
+    json!({
+        "ok": code == 0,
+        "returncode": code,
+        "stdout": stdout,
+        "stderr": stderr,
+        "truncated": out_trunc,
+        "hostname": local_hostname(),
+    })
 }
 
 #[cfg(not(windows))]
@@ -259,11 +287,20 @@ fn read_local_file(args: &Value) -> Value {
         .and_then(|v| v.as_u64())
         .unwrap_or(24_000)
         .clamp(256, 120_000) as usize;
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let size = bytes.len();
+    use std::io::Read;
+    match std::fs::File::open(path) {
+        Ok(f) => {
+            let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let byte_cap = (max_chars.saturating_mul(4) + 1024) as u64;
+            let mut bytes = Vec::new();
+            if let Err(e) = f.take(byte_cap).read_to_end(&mut bytes) {
+                return json!({"ok": false, "path": path, "error": format!("读取文件失败: {e}")});
+            }
             let decoded = String::from_utf8_lossy(&bytes);
-            let (content, truncated) = truncate_chars(&decoded, max_chars);
+            let (content, mut truncated) = truncate_chars(&decoded, max_chars);
+            if size > byte_cap {
+                truncated = true;
+            }
             json!({
                 "ok": true,
                 "path": path,
@@ -344,22 +381,12 @@ fn list_local_dir(args: &Value) -> Value {
 
 #[cfg(windows)]
 fn open_local_target(args: &Value) -> Value {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("").trim();
     if target.is_empty() {
         return json!({"ok": false, "error": "target 不能为空"});
     }
-    match Command::new("cmd")
-        .args(["/C", "start", "", target])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-    {
-        Ok(_) => json!({"ok": true, "opened": target}),
-        Err(e) => json!({"ok": false, "error": format!("打开失败: {e}")}),
-    }
+    crate::platform::open_url_native(target);
+    json!({"ok": true, "opened": target})
 }
 
 #[cfg(not(windows))]

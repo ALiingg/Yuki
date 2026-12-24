@@ -2,23 +2,26 @@ package com.mygrok.app.ui.components
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.ClickableText
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
@@ -36,13 +39,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -69,11 +75,15 @@ private sealed interface MdBlock {
 @Composable
 fun MarkdownText(
     markdown: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    serverBaseUrl: String = ""
 ) {
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+    val openLink: (String) -> Unit = remember(context, serverBaseUrl) {
+        { url -> openUrlSafe(context, url, serverBaseUrl) }
+    }
 
     Column(
         modifier = modifier,
@@ -126,7 +136,7 @@ fun MarkdownText(
                             fontWeight = FontWeight.Bold,
                             lineHeight = (fontSize.value + 7f).sp
                         ),
-                        onOpenUrl = { openUrlSafe(context, it) }
+                        onOpenUrl = openLink
                     )
                 }
 
@@ -150,7 +160,7 @@ fun MarkdownText(
                                 lineHeight = 23.sp
                             ),
                             modifier = Modifier.weight(1f),
-                            onOpenUrl = { openUrlSafe(context, it) }
+                            onOpenUrl = openLink
                         )
                     }
                 }
@@ -175,7 +185,7 @@ fun MarkdownText(
                                 lineHeight = 23.sp
                             ),
                             modifier = Modifier.weight(1f),
-                            onOpenUrl = { openUrlSafe(context, it) }
+                            onOpenUrl = openLink
                         )
                     }
                 }
@@ -184,6 +194,7 @@ fun MarkdownText(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .height(IntrinsicSize.Min)
                             .clip(RoundedCornerShape(8.dp))
                             .background(GrokSurfaceElevated.copy(alpha = 0.7f))
                             .padding(horizontal = 10.dp, vertical = 8.dp)
@@ -191,7 +202,7 @@ fun MarkdownText(
                         Box(
                             modifier = Modifier
                                 .width(3.dp)
-                                .height(20.dp)
+                                .fillMaxHeight()
                                 .clip(RoundedCornerShape(2.dp))
                                 .background(GrokAccent)
                         )
@@ -204,7 +215,7 @@ fun MarkdownText(
                                 lineHeight = 21.sp
                             ),
                             modifier = Modifier.weight(1f),
-                            onOpenUrl = { openUrlSafe(context, it) }
+                            onOpenUrl = openLink
                         )
                     }
                 }
@@ -233,7 +244,10 @@ fun MarkdownText(
                                     fontFamily = FontFamily.Monospace
                                 )
                                 IconButton(
-                                    onClick = { clipboard.setText(AnnotatedString(block.code)) },
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(block.code))
+                                        Toast.makeText(context, "已复制代码", Toast.LENGTH_SHORT).show()
+                                    },
                                     modifier = Modifier.size(24.dp)
                                 ) {
                                     Icon(
@@ -278,7 +292,7 @@ fun MarkdownText(
                                     .padding(vertical = 8.dp, horizontal = 6.dp)
                             ) {
                                 block.headers.forEach { header ->
-                                    Box(modifier = Modifier.width(120.dp).padding(horizontal = 6.dp)) {
+                                    Box(modifier = Modifier.widthIn(min = 96.dp, max = 220.dp).padding(horizontal = 6.dp)) {
                                         InlineMarkdownText(
                                             text = header,
                                             style = TextStyle(
@@ -287,7 +301,7 @@ fun MarkdownText(
                                                 fontWeight = FontWeight.Bold,
                                                 lineHeight = 18.sp
                                             ),
-                                            onOpenUrl = { openUrlSafe(context, it) }
+                                            onOpenUrl = openLink
                                         )
                                     }
                                 }
@@ -304,7 +318,7 @@ fun MarkdownText(
                                 ) {
                                     block.headers.indices.forEach { cIdx ->
                                         val cell = row.getOrElse(cIdx) { "" }
-                                        Box(modifier = Modifier.width(120.dp).padding(horizontal = 6.dp)) {
+                                        Box(modifier = Modifier.widthIn(min = 96.dp, max = 220.dp).padding(horizontal = 6.dp)) {
                                             InlineMarkdownText(
                                                 text = cell,
                                                 style = TextStyle(
@@ -312,7 +326,7 @@ fun MarkdownText(
                                                     fontSize = 13.sp,
                                                     lineHeight = 19.sp
                                                 ),
-                                                onOpenUrl = { openUrlSafe(context, it) }
+                                                onOpenUrl = openLink
                                             )
                                         }
                                     }
@@ -337,7 +351,7 @@ fun MarkdownText(
                             fontSize = 15.sp,
                             lineHeight = 23.sp
                         ),
-                        onOpenUrl = { openUrlSafe(context, it) }
+                        onOpenUrl = openLink
                     )
                 }
             }
@@ -345,7 +359,6 @@ fun MarkdownText(
     }
 }
 
-@Suppress("DEPRECATION")
 @Composable
 private fun InlineMarkdownText(
     text: String,
@@ -353,38 +366,35 @@ private fun InlineMarkdownText(
     modifier: Modifier = Modifier,
     onOpenUrl: (String) -> Unit
 ) {
-    val annotated = remember(text) { parseInlineMarkdown(text) }
-    val hasLinks = remember(annotated) { annotated.getStringAnnotations("URL", 0, annotated.length).isNotEmpty() }
-    if (hasLinks) {
-        ClickableText(
-            text = annotated,
-            style = style,
-            modifier = modifier,
-            onClick = { offset ->
-                annotated.getStringAnnotations("URL", offset, offset)
-                    .firstOrNull()
-                    ?.let { onOpenUrl(it.item) }
-            }
-        )
-    } else {
-        Text(
-            text = annotated,
-            style = style,
-            modifier = modifier
-        )
-    }
+    val annotated = remember(text, onOpenUrl) { parseInlineMarkdown(text, onOpenUrl) }
+    Text(
+        text = annotated,
+        style = style,
+        modifier = modifier
+    )
 }
 
-private fun openUrlSafe(context: android.content.Context, url: String) {
-    runCatching {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+private fun openUrlSafe(context: android.content.Context, rawUrl: String, serverBaseUrl: String) {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return
+    val resolved = if (trimmed.startsWith("/") && serverBaseUrl.isNotBlank()) {
+        serverBaseUrl.trimEnd('/') + trimmed
+    } else {
+        trimmed
+    }
+    val opened = runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(resolved))
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(intent)
+        true
+    }.getOrDefault(false)
+    if (!opened) {
+        Toast.makeText(context, "无法打开链接：$resolved", Toast.LENGTH_SHORT).show()
     }
 }
 
 private val numberedRegex = Regex("""^(\d+)[.)]\s+(.*)$""")
-private val headingRegex = Regex("""^(#{1,4})\s+(.*)$""")
+private val headingRegex = Regex("""^(#{1,6})\s+(.*)$""")
 private val subagentHeaderRegex = Regex("""^【后台子智能体已完成\s*[·:：]\s*(.+)】$""")
 
 private fun isMdTableRow(line: String): Boolean {
@@ -526,14 +536,26 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
 }
 
 private val inlineTokenRegex = Regex(
-    """(\[([^\]]+)\]\((https?://[^)\s]+)\)|\*\*(.+?)\*\*|`([^`]+?)`|~~([^~]+?)~~|\*([^*\n]+?)\*|(https?://[^\s<>"'，。；：、）】》]+))"""
+    """(\[([^\]]+)\]\(((?:https?://|/)[^\s()]*(?:\([^()\s]*\)[^\s()]*)*)\)|\*\*(.+?)\*\*|`([^`]+?)`|~~([^~]+?)~~|\*([^*\n]+?)\*|(https?://[^\s<>"'，。；：、）】》]+))"""
 )
 
-private fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
-    appendInlineMarkdown(text, 0)
+private val mdLinkStyles = TextLinkStyles(
+    style = SpanStyle(
+        color = GrokAccent,
+        textDecoration = TextDecoration.Underline,
+        fontWeight = FontWeight.Medium
+    )
+)
+
+private fun parseInlineMarkdown(text: String, onOpenUrl: (String) -> Unit): AnnotatedString = buildAnnotatedString {
+    appendInlineMarkdown(text, 0, onOpenUrl)
 }
 
-private fun AnnotatedString.Builder.appendInlineMarkdown(text: String, depth: Int) {
+private fun AnnotatedString.Builder.appendInlineMarkdown(
+    text: String,
+    depth: Int,
+    onOpenUrl: (String) -> Unit
+) {
     if (depth >= 4) {
         append(text)
         return
@@ -553,21 +575,19 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(text: String, depth: In
 
         when {
             linkLabel != null && linkUrl != null -> {
-                pushStringAnnotation(tag = "URL", annotation = linkUrl)
-                withStyle(
-                    SpanStyle(
-                        color = GrokAccent,
-                        textDecoration = TextDecoration.Underline,
-                        fontWeight = FontWeight.Medium
+                withLink(
+                    LinkAnnotation.Clickable(
+                        tag = "URL",
+                        styles = mdLinkStyles,
+                        linkInteractionListener = { onOpenUrl(linkUrl) }
                     )
                 ) {
-                    appendInlineMarkdown(linkLabel, depth + 1)
+                    appendInlineMarkdown(linkLabel, depth + 1, onOpenUrl)
                 }
-                pop()
             }
             bold != null -> {
                 withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = Color.White)) {
-                    appendInlineMarkdown(bold, depth + 1)
+                    appendInlineMarkdown(bold, depth + 1, onOpenUrl)
                 }
             }
             code != null -> {
@@ -589,23 +609,21 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(text: String, depth: In
             }
             italic != null -> {
                 withStyle(SpanStyle(fontStyle = FontStyle.Italic, color = Color(0xFFE5E7EB))) {
-                    appendInlineMarkdown(italic, depth + 1)
+                    appendInlineMarkdown(italic, depth + 1, onOpenUrl)
                 }
             }
             bareUrl != null -> {
                 val cleanUrl = bareUrl.trimEnd('.', ',', ';', ':', '!', '?')
                 val trailing = bareUrl.substring(cleanUrl.length)
-                pushStringAnnotation(tag = "URL", annotation = cleanUrl)
-                withStyle(
-                    SpanStyle(
-                        color = GrokAccent,
-                        textDecoration = TextDecoration.Underline,
-                        fontWeight = FontWeight.Medium
+                withLink(
+                    LinkAnnotation.Clickable(
+                        tag = "URL",
+                        styles = mdLinkStyles,
+                        linkInteractionListener = { onOpenUrl(cleanUrl) }
                     )
                 ) {
                     append(cleanUrl)
                 }
-                pop()
                 if (trailing.isNotEmpty()) append(trailing)
             }
             else -> append(match.value)

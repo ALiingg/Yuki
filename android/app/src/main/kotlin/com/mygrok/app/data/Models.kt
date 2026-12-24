@@ -106,7 +106,11 @@ data class AppSettings(
 )
 
 sealed interface StreamEvent {
-    data class Meta(val conversationId: String, val persona: String) : StreamEvent
+    data class Meta(
+        val conversationId: String,
+        val persona: String,
+        val messageId: String = ""
+    ) : StreamEvent
     data class Status(val text: String) : StreamEvent
     data class Delta(val text: String) : StreamEvent
     data class Image(val url: String, val prompt: String) : StreamEvent

@@ -45,7 +45,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,6 +59,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,7 +84,7 @@ import kotlin.math.sin
 @Composable
 fun YukiBreathingOrb(modifier: Modifier = Modifier) {
     val infinite = rememberInfiniteTransition(label = "yuki_orb")
-    val pulse by infinite.animateFloat(
+    val pulseState = infinite.animateFloat(
         initialValue = 0.88f,
         targetValue = 1.12f,
         animationSpec = infiniteRepeatable(
@@ -90,7 +93,7 @@ fun YukiBreathingOrb(modifier: Modifier = Modifier) {
         ),
         label = "pulse"
     )
-    val rotation by infinite.animateFloat(
+    val rotationState = infinite.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
@@ -102,6 +105,8 @@ fun YukiBreathingOrb(modifier: Modifier = Modifier) {
 
     Box(modifier = modifier.size(116.dp), contentAlignment = Alignment.Center) {
         Canvas(modifier = Modifier.fillMaxSize()) {
+            val pulse = pulseState.value
+            val rotation = rotationState.value
             val center = Offset(size.width / 2f, size.height / 2f)
             drawCircle(
                 brush = Brush.radialGradient(
@@ -153,55 +158,39 @@ fun SnowflakeThinkingIcon(
     thinking: Boolean = true,
     tint: Color = GrokAccent
 ) {
-    val angle = if (thinking) {
+    // Merge all 3 animations into ONE InfiniteTransition and read State.value ONLY inside Canvas (draw-phase, 0 recompositions)
+    val progressState: State<Float>?
+    val pulseState: State<Float>?
+    if (thinking) {
         val infinite = rememberInfiniteTransition(label = "snow_think")
-        val progress by infinite.animateFloat(
+        progressState = infinite.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
                 animation = tween(1800, easing = LinearEasing),
                 repeatMode = RepeatMode.Restart
             ),
-            label = "snow_angle"
+            label = "snow_progress"
         )
-        progress * 60f
-    } else {
-        0f
-    }
-
-    val orbitAngle = if (thinking) {
-        val infinite = rememberInfiniteTransition(label = "snow_orbit")
-        val a by infinite.animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(1800, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "orbit_val"
-        )
-        a
-    } else {
-        0f
-    }
-
-    val pulse = if (thinking) {
-        val infinite = rememberInfiniteTransition(label = "snow_pulse")
-        val p by infinite.animateFloat(
+        pulseState = infinite.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
                 animation = tween(900, easing = FastOutSlowInEasing),
                 repeatMode = RepeatMode.Reverse
             ),
-            label = "pulse_val"
+            label = "snow_pulse"
         )
-        p
     } else {
-        0f
+        progressState = null
+        pulseState = null
     }
 
     Canvas(modifier = Modifier.size(size)) {
+        val progress = progressState?.value ?: 0f
+        val angle = progress * 60f
+        val orbitAngle = progress * 360f
+        val pulse = pulseState?.value ?: 0f
         val cx = this.size.width / 2f
         val cy = this.size.height / 2f
         val rFull = this.size.minDimension / 2f
@@ -348,7 +337,7 @@ fun SubagentLiveIsland(
             val latest = runningTasks.firstOrNull()
             if (latest != null) {
                 val infinite = rememberInfiniteTransition(label = "island")
-                val pulse by infinite.animateFloat(
+                val pulseState = infinite.animateFloat(
                     initialValue = 0.4f,
                     targetValue = 1f,
                     animationSpec = infiniteRepeatable(
@@ -378,8 +367,9 @@ fun SubagentLiveIsland(
                         Box(
                             modifier = Modifier
                                 .size(9.dp)
+                                .graphicsLayer { alpha = pulseState.value }
                                 .clip(CircleShape)
-                                .background(GrokAccent.copy(alpha = pulse))
+                                .background(GrokAccent)
                         )
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
@@ -465,7 +455,7 @@ fun GrokVoiceLivePanel(
         enter = expandVertically(spring(dampingRatio = Spring.DampingRatioMediumBouncy)) + fadeIn(),
         exit = shrinkVertically() + fadeOut()
     ) {
-        val smoothRms by animateFloatAsState(
+        val smoothRmsState = animateFloatAsState(
             targetValue = if (voiceState.isSpeaking) 0.45f else voiceState.rmsLevel,
             animationSpec = spring(
                 dampingRatio = Spring.DampingRatioLowBouncy,
@@ -474,7 +464,7 @@ fun GrokVoiceLivePanel(
             label = "rms"
         )
         val infinite = rememberInfiniteTransition(label = "wave")
-        val wavePhase by infinite.animateFloat(
+        val wavePhaseState = infinite.animateFloat(
             initialValue = 0f,
             targetValue = (2 * PI).toFloat(),
             animationSpec = infiniteRepeatable(
@@ -536,6 +526,8 @@ fun GrokVoiceLivePanel(
                         .height(54.dp)
                         .clickable { onInterrupt() }
                 ) {
+                    val smoothRms = smoothRmsState.value
+                    val wavePhase = wavePhaseState.value
                     val barCount = 27
                     val centerIdx = barCount / 2f
                     val gap = size.width / (barCount + 2)

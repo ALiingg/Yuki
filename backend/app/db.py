@@ -802,7 +802,7 @@ class Database:
             "created_at": now,
         }
 
-    def list_messages(self, conversation_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    def list_messages(self, conversation_id: str, limit: int = 80) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
                 """
@@ -822,6 +822,38 @@ class Database:
                 d["tool_events"] = json.loads(d["tool_events"]) if d["tool_events"] else []
                 result.append(d)
             return result
+
+    def migrate_inline_base64_images(self, workspace_mgr: Any) -> int:
+        """One-time safe migration: extract legacy inline `data:image/...;base64,...` strings
+        from `messages.image_url` to `/app/workspace/uploads/` so message fetches stay fast & small."""
+        import base64 as _b64
+
+        migrated = 0
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, image_url FROM messages WHERE image_url LIKE 'data:image/%'"
+            ).fetchall()
+            for r in rows:
+                raw_url = str(r["image_url"] or "")
+                if ";base64," not in raw_url:
+                    continue
+                try:
+                    header, b64_data = raw_url.split(";base64,", 1)
+                    ext = "png" if "png" in header else ("webp" if "webp" in header else "jpg")
+                    raw_bytes = _b64.b64decode(b64_data.strip())
+                    if not raw_bytes:
+                        continue
+                    info = workspace_mgr.save_upload(f"hist_{r['id'][:10]}.{ext}", raw_bytes)
+                    new_url = str(info.get("url") or "")
+                    if new_url:
+                        conn.execute(
+                            "UPDATE messages SET image_url = ? WHERE id = ?",
+                            (new_url, r["id"]),
+                        )
+                        migrated += 1
+                except Exception:
+                    continue
+        return migrated
 
     # --- Memories (Upgraded: title, tags, importance, pinned, source) ---
 

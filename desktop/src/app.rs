@@ -81,6 +81,12 @@ pub struct YukiDesktopApp {
     pub conversations: Vec<ConversationItem>,
     pub current_conv_id: Option<String>,
     pub messages: Vec<MessageItem>,
+    pub per_conv_messages: HashMap<String, Vec<MessageItem>>,
+    pub msg_fetch_seq: u64,
+    pub mem_search_seq: u64,
+    pub conv_refresh_inflight: bool,
+    pub md_cache: std::cell::RefCell<HashMap<String, (usize, Option<String>, SharedString)>>,
+    pub plain_cache: std::cell::RefCell<HashMap<String, (usize, SharedString)>>,
     pub active_streams: HashMap<String, ActiveStream>,
     pub active_takeovers: HashMap<String, ActiveTakeover>,
     pub stream_gen_seq: u64,
@@ -90,12 +96,13 @@ pub struct YukiDesktopApp {
     pub attached_image: Option<EncodedImage>,
     pub attached_preview: Option<Arc<gpui_kit::Image>>,
     pub attached_files: Vec<UploadedFileItem>,
-    pub uploading_file: bool,
+    pub uploading_count: usize,
     pub expanded_traces: HashSet<String>,
     pub collapsed_live_traces: HashSet<String>,
     pub task_started_at: HashMap<String, std::time::Instant>,
     pub image_cache: HashMap<String, Arc<gpui_kit::Image>>,
     pub image_loading: HashSet<String>,
+    pub shared_config: Arc<std::sync::RwLock<DesktopConfig>>,
 
     // Bot roster create form & delete confirmation
     pub show_new_bot_form: bool,
@@ -162,8 +169,7 @@ impl YukiDesktopApp {
             }
         });
 
-        // Intercept Ctrl+V BEFORE Textarea's Paste keybinding so copied Explorer files,
-        // local file paths, and screenshots upload directly instead of pasting path text.
+        // Intercept Ctrl+V ONLY when chat_input itself is focused (never hijack new-bot dialog or other inputs!)
         let weak_self = cx.entity().downgrade();
         let keystroke_sub = cx.intercept_keystrokes(move |ev, window, cx| {
             let ks = &ev.keystroke;
@@ -174,7 +180,10 @@ impl YukiDesktopApp {
             {
                 let handled = weak_self
                     .update(cx, |this, cx| {
-                        this.active_page == NavPage::Chat && this.paste_clipboard_smart(cx)
+                        this.active_page == NavPage::Chat
+                            && !this.show_new_bot_form
+                            && this.chat_input.focus_handle(cx).is_focused(window)
+                            && this.paste_clipboard_smart(cx)
                     })
                     .unwrap_or(false);
                 if handled {
@@ -231,11 +240,12 @@ impl YukiDesktopApp {
                 .placeholder("默认模型名")
         });
 
+        let shared_config = Arc::new(std::sync::RwLock::new(config.clone()));
         let pc_bridge_enabled_flag = Arc::new(AtomicBool::new(config.pc_bridge_enabled));
         let pc_bridge_connected_flag = Arc::new(AtomicBool::new(false));
         crate::pc_bridge::spawn_pc_bridge(
             rt.clone(),
-            config.clone(),
+            shared_config.clone(),
             pc_bridge_enabled_flag.clone(),
             pc_bridge_connected_flag.clone(),
         );
@@ -292,6 +302,12 @@ impl YukiDesktopApp {
             conversations: Vec::new(),
             current_conv_id: None,
             messages: Vec::new(),
+            per_conv_messages: HashMap::new(),
+            msg_fetch_seq: 0,
+            mem_search_seq: 0,
+            conv_refresh_inflight: false,
+            md_cache: std::cell::RefCell::new(HashMap::new()),
+            plain_cache: std::cell::RefCell::new(HashMap::new()),
             active_streams: HashMap::new(),
             active_takeovers: HashMap::new(),
             stream_gen_seq: 0,
@@ -301,12 +317,13 @@ impl YukiDesktopApp {
             attached_image: None,
             attached_preview: None,
             attached_files: Vec::new(),
-            uploading_file: false,
+            uploading_count: 0,
             expanded_traces: HashSet::new(),
             collapsed_live_traces: HashSet::new(),
             task_started_at: HashMap::new(),
             image_cache: HashMap::new(),
             image_loading: HashSet::new(),
+            shared_config,
             show_new_bot_form: false,
             pending_delete_bot: None,
             new_bot_name_input,
@@ -371,6 +388,7 @@ impl YukiDesktopApp {
                                 app.trigger_proactive_now(cx);
                             }
                             PlatformEvent::QuitApp => {
+                                crate::platform::cleanup_tray();
                                 cx.quit();
                                 return false;
                             }
@@ -405,18 +423,36 @@ impl YukiDesktopApp {
     }
 
     pub fn paste_clipboard_image(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(enc) = read_clipboard_image() {
-            let preview = Arc::new(gpui_kit::Image::from_bytes(
-                ImageFormat::Png,
-                enc.png_preview.clone(),
-            ));
-            let label = enc.label.clone();
-            self.attached_image = Some(enc);
-            self.attached_preview = Some(preview);
-            self.set_banner(format!("已粘贴图片：{label}"), false, cx);
-            return true;
+        // Quick check: if clipboard has text, let Textarea handle normal text paste synchronously
+        if cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(|t| !t.is_empty())
+            .unwrap_or(false)
+        {
+            return false;
         }
-        false
+        // Offload potentially slow 4K screenshot decode/resize/encode off the UI thread
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(read_clipboard_image());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(enc)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    let preview = Arc::new(gpui_kit::Image::from_bytes(
+                        ImageFormat::Png,
+                        enc.png_preview.clone(),
+                    ));
+                    let label = enc.label.clone();
+                    app.attached_image = Some(enc);
+                    app.attached_preview = Some(preview);
+                    app.set_banner(format!("已粘贴图片：{label}"), false, cx);
+                });
+            }
+        })
+        .detach();
+        true
     }
 
     pub fn paste_clipboard_smart(&mut self, cx: &mut Context<Self>) -> bool {
@@ -499,7 +535,7 @@ impl YukiDesktopApp {
             return;
         }
 
-        self.uploading_file = true;
+        self.uploading_count = self.uploading_count.saturating_add(1);
         cx.notify();
         let client = self.client.clone();
         let cfg = self.config.clone();
@@ -512,7 +548,7 @@ impl YukiDesktopApp {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
-                    app.uploading_file = false;
+                    app.uploading_count = app.uploading_count.saturating_sub(1);
                     match res {
                         Ok(item) => {
                             let name = item.filename.clone();
@@ -544,50 +580,53 @@ impl YukiDesktopApp {
     }
 
     pub fn ensure_message_images_loaded(&mut self, cx: &mut Context<Self>) {
-        let urls: Vec<String> = self
-            .messages
+        // Only load images for visible messages & bound image_cache to 50 entries
+        if self.image_cache.len() > 50 {
+            let keep_keys: HashSet<String> = self
+                .messages
+                .iter()
+                .rev()
+                .take(self.visible_msg_limit.max(24))
+                .filter_map(|m| m.image_url.clone())
+                .collect();
+            self.image_cache.retain(|k, _| keep_keys.contains(k));
+        }
+
+        let start_idx = self.messages.len().saturating_sub(self.visible_msg_limit.max(20));
+        let urls: Vec<String> = self.messages[start_idx..]
             .iter()
             .filter_map(|m| m.image_url.clone())
             .filter(|u| !u.is_empty() && !self.image_cache.contains_key(u) && !self.image_loading.contains(u))
             .collect();
 
+        let base_url = self.config.server_url.trim_end_matches('/').to_string();
         for url in urls {
             self.image_loading.insert(url.clone());
-            if let Some(rest) = url.strip_prefix("data:") {
-                if let Some((meta, b64)) = rest.split_once(";base64,") {
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-                        let fmt = if meta.contains("png") {
-                            ImageFormat::Png
-                        } else if meta.contains("webp") {
-                            ImageFormat::Webp
-                        } else {
-                            ImageFormat::Jpeg
-                        };
-                        self.image_cache
-                            .insert(url.clone(), Arc::new(gpui_kit::Image::from_bytes(fmt, bytes)));
-                    }
-                }
-                self.image_loading.remove(&url);
-                continue;
-            }
-
-            if url.starts_with("http://") || url.starts_with("https://") {
-                let client = self.client.clone();
-                let rt = self.rt.clone();
+            if url.starts_with("data:") {
                 let url_c = url.clone();
+                let rt = self.rt.clone();
                 let (tx, rx) = async_channel::bounded(1);
-                rt.spawn(async move {
-                    let _ = tx.send(client.fetch_image_bytes(&url_c).await).await;
+                rt.spawn_blocking(move || {
+                    let parsed = url_c
+                        .strip_prefix("data:")
+                        .and_then(|rest| rest.split_once(";base64,"))
+                        .and_then(|(meta, b64)| {
+                            let bytes = base64::engine::general_purpose::STANDARD
+                                .decode(b64.trim())
+                                .ok()?;
+                            let fmt = if meta.contains("png") {
+                                ImageFormat::Png
+                            } else if meta.contains("webp") {
+                                ImageFormat::Webp
+                            } else {
+                                ImageFormat::Jpeg
+                            };
+                            Some((fmt, bytes))
+                        });
+                    let _ = tx.send_blocking(parsed);
                 });
                 cx.spawn(async move |this, cx| {
-                    if let Ok(Ok(bytes)) = rx.recv().await {
-                        let fmt = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-                            ImageFormat::Png
-                        } else if bytes.starts_with(b"RIFF") {
-                            ImageFormat::Webp
-                        } else {
-                            ImageFormat::Jpeg
-                        };
+                    if let Ok(Some((fmt, bytes))) = rx.recv().await {
                         let arc = Arc::new(gpui_kit::Image::from_bytes(fmt, bytes));
                         let _ = this.update(cx, |app, cx| {
                             app.image_loading.remove(&url);
@@ -601,10 +640,80 @@ impl YukiDesktopApp {
                     }
                 })
                 .detach();
+                continue;
+            }
+
+            let resolved = if url.starts_with("http://") || url.starts_with("https://") {
+                url.clone()
+            } else if url.starts_with('/') && !base_url.is_empty() {
+                format!("{base_url}{url}")
             } else {
                 self.image_loading.remove(&url);
+                continue;
+            };
+
+            let client = self.client.clone();
+            let rt = self.rt.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            rt.spawn(async move {
+                let _ = tx.send(client.fetch_image_bytes(&resolved).await).await;
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(bytes)) = rx.recv().await {
+                    let fmt = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+                        ImageFormat::Png
+                    } else if bytes.starts_with(b"RIFF") {
+                        ImageFormat::Webp
+                    } else {
+                        ImageFormat::Jpeg
+                    };
+                    let arc = Arc::new(gpui_kit::Image::from_bytes(fmt, bytes));
+                    let _ = this.update(cx, |app, cx| {
+                        app.image_loading.remove(&url);
+                        app.image_cache.insert(url, arc);
+                        cx.notify();
+                    });
+                } else {
+                    let _ = this.update(cx, |app, _| {
+                        app.image_loading.remove(&url);
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Cached Markdown `(subagent_title, SharedString)` lookup so GPUI's `TextView` hits its
+    /// O(1) pointer fast-path on unchanged historical messages instead of re-allocating every frame!
+    pub fn cached_markdown_parts(&self, key: &str, raw: &str) -> (Option<String>, SharedString) {
+        let mut cache = self.md_cache.borrow_mut();
+        if let Some((len, title, ss)) = cache.get(key) {
+            if *len == raw.len() {
+                return (title.clone(), ss.clone());
             }
         }
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        let (title, body) = crate::markdown::extract_subagent_header(raw);
+        let ss = SharedString::from(body.to_string());
+        cache.insert(key.to_string(), (raw.len(), title.clone(), ss.clone()));
+        (title, ss)
+    }
+
+    pub fn cached_plain_html(&self, key: &str, raw: &str) -> SharedString {
+        let mut cache = self.plain_cache.borrow_mut();
+        if let Some((len, ss)) = cache.get(key) {
+            if *len == raw.len() {
+                return ss.clone();
+            }
+        }
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        let ss = crate::markdown::escape_plain_to_html(raw);
+        cache.insert(key.to_string(), (raw.len(), ss.clone()));
+        ss
     }
 
     pub fn palette(&self) -> ArgusPalette {
@@ -700,6 +809,27 @@ impl YukiDesktopApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(turns)) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
+                    let server_cids: HashSet<String> = turns
+                        .iter()
+                        .filter(|t| !t.conversation_id.is_empty() && !t.message_id.is_empty())
+                        .map(|t| t.conversation_id.clone())
+                        .collect();
+
+                    // Prune finished takeovers that completed while disconnected!
+                    let finished: Vec<String> = app
+                        .active_takeovers
+                        .keys()
+                        .filter(|cid| !server_cids.contains(*cid))
+                        .cloned()
+                        .collect();
+                    let mut need_reload_current = false;
+                    for cid in finished {
+                        app.active_takeovers.remove(&cid);
+                        if app.current_conv_id.as_deref() == Some(cid.as_str()) {
+                            need_reload_current = true;
+                        }
+                    }
+
                     for t in turns {
                         if t.conversation_id.is_empty() || t.message_id.is_empty() {
                             continue;
@@ -724,8 +854,10 @@ impl YukiDesktopApp {
                             },
                         );
                         if app.current_conv_id.as_deref() == Some(t.conversation_id.as_str()) {
-                            if let Some(existing) =
-                                app.messages.iter_mut().find(|m| m.id == msg.id)
+                            if let Some(existing) = app
+                                .messages
+                                .iter_mut()
+                                .find(|m| m.id == msg.id || (m.role == "assistant" && m.id.starts_with("a-")))
                             {
                                 *existing = msg;
                             } else {
@@ -733,6 +865,9 @@ impl YukiDesktopApp {
                             }
                             app.scroll_chat_to_bottom(false);
                         }
+                    }
+                    if need_reload_current {
+                        app.reload_current_messages(cx);
                     }
                     cx.notify();
                 });
@@ -781,15 +916,22 @@ impl YukiDesktopApp {
 
     fn start_bg_event_loop(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
-        let cfg = self.config.clone();
+        let shared_cfg = self.shared_config.clone();
         let rt = self.rt.clone();
         let (tx, rx) = async_channel::unbounded::<BgEvent>();
         rt.spawn(async move {
+            let mut backoff_secs: u64 = 1;
             loop {
-                client.subscribe_events(&cfg, tx.clone()).await;
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                let cfg = shared_cfg.read().map(|g| g.clone()).unwrap_or_default();
+                let connected_once = client.subscribe_events(&cfg, tx.clone()).await;
+                if connected_once {
+                    backoff_secs = 1;
+                }
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(15);
             }
         });
+        let mut had_connected_before = false;
         cx.spawn(async move |this, cx| {
             let mut batch: Vec<BgEvent> = Vec::with_capacity(32);
             while let Ok(first_ev) = rx.recv().await {
@@ -806,6 +948,20 @@ impl YukiDesktopApp {
                         let mut need_scroll = false;
                         for ev in batch.drain(..) {
                             match ev {
+                                BgEvent::Connected => {
+                                    app.online = true;
+                                    if had_connected_before {
+                                        // Reconcile any missed messages/turns/subagent tasks after restart, sleep, or Wi-Fi drop
+                                        app.sync_active_turns(cx);
+                                        app.refresh_tasks(cx);
+                                        app.refresh_conversations(cx);
+                                        app.reload_current_messages(cx);
+                                    }
+                                    had_connected_before = true;
+                                }
+                                BgEvent::Disconnected => {
+                                    app.online = false;
+                                }
                                 BgEvent::TaskCreated(t) | BgEvent::TaskUpdate(t) => {
                                     let t_sid = t.session_id.clone();
                                     app.upsert_task(t);
@@ -894,10 +1050,23 @@ impl YukiDesktopApp {
                                     if app.active_streams.contains_key(&conversation_id) {
                                         continue;
                                     }
-                                    if let Some(tk) = app.active_takeovers.get_mut(&conversation_id) {
-                                        tk.live_status = None;
-                                        tk.assistant_msg.content.push_str(&delta);
-                                    }
+                                    let entry = app
+                                        .active_takeovers
+                                        .entry(conversation_id.clone())
+                                        .or_insert_with(|| ActiveTakeover {
+                                            assistant_msg: MessageItem {
+                                                id: message_id.clone(),
+                                                conversation_id: conversation_id.clone(),
+                                                role: "assistant".into(),
+                                                content: String::new(),
+                                                image_url: None,
+                                                tool_events: Vec::new(),
+                                            },
+                                            live_status: None,
+                                            started_at: std::time::Instant::now(),
+                                        });
+                                    entry.live_status = None;
+                                    entry.assistant_msg.content.push_str(&delta);
                                     let same = app.current_conv_id.is_none()
                                         || app.current_conv_id.as_deref()
                                             == Some(conversation_id.as_str());
@@ -1140,7 +1309,6 @@ impl YukiDesktopApp {
         if ev.delta.precise() {
             self.pending_scroll_bottom_frames = 0;
             self.smooth_scroll_rem = 0.0;
-            cx.notify();
             return;
         }
         let dy: f32 = ev.delta.pixel_delta(px(38.)).y.into();
@@ -1148,11 +1316,14 @@ impl YukiDesktopApp {
             return;
         }
         self.pending_scroll_bottom_frames = 0;
+        let starting_gesture = self.smooth_scroll_rem.abs() < 0.4;
         if self.smooth_scroll_rem * dy < 0.0 {
             self.smooth_scroll_rem = 0.0;
         }
         self.smooth_scroll_rem = (self.smooth_scroll_rem + dy).clamp(-2600.0, 2600.0);
-        self.smooth_scroll_last = std::time::Instant::now();
+        if starting_gesture {
+            self.smooth_scroll_last = std::time::Instant::now();
+        }
         cx.stop_propagation();
         cx.notify();
     }
@@ -1276,13 +1447,26 @@ impl YukiDesktopApp {
     }
 
     pub fn select_conversation(&mut self, conv_id: String, cx: &mut Context<Self>) {
-        // Never cancel active streams in other conversations when switching bots!
+        if self.current_conv_id.as_deref() == Some(conv_id.as_str()) && !self.messages.is_empty() {
+            return;
+        }
+        // Save current messages to cache before switching so switching bots never flashes stale Bot A content
+        if let Some(old_id) = self.current_conv_id.clone() {
+            if !self.messages.is_empty() {
+                self.per_conv_messages.insert(old_id, self.messages.clone());
+            }
+        }
         self.pending_bg_messages.clear();
         self.visible_msg_limit = 14;
         self.current_conv_id = Some(conv_id.clone());
+        let cached = self.per_conv_messages.get(&conv_id).cloned().unwrap_or_default();
+        self.messages = self.merge_active_stream_into_messages(&conv_id, cached);
         self.sync_chat_placeholder(cx);
+        self.scroll_chat_to_bottom(true);
         cx.notify();
 
+        self.msg_fetch_seq = self.msg_fetch_seq.wrapping_add(1);
+        let my_seq = self.msg_fetch_seq;
         let client = self.client.clone();
         let cfg = self.config.clone();
         let rt = self.rt.clone();
@@ -1294,7 +1478,10 @@ impl YukiDesktopApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(msgs)) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
-                    if app.current_conv_id.as_deref() == Some(conv_id.as_str()) {
+                    app.per_conv_messages.insert(conv_id.clone(), msgs.clone());
+                    if app.msg_fetch_seq == my_seq
+                        && app.current_conv_id.as_deref() == Some(conv_id.as_str())
+                    {
                         app.messages = app.merge_active_stream_into_messages(&conv_id, msgs);
                         app.ensure_message_images_loaded(cx);
                         app.scroll_chat_to_bottom(true);
@@ -1307,6 +1494,8 @@ impl YukiDesktopApp {
     }
 
     pub fn delete_conversation(&mut self, conv_id: String, cx: &mut Context<Self>) {
+        self.interrupt_stream_for(&conv_id, true, cx);
+        self.per_conv_messages.remove(&conv_id);
         let client = self.client.clone();
         let cfg = self.config.clone();
         let rt = self.rt.clone();
@@ -1385,6 +1574,8 @@ impl YukiDesktopApp {
         let Some(conv_id) = self.current_conv_id.clone() else {
             return;
         };
+        self.msg_fetch_seq = self.msg_fetch_seq.wrapping_add(1);
+        let my_seq = self.msg_fetch_seq;
         let client = self.client.clone();
         let cfg = self.config.clone();
         let rt = self.rt.clone();
@@ -1396,7 +1587,10 @@ impl YukiDesktopApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(msgs)) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
-                    if app.current_conv_id.as_deref() == Some(conv_id.as_str()) {
+                    app.per_conv_messages.insert(conv_id.clone(), msgs.clone());
+                    if app.msg_fetch_seq == my_seq
+                        && app.current_conv_id.as_deref() == Some(conv_id.as_str())
+                    {
                         app.messages = app.merge_active_stream_into_messages(&conv_id, msgs);
                         app.ensure_message_images_loaded(cx);
                         app.scroll_chat_to_bottom(force_scroll);
@@ -1409,6 +1603,10 @@ impl YukiDesktopApp {
     }
 
     pub fn refresh_conversations(&mut self, cx: &mut Context<Self>) {
+        if self.conv_refresh_inflight {
+            return;
+        }
+        self.conv_refresh_inflight = true;
         let client = self.client.clone();
         let cfg = self.config.clone();
         let rt = self.rt.clone();
@@ -1417,8 +1615,10 @@ impl YukiDesktopApp {
             let _ = tx.send(client.list_conversations(&cfg).await).await;
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(list)) = rx.recv().await {
-                let _ = this.update(cx, |app, cx| {
+            let res = rx.recv().await;
+            let _ = this.update(cx, |app, cx| {
+                app.conv_refresh_inflight = false;
+                if let Ok(Ok(list)) = res {
                     let need_select = app.current_conv_id.is_none() && !list.is_empty();
                     let master_id = list
                         .iter()
@@ -1433,8 +1633,8 @@ impl YukiDesktopApp {
                         }
                     }
                     cx.notify();
-                });
-            }
+                }
+            });
         })
         .detach();
     }
@@ -1490,9 +1690,15 @@ impl YukiDesktopApp {
             st.handle.abort();
             if self.current_conv_key() == conv_key {
                 if let Some(pos) = self.messages.iter().position(|m| m.id == st.assistant_msg.id) {
-                    let m = &self.messages[pos];
-                    if m.content.trim().is_empty() && m.image_url.is_none() {
+                    let m = &mut self.messages[pos];
+                    if m.content.trim().is_empty()
+                        && m.image_url.is_none()
+                        && m.tool_events.is_empty()
+                    {
                         self.messages.remove(pos);
+                    } else if m.content.trim().is_empty() && !m.tool_events.is_empty() {
+                        // Preserve all thinking & tool-call records when explicitly stopped
+                        m.content = "（已中止，以上为已执行的思考与工具调用记录）".to_string();
                     }
                 }
                 self.flush_pending_bg_messages(cx);
@@ -1539,6 +1745,10 @@ impl YukiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.uploading_count > 0 {
+            self.set_banner("附件正在上传，请稍等 1 秒再发送…", false, cx);
+            return;
+        }
         let text = self.chat_input.read(cx).value().trim().to_string();
         if text.is_empty() && self.attached_image.is_none() && self.attached_files.is_empty() {
             return;
@@ -1555,17 +1765,76 @@ impl YukiDesktopApp {
             text
         };
         self.send_prompt(effective, cx);
+        self.chat_input.update(cx, |s, cx| s.focus(window, cx));
     }
 
     pub fn send_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
         let conv_id = self.current_conv_id.clone();
         let initial_key = conv_id.clone().unwrap_or_else(|| "__pending__".to_string());
+        let is_live_busy = self.active_streams.contains_key(&initial_key)
+            || self.active_takeovers.contains_key(&initial_key);
+
+        // Native live steer: when a turn is already running in this conversation, inject
+        // the user's steer message directly into Codex `turn/steer` WITHOUT interrupting
+        // or wiping out the ongoing thinking / tool-call trace!
+        if is_live_busy {
+            if let Some(cid) = conv_id.clone() {
+                let attached = self.attached_image.take();
+                let _attached_preview = self.attached_preview.take();
+                let img_data_url = attached.as_ref().map(|e| e.data_url.clone());
+                let attachments = std::mem::take(&mut self.attached_files);
+                let client = self.client.clone();
+                let cfg = self.config.clone();
+                let rt = self.rt.clone();
+                let prompt_c = prompt.clone();
+                let img_c = img_data_url.clone();
+                let att_c = attachments.clone();
+                let cid_c = cid.clone();
+                let (tx, rx) = async_channel::bounded(1);
+                rt.spawn(async move {
+                    let res = client
+                        .steer_turn(&cfg, &cid_c, &prompt_c, img_c, &att_c)
+                        .await;
+                    let _ = tx.send(res).await;
+                });
+                self.set_banner("已发送引导（未打断当前思考与工具执行）", false, cx);
+                cx.spawn(async move |this, cx| {
+                    let steered = matches!(rx.recv().await, Ok(Ok(true)));
+                    if !steered {
+                        // Turn already finished right before steer arrived -> fall back to normal send
+                        let _ = this.update(cx, |app, cx| {
+                            app.send_prompt_new_turn(prompt, img_data_url, attachments, cx);
+                        });
+                    }
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+        }
+
+        let attached = self.attached_image.take();
+        let attached_preview = self.attached_preview.take();
+        let img_data_url = attached.as_ref().map(|e| e.data_url.clone());
+        let attachments = std::mem::take(&mut self.attached_files);
+        if let (Some(url), Some(prev)) = (&img_data_url, attached_preview) {
+            self.image_cache.insert(url.clone(), prev);
+        }
+        self.send_prompt_new_turn(prompt, img_data_url, attachments, cx);
+    }
+
+    fn send_prompt_new_turn(
+        &mut self,
+        prompt: String,
+        img_data_url: Option<String>,
+        attachments: Vec<UploadedFileItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let conv_id = self.current_conv_id.clone();
+        let initial_key = conv_id.clone().unwrap_or_else(|| "__pending__".to_string());
         if self.active_streams.contains_key(&initial_key)
             || self.active_takeovers.contains_key(&initial_key)
         {
-            // Do NOT fire a separate async /cancel HTTP request here — /api/chat/stream
-            // atomically cancels the previous turn on 10400 before starting the new turn,
-            // preventing a delayed /cancel from killing the brand-new turn.
             self.interrupt_stream_for(&initial_key, false, cx);
         }
         self.stream_gen_seq = self.stream_gen_seq.wrapping_add(1);
@@ -1579,15 +1848,7 @@ impl YukiDesktopApp {
             .unwrap_or_else(|| "Yuki".to_string());
 
         let user_id = format!("u-{}", uuid::Uuid::new_v4());
-        let ai_id = format!("a-{}", uuid::Uuid::new_v4());
-        let attached = self.attached_image.take();
-        let attached_preview = self.attached_preview.take();
-        let img_data_url = attached.as_ref().map(|e| e.data_url.clone());
-        let attachments = std::mem::take(&mut self.attached_files);
-
-        if let (Some(url), Some(prev)) = (&img_data_url, attached_preview) {
-            self.image_cache.insert(url.clone(), prev);
-        }
+        let mut ai_id = format!("a-{}", uuid::Uuid::new_v4());
 
         let display_prompt = if attachments.is_empty() {
             prompt.clone()
@@ -1713,7 +1974,22 @@ impl YukiDesktopApp {
                                         &mut need_scroll,
                                     );
                                     match other {
-                                        ChatStreamEvent::Meta { conversation_id } => {
+                                        ChatStreamEvent::Meta {
+                                            conversation_id,
+                                            message_id,
+                                        } => {
+                                            if !message_id.is_empty() && ai_id != message_id {
+                                                let old_ai = ai_id.clone();
+                                                ai_id = message_id.clone();
+                                                if let Some(st) = app.active_streams.get_mut(&stream_key) {
+                                                    st.assistant_msg.id = message_id.clone();
+                                                }
+                                                if is_viewing {
+                                                    if let Some(m) = app.messages.iter_mut().find(|m| m.id == old_ai) {
+                                                        m.id = message_id;
+                                                    }
+                                                }
+                                            }
                                             if stream_key != conversation_id {
                                                 if let Some(mut st) =
                                                     app.active_streams.remove(&stream_key)
@@ -1803,7 +2079,13 @@ impl YukiDesktopApp {
                                             if is_viewing {
                                                 app.flush_pending_bg_messages(cx);
                                             }
-                                            app.set_banner(format!("对话出错：{err}"), true, cx);
+                                            if err.starts_with("连接中断") {
+                                                // Detached turn keeps running on 10400: reconcile cleanly!
+                                                app.sync_active_turns(cx);
+                                                app.reload_current_messages(cx);
+                                            } else {
+                                                app.set_banner(format!("对话出错：{err}"), true, cx);
+                                            }
                                             return false;
                                         }
                                         ChatStreamEvent::Delta(_) => unreachable!(),
@@ -1844,6 +2126,9 @@ impl YukiDesktopApp {
                     if is_viewing {
                         app.flush_pending_bg_messages(cx);
                     }
+                    // Unexpected EOF before `Done`: reconcile with 10400 so we never freeze!
+                    app.sync_active_turns(cx);
+                    app.reload_current_messages(cx);
                     cx.notify();
                 }
             });
@@ -2013,19 +2298,62 @@ impl YukiDesktopApp {
     // ── Memory Actions ──────────────────────────────────────────────────────
 
     pub fn refresh_memories(&mut self, cx: &mut Context<Self>) {
+        self.mem_search_seq = self.mem_search_seq.wrapping_add(1);
+        let my_seq = self.mem_search_seq;
         let query = self.mem_search_input.read(cx).value().to_string();
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            // 180ms debounce so typing in memory search doesn't spam 10400 per keystroke
+            cx.background_executor().timer(Duration::from_millis(180)).await;
+            let still_latest = this
+                .read_with(cx, |app, _| app.mem_search_seq == my_seq)
+                .unwrap_or(false);
+            if !still_latest {
+                return;
+            }
+            let (tx, rx) = async_channel::bounded(1);
+            rt.spawn(async move {
+                let _ = tx.send(client.list_memories(&cfg, &query).await).await;
+            });
+            if let Ok(Ok(list)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.mem_search_seq == my_seq {
+                        app.memories = list;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn consolidate_memories_now(&mut self, cx: &mut Context<Self>) {
+        self.set_banner("正在整理合并重复记忆…", false, cx);
         let client = self.client.clone();
         let cfg = self.config.clone();
         let rt = self.rt.clone();
         let (tx, rx) = async_channel::bounded(1);
         rt.spawn(async move {
-            let _ = tx.send(client.list_memories(&cfg, &query).await).await;
+            let _ = tx.send(client.consolidate_memories(&cfg).await).await;
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(list)) = rx.recv().await {
-                let _ = this.update(cx, |app, cx| {
-                    app.memories = list;
-                    cx.notify();
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(v) => {
+                        let upd = v.get("updated").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let del = v.get("deleted").and_then(|x| x.as_u64()).unwrap_or(0);
+                        app.set_banner(
+                            format!("记忆整理完成：合并更新 {upd} 条，清理冗余 {del} 条"),
+                            false,
+                            cx,
+                        );
+                        app.refresh_memories(cx);
+                    }
+                    Err(e) => {
+                        app.set_banner(format!("整理记忆失败：{e}"), true, cx);
+                    }
                 });
             }
         })
@@ -2306,6 +2634,9 @@ impl YukiDesktopApp {
         self.config.server_url = self.set_url_input.read(cx).value().trim().to_string();
         self.config.auth_token = self.set_token_input.read(cx).value().trim().to_string();
         let _ = self.config.save();
+        if let Ok(mut g) = self.shared_config.write() {
+            *g = self.config.clone();
+        }
 
         let model = self.set_model_input.read(cx).value().trim().to_string();
         let effort = self.set_effort.clone();
@@ -2428,6 +2759,7 @@ impl YukiDesktopApp {
                         cx.notify();
                         match launch_silent_installer(&path) {
                             Ok(()) => {
+                                crate::platform::cleanup_tray();
                                 cx.quit();
                             }
                             Err(e) => {

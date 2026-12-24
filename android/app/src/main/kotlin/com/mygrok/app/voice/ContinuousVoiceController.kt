@@ -215,6 +215,18 @@ class ContinuousVoiceController(
     }
 
     fun release() {
-        stopVoiceMode()
+        val cleanup = {
+            mainHandler.removeCallbacks(restartRunnable)
+            pausedForTts = false
+            runCatching { recognizer?.cancel() }
+            runCatching { recognizer?.destroy() }
+            recognizer = null
+            _state.value = VoiceLiveState()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cleanup()
+        } else {
+            mainHandler.post(cleanup)
+        }
     }
 }

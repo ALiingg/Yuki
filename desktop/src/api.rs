@@ -147,6 +147,12 @@ pub struct MessageItem {
 pub struct MemoryItem {
     pub id: String,
     #[serde(default)]
+    pub memory_key: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub author_bot: String,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub category: String,
@@ -245,7 +251,10 @@ pub struct CodexStatusResp {
 
 #[derive(Clone, Debug)]
 pub enum ChatStreamEvent {
-    Meta { conversation_id: String },
+    Meta {
+        conversation_id: String,
+        message_id: String,
+    },
     Status(String),
     Delta(String),
     Image { url: String },
@@ -256,6 +265,8 @@ pub enum ChatStreamEvent {
 
 #[derive(Clone, Debug)]
 pub enum BgEvent {
+    Connected,
+    Disconnected,
     TaskCreated(SubagentTaskItem),
     TaskUpdate(SubagentTaskItem),
     TaskDone {
@@ -663,6 +674,17 @@ impl YukiClient {
         Ok(())
     }
 
+    pub async fn consolidate_memories(&self, cfg: &DesktopConfig) -> Result<serde_json::Value> {
+        let resp = Self::apply_auth(
+            self.http.post(Self::url(cfg, "/api/memories/consolidate")),
+            cfg,
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
     pub async fn fetch_image_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let resp = self.http.get(url).send().await?.error_for_status()?;
         Ok(resp.bytes().await?.to_vec())
@@ -685,6 +707,34 @@ impl YukiClient {
         .await?
         .error_for_status()?;
         Ok(())
+    }
+
+    pub async fn steer_turn(
+        &self,
+        cfg: &DesktopConfig,
+        conv_id: &str,
+        message: &str,
+        image_base64: Option<String>,
+        attachments: &[UploadedFileItem],
+    ) -> Result<bool> {
+        let mut payload = serde_json::json!({ "message": message });
+        if let Some(img) = image_base64 {
+            payload["image_base64"] = serde_json::Value::String(img);
+        }
+        if !attachments.is_empty() {
+            payload["attachments"] = serde_json::to_value(attachments).unwrap_or_default();
+        }
+        let resp = Self::apply_auth(
+            self.http
+                .post(Self::url(cfg, &format!("/api/turns/{conv_id}/steer")))
+                .json(&payload),
+            cfg,
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        let val: serde_json::Value = resp.json().await.unwrap_or_default();
+        Ok(val.get("steered").and_then(|v| v.as_bool()).unwrap_or(false))
     }
 
     pub async fn upload_file(
@@ -759,15 +809,28 @@ impl YukiClient {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
         let mut cur_event = String::new();
 
         while let Some(chunk) = stream.next().await {
-            let Ok(bytes) = chunk else { break };
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim_end_matches('\r').to_string();
-                buf.drain(..=pos);
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx.send(ChatStreamEvent::Error(format!("连接中断: {e}"))).await;
+                    return;
+                }
+            };
+            raw_buf.extend_from_slice(&bytes);
+            while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+                while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
+                    line_bytes.pop();
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
+                if line.is_empty() {
+                    cur_event.clear();
+                    continue;
+                }
                 if let Some(ev) = line.strip_prefix("event:") {
                     cur_event = ev.trim().to_string();
                 } else if let Some(raw) = line.strip_prefix("data:") {
@@ -779,9 +842,15 @@ impl YukiClient {
                         match cur_event.as_str() {
                             "meta" => {
                                 if let Some(cid) = v.get("conversation_id").and_then(|x| x.as_str()) {
+                                    let mid = v
+                                        .get("message_id")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
                                     let _ = tx
                                         .send(ChatStreamEvent::Meta {
                                             conversation_id: cid.to_string(),
+                                            message_id: mid,
                                         })
                                         .await;
                                 }
@@ -834,7 +903,7 @@ impl YukiClient {
         &self,
         cfg: &DesktopConfig,
         tx: async_channel::Sender<BgEvent>,
-    ) {
+    ) -> bool {
         let Ok(resp) = Self::apply_auth(
             self.sse_http
                 .get(Self::url(cfg, "/api/events"))
@@ -844,21 +913,31 @@ impl YukiClient {
         .send()
         .await
         else {
-            return;
+            let _ = tx.send(BgEvent::Disconnected).await;
+            return false;
         };
         if !resp.status().is_success() {
-            return;
+            let _ = tx.send(BgEvent::Disconnected).await;
+            return false;
         }
+        let _ = tx.send(BgEvent::Connected).await;
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
         let mut cur_event = String::new();
 
         while let Some(chunk) = stream.next().await {
             let Ok(bytes) = chunk else { break };
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim_end_matches('\r').to_string();
-                buf.drain(..=pos);
+            raw_buf.extend_from_slice(&bytes);
+            while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+                while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
+                    line_bytes.pop();
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
+                if line.is_empty() {
+                    cur_event.clear();
+                    continue;
+                }
                 if let Some(ev) = line.strip_prefix("event:") {
                     cur_event = ev.trim().to_string();
                 } else if let Some(raw) = line.strip_prefix("data:") {
@@ -1013,5 +1092,7 @@ impl YukiClient {
                 }
             }
         }
+        let _ = tx.send(BgEvent::Disconnected).await;
+        true
     }
 }

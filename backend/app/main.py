@@ -49,6 +49,7 @@ from app.turn_runner import (
     cancel_active_turn,
     list_active_turns,
     start_detached_chat_turn,
+    steer_active_turn,
     stream_detached_response,
 )
 from app.workspace import workspace
@@ -83,6 +84,10 @@ async def _nightly_memory_consolidator_loop() -> None:
 async def lifespan(_app: FastAPI):
     workspace.ensure_initialized()
     db.fail_orphaned_running_tasks()
+    try:
+        db.migrate_inline_base64_images(workspace)
+    except Exception:
+        pass
     start_scheduler()
     consolidator_task = asyncio.create_task(_nightly_memory_consolidator_loop())
     import subprocess, sys
@@ -150,6 +155,12 @@ class ChatStreamReq(BaseModel):
     model: str | None = None
     reasoning_effort: str | None = None
     enable_search: bool = True
+
+
+class SteerTurnReq(BaseModel):
+    message: str = Field(..., min_length=1)
+    image_base64: str | None = None
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class CreateMemoryReq(BaseModel):
@@ -485,10 +496,10 @@ async def delete_conversation(conv_id: str) -> dict[str, bool]:
 
 
 @app.get("/api/conversations/{conv_id}/messages", dependencies=[Depends(verify_auth)])
-async def get_messages(conv_id: str) -> list[dict[str, Any]]:
+async def get_messages(conv_id: str, limit: int = 80) -> list[dict[str, Any]]:
     if not db.get_conversation(conv_id):
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return db.list_messages(conv_id)
+    return db.list_messages(conv_id, limit=max(1, min(200, limit)))
 
 
 @app.post("/api/chat/stream", dependencies=[Depends(verify_auth)])
@@ -519,6 +530,17 @@ async def chat_stream(req: ChatStreamReq) -> StreamingResponse:
 @app.get("/api/turns/active", dependencies=[Depends(verify_auth)])
 async def get_active_turns() -> list[dict[str, Any]]:
     return list_active_turns()
+
+
+@app.post("/api/turns/{conversation_id}/steer", dependencies=[Depends(verify_auth)])
+async def steer_turn_api(conversation_id: str, req: SteerTurnReq) -> dict[str, Any]:
+    return await steer_active_turn(
+        database=db,
+        conversation_id=conversation_id,
+        user_message=req.message,
+        image_base64=req.image_base64,
+        attachments=req.attachments,
+    )
 
 
 @app.get("/api/blackboards", dependencies=[Depends(verify_auth)])
@@ -990,8 +1012,8 @@ async def delete_reminder(reminder_id: str) -> dict[str, bool]:
 
 
 @app.get("/api/tasks", dependencies=[Depends(verify_auth)])
-async def list_tasks() -> list[dict[str, Any]]:
-    return db.list_subagent_tasks()
+async def list_tasks(limit: int = 35) -> list[dict[str, Any]]:
+    return db.list_subagent_tasks(limit=max(1, min(100, limit)))
 
 
 @app.post("/api/tasks", dependencies=[Depends(verify_auth)])

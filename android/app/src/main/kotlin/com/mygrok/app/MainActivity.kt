@@ -16,6 +16,7 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.core.content.ContextCompat
 import com.mygrok.app.notify.YukiNotifier
 import com.mygrok.app.notify.YukiPollWorker
@@ -24,6 +25,8 @@ import com.mygrok.app.ui.ChatScreen
 import com.mygrok.app.ui.ChatViewModel
 import com.mygrok.app.ui.theme.MyGrokTheme
 import com.mygrok.app.voice.ContinuousVoiceController
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import java.util.Locale
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
@@ -81,9 +84,13 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
 
         setContent {
-            val uiState by viewModel.uiState.collectAsState()
-            LaunchedEffect(uiState.settings.targetFps) {
-                applyPreferredRefreshRate(uiState.settings.targetFps)
+            // Only observe targetFps at root so chat/input updates never recompose MainActivity root
+            val targetFpsFlow = remember {
+                viewModel.uiState.map { it.settings.targetFps }.distinctUntilChanged()
+            }
+            val targetFps by targetFpsFlow.collectAsState(initial = 120)
+            LaunchedEffect(targetFps) {
+                applyPreferredRefreshRate(targetFps)
             }
             MyGrokTheme {
                 ChatScreen(
@@ -108,6 +115,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     override fun onPause() {
         YukiNotifier.isAppInForeground = false
         super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.onAppBackgrounded()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -156,10 +168,16 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun speak(text: String) {
         if (!ttsReady) return
         val clean = text
-            .replace("```", " ")
+            .replace(Regex("""```[\s\S]*?```"""), " 代码段 ")
+            .replace(Regex("""\[([^\]]+)\]\([^)]+\)"""), "$1")
+            .replace(Regex("""https?://\S+"""), " ")
+            .replace("`", "")
             .replace("#", "")
             .replace("*", "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
             .take(1500)
+        if (clean.isEmpty()) return
         tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "yuki-reply-${System.currentTimeMillis()}")
     }
 

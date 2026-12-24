@@ -69,7 +69,7 @@ data class ChatUiState(
 
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val store = SettingsStore(application)
-    private val api = MyGrokApi()
+    private val api = MyGrokApi.shared
 
     private val _uiState = MutableStateFlow(ChatUiState(settings = store.load()))
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
@@ -85,6 +85,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         var liveStatus: String?,
         val contentBuilder: StringBuilder,
         val toolEvents: MutableList<String>,
+        var lastEventAtMs: Long = android.os.SystemClock.uptimeMillis(),
         var job: Job? = null
     )
 
@@ -92,16 +93,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         var assistantMsg: MessageItem,
         var liveStatus: String?,
         val contentBuilder: StringBuilder,
-        var lastFlushMs: Long = 0L
+        var lastFlushMs: Long = 0L,
+        var lastEventAtMs: Long = android.os.SystemClock.uptimeMillis()
     )
 
     private val activeStreams = mutableMapOf<String, ActiveStream>()
     private val activeTakeovers = mutableMapOf<String, ActiveTakeover>()
+    private val messageCache = mutableMapOf<String, List<MessageItem>>()
     private var streamGenSeq = 0L
     private var eventStreamJob: Job? = null
     private var activeTurnWatchdogJob: Job? = null
+    private var loadMessagesJob: Job? = null
+    private var lastBackgroundedAtMs: Long = 0L
+    private var pendingSelectConvId: String? = null
     private val pendingBgMessages = mutableListOf<MessageItem>()
     var voiceModeActive: Boolean = false
+
+    companion object {
+        // Decouple Markdown re-parse cadence (~18Hz) from 120/240Hz display refresh rate
+        private const val STREAM_FLUSH_MS = 55L
+    }
 
     private fun currentConvKey(): String = _uiState.value.currentConversationId ?: "__pending__"
 
@@ -110,8 +121,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun findStreamKeyByGen(gen: Long): String? =
         activeStreams.entries.firstOrNull { it.value.gen == gen }?.key
 
+    /**
+     * Upsert a server assistant message into the message list without creating duplicates:
+     * matches by exact server ID, optional preferredLocalId, trailing local-ai placeholder, or identical trailing assistant bubble.
+     */
+    private fun upsertAssistantBubble(
+        messages: List<MessageItem>,
+        serverMsg: MessageItem,
+        preferredLocalId: String? = null
+    ): List<MessageItem> {
+        if (messages.any { it.id == serverMsg.id }) {
+            return messages.map { m -> if (m.id == serverMsg.id) serverMsg else m }
+        }
+        if (preferredLocalId != null && messages.any { it.id == preferredLocalId }) {
+            return messages.map { m -> if (m.id == preferredLocalId) serverMsg else m }
+        }
+        val last = messages.lastOrNull()
+        if (last != null && last.role == "assistant") {
+            if (last.id.startsWith("local-ai-") ||
+                (serverMsg.content.isNotBlank() && last.content == serverMsg.content)
+            ) {
+                return messages.dropLast(1) + serverMsg
+            }
+        }
+        return messages + serverMsg
+    }
+
     private fun mergeActiveStream(convId: String, msgs: List<MessageItem>): List<MessageItem> {
-        val out = msgs.toMutableList()
+        var out = msgs.toMutableList()
         val st = activeStreams[convId]
         if (st != null) {
             val hasUser = out.takeLast(3).any {
@@ -120,13 +157,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (!hasUser) {
                 out.add(st.userMsg)
             }
-            if (out.none { it.id == st.assistantMsg.id }) {
-                out.add(st.assistantMsg.copy(content = st.contentBuilder.toString()))
-            }
+            out = upsertAssistantBubble(
+                out,
+                st.assistantMsg.copy(content = st.contentBuilder.toString()),
+                preferredLocalId = st.assistantMsg.id
+            ).toMutableList()
         }
         val tk = activeTakeovers[convId]
-        if (tk != null && out.none { it.id == tk.assistantMsg.id }) {
-            out.add(tk.assistantMsg.copy(content = tk.contentBuilder.toString()))
+        if (tk != null) {
+            out = upsertAssistantBubble(
+                out,
+                tk.assistantMsg.copy(content = tk.contentBuilder.toString())
+            ).toMutableList()
         }
         return out
     }
@@ -139,10 +181,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * Called from MainActivity.onStop(): pause the duplicate foreground /api/events SSE
+     * when YukiPushService is active in the background so we don't keep two sockets open.
+     */
+    fun onAppBackgrounded() {
+        lastBackgroundedAtMs = android.os.SystemClock.uptimeMillis()
+        if (_uiState.value.settings.backgroundPushEnabled) {
+            eventStreamJob?.cancel()
+            eventStreamJob = null
+        }
+    }
+
+    /**
      * Called from MainActivity.onResume(): immediately heals any mobile socket sleep
      * and reconciles active turns + completed messages so the UI never stays frozen.
      */
     fun onAppForegrounded() {
+        val now = android.os.SystemClock.uptimeMillis()
+        val bgDuration = if (lastBackgroundedAtMs > 0L) now - lastBackgroundedAtMs else Long.MAX_VALUE
         _uiState.update { s ->
             val err = s.errorBanner.orEmpty()
             if (err.startsWith("连接波动") || err.startsWith("请求中断")) {
@@ -151,24 +207,38 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 s
             }
         }
-        startBackgroundEventListener()
+        if (eventStreamJob?.isActive != true) {
+            startBackgroundEventListener()
+        }
+        val shouldReload = bgDuration >= 3000L || activeStreams.isNotEmpty() || activeTakeovers.isNotEmpty() ||
+            _uiState.value.subagentTasks.any { it.status == "running" || it.status == "queued" }
         viewModelScope.launch {
-            reconcileActiveTurnsAndCurrentChat(forceReloadMessages = true)
-            refreshConversationsOnly()
+            reconcileActiveTurnsAndCurrentChat(forceReloadMessages = shouldReload)
+            if (shouldReload) {
+                refreshConversationsOnly()
+                runCatching { api.listTasks(_uiState.value.settings) }.onSuccess { list ->
+                    _uiState.update { it.copy(subagentTasks = list) }
+                }
+            }
         }
     }
 
     fun selectConversationById(convId: String) {
         if (convId.isBlank()) return
+        pendingSelectConvId = convId
         val existing = _uiState.value.conversations.firstOrNull { it.id == convId }
         if (existing != null) {
+            pendingSelectConvId = null
             selectConversation(existing)
             return
         }
         viewModelScope.launch {
             runCatching { api.listConversations(_uiState.value.settings) }.onSuccess { list ->
                 _uiState.update { it.copy(conversations = list) }
-                list.firstOrNull { it.id == convId }?.let { selectConversation(it) }
+                list.firstOrNull { it.id == convId }?.let {
+                    pendingSelectConvId = null
+                    selectConversation(it)
+                }
             }
         }
     }
@@ -209,9 +279,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         activeTurnWatchdogJob?.cancel()
         activeTurnWatchdogJob = viewModelScope.launch {
             while (isActive) {
-                delay(3500L)
-                // Only poll when there's an in-flight takeover or active stream to prevent UI freezes
-                if (activeTakeovers.isNotEmpty() || activeStreams.isNotEmpty()) {
+                delay(4000L)
+                // Only poll /api/turns/active when an in-flight stream/takeover has gone silent >= 8s
+                val now = android.os.SystemClock.uptimeMillis()
+                val staleStream = activeStreams.values.any { now - it.lastEventAtMs >= 8000L }
+                val staleTakeover = activeTakeovers.values.any { now - it.lastEventAtMs >= 8000L }
+                if (staleStream || staleTakeover) {
                     reconcileActiveTurnsAndCurrentChat(forceReloadMessages = false)
                 }
             }
@@ -275,11 +348,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (_uiState.value.currentConversationId == cid) {
                 _streamingText.value = t.content
                 _uiState.update { ui ->
-                    val nextMsgs = if (ui.messages.any { it.id == msg.id }) {
-                        ui.messages.map { m -> if (m.id == msg.id) msg else m }
-                    } else {
-                        ui.messages + msg
-                    }
+                    val nextMsgs = upsertAssistantBubble(ui.messages, msg)
                     ui.copy(
                         messages = nextMsgs,
                         isStreaming = true,
@@ -315,20 +384,29 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val convToReload = targetConvId ?: _uiState.value.currentConversationId
         if (needReloadCurrent && !convToReload.isNullOrBlank()) {
             runCatching { api.listMessages(s, convToReload) }.onSuccess { msgs ->
+                messageCache[convToReload] = msgs
                 if (_uiState.value.currentConversationId == convToReload) {
                     val liveNow = activeStreams[convToReload]
                     val tkNow = if (liveNow == null) activeTakeovers[convToReload] else null
                     val merged = mergeActiveStream(convToReload, msgs)
+                    val cur = _uiState.value
+                    val nextStreaming = liveNow != null || tkNow != null
+                    val nextStreamId = liveNow?.assistantMsg?.id ?: tkNow?.assistantMsg?.id
+                    val nextStatus = liveNow?.liveStatus ?: tkNow?.liveStatus
                     _streamingText.value = liveNow?.contentBuilder?.toString()
                         ?: tkNow?.contentBuilder?.toString().orEmpty()
-                    _uiState.update { ui ->
-                        ui.copy(
-                            messages = merged,
-                            isStreaming = liveNow != null || tkNow != null,
-                            streamingMessageId = liveNow?.assistantMsg?.id ?: tkNow?.assistantMsg?.id,
-                            liveStatus = liveNow?.liveStatus ?: tkNow?.liveStatus,
-                            streamingConvIds = allBusyConvIds()
-                        )
+                    if (cur.messages != merged || cur.isStreaming != nextStreaming ||
+                        cur.streamingMessageId != nextStreamId || cur.liveStatus != nextStatus
+                    ) {
+                        _uiState.update { ui ->
+                            ui.copy(
+                                messages = merged,
+                                isStreaming = nextStreaming,
+                                streamingMessageId = nextStreamId,
+                                liveStatus = nextStatus,
+                                streamingConvIds = allBusyConvIds()
+                            )
+                        }
                     }
                 }
             }
@@ -405,8 +483,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     api.subscribeEvents(settings).collect { ev ->
                         if (firstEvent) {
                             firstEvent = false
-                            // On reconnect, backfill any active turn steps/messages missed during drop
-                            launch { reconcileActiveTurnsAndCurrentChat(forceReloadMessages = false) }
+                            // On reconnect, backfill any active turn steps/messages/tasks missed during drop or backend restart
+                            launch {
+                                reconcileActiveTurnsAndCurrentChat(forceReloadMessages = false)
+                                runCatching { api.listTasks(_uiState.value.settings) }.onSuccess { list ->
+                                    _uiState.update { it.copy(subagentTasks = list) }
+                                }
+                            }
                         }
                         when (ev) {
                             is BackgroundEvent.TaskCreated -> upsertTask(ev.task)
@@ -414,9 +497,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             is BackgroundEvent.TakeoverStart -> {
                                 // Skip if this client is already streaming this conversation directly via /api/chat/stream
                                 if (activeStreams.containsKey(ev.conversationId)) return@collect
+                                val nowMs = android.os.SystemClock.uptimeMillis()
                                 val existingTk = activeTakeovers[ev.conversationId]
                                 val msg = if (existingTk != null && existingTk.assistantMsg.id == ev.messageId) {
                                     existingTk.liveStatus = ev.status
+                                    existingTk.lastEventAtMs = nowMs
                                     if (ev.status !in existingTk.assistantMsg.toolEvents) {
                                         existingTk.assistantMsg = existingTk.assistantMsg.copy(
                                             toolEvents = existingTk.assistantMsg.toolEvents + ev.status
@@ -434,7 +519,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     activeTakeovers[ev.conversationId] = ActiveTakeover(
                                         assistantMsg = fresh,
                                         liveStatus = ev.status,
-                                        contentBuilder = StringBuilder()
+                                        contentBuilder = StringBuilder(),
+                                        lastEventAtMs = nowMs
                                     )
                                     // Backfill any earlier steps/content already accumulated on 10400
                                     launch { reconcileActiveTurnsAndCurrentChat(forceReloadMessages = false) }
@@ -447,11 +533,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                         _streamingText.value = activeTakeovers[ev.conversationId]?.contentBuilder?.toString().orEmpty()
                                     }
                                     _uiState.update { s ->
-                                        val nextMsgs = if (s.messages.any { it.id == msg.id }) {
-                                            s.messages.map { m -> if (m.id == msg.id) m.copy(toolEvents = msg.toolEvents) else m }
-                                        } else {
-                                            s.messages + msg
-                                        }
+                                        val nextMsgs = upsertAssistantBubble(s.messages, msg)
                                         s.copy(
                                             messages = nextMsgs,
                                             isStreaming = true,
@@ -468,6 +550,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 if (activeStreams.containsKey(ev.conversationId)) return@collect
                                 val tk = activeTakeovers[ev.conversationId]
                                 if (tk != null) {
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    tk.lastEventAtMs = now
                                     tk.contentBuilder.append(ev.delta)
                                     val clearedStatus = tk.liveStatus != null
                                     tk.liveStatus = null
@@ -477,13 +561,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                         if (clearedStatus) {
                                             _uiState.update { it.copy(liveStatus = null) }
                                         }
-                                        val now = android.os.SystemClock.uptimeMillis()
-                                        val flushMs = when (_uiState.value.settings.targetFps) {
-                                            240 -> 4L
-                                            120 -> 8L
-                                            else -> 16L
-                                        }
-                                        if (now - tk.lastFlushMs >= flushMs) {
+                                        if (now - tk.lastFlushMs >= STREAM_FLUSH_MS) {
                                             tk.lastFlushMs = now
                                             _streamingText.value = tk.contentBuilder.toString()
                                         }
@@ -504,20 +582,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     val sameConv = s.currentConversationId == null ||
                                         s.currentConversationId == ev.conversationId
                                     val nextMsgs = if (finalMsg != null && sameConv) {
-                                        if (s.messages.any { it.id == finalMsg.id || it.id == ev.messageId }) {
-                                            s.messages.map { m ->
-                                                if (m.id == finalMsg.id || m.id == ev.messageId) finalMsg else m
-                                            }
-                                        } else if (hadTakeover) {
-                                            val dupTail = s.messages.lastOrNull()?.let {
-                                                it.role == "assistant" && it.content == finalMsg.content
-                                            } == true
-                                            if (dupTail) s.messages else s.messages + finalMsg
-                                        } else {
-                                            s.messages
-                                        }
+                                        upsertAssistantBubble(s.messages, finalMsg, preferredLocalId = ev.messageId)
                                     } else {
                                         s.messages
+                                    }
+                                    if (sameConv && !s.currentConversationId.isNullOrBlank()) {
+                                        messageCache[s.currentConversationId] = nextMsgs
                                     }
                                     s.copy(
                                         messages = nextMsgs,
@@ -533,7 +603,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 if (finalMsg != null && finalMsg.content.isNotBlank()) {
                                     val nid = ev.notification?.id ?: "reply-${finalMsg.id}"
                                     val created = ev.notification?.createdAt.orEmpty()
-                                    if (!YukiNotifier.isAppInForeground && store.markNotifShownIfNew(nid, created)) {
+                                    val bgPushOn = _uiState.value.settings.backgroundPushEnabled
+                                    if (YukiNotifier.isAppInForeground) {
+                                        // Already reading in foreground — mark seen so background service won't buzz
+                                        store.markNotifShownIfNew(nid, created)
+                                    } else if (!bgPushOn && store.markNotifShownIfNew(nid, created)) {
                                         YukiNotifier.show(
                                             context = getApplication(),
                                             id = nid,
@@ -541,8 +615,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                             body = finalMsg.content.take(240),
                                             conversationId = ev.conversationId
                                         )
-                                    } else {
-                                        store.markNotifShownIfNew(nid, created)
                                     }
                                 }
                                 refreshConversationsOnly()
@@ -561,15 +633,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     val sameConv = s.currentConversationId == null ||
                                         s.currentConversationId == ev.task.conversationId
                                     val nextMsgs = if (reportMsg != null && sameConv) {
-                                        if (s.messages.any { it.id == reportMsg.id }) {
-                                            s.messages.map { m -> if (m.id == reportMsg.id) reportMsg else m }
-                                        } else if (s.isStreaming && !viewingTakeover) {
+                                        if (s.isStreaming && !viewingTakeover) {
                                             if (pendingBgMessages.none { it.id == reportMsg.id }) {
                                                 pendingBgMessages.add(reportMsg)
                                             }
                                             s.messages
                                         } else {
-                                            s.messages + reportMsg
+                                            upsertAssistantBubble(s.messages, reportMsg)
                                         }
                                     } else {
                                         s.messages
@@ -594,7 +664,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                                 val taskNid = ev.notification?.id ?: "task-done-${ev.task.id}"
                                 val taskCreated = ev.notification?.createdAt.orEmpty()
-                                if (store.markNotifShownIfNew(taskNid, taskCreated)) {
+                                val bgPushOn = _uiState.value.settings.backgroundPushEnabled
+                                if (YukiNotifier.isAppInForeground) {
+                                    store.markNotifShownIfNew(taskNid, taskCreated)
+                                } else if (!bgPushOn && store.markNotifShownIfNew(taskNid, taskCreated)) {
                                     YukiNotifier.show(
                                         context = getApplication(),
                                         id = taskNid,
@@ -610,7 +683,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 activeTakeovers.remove(ev.task.conversationId)
                                 upsertTask(ev.task)
                                 val failNid = "task-failed-${ev.task.id}"
-                                if (store.markNotifShownIfNew(failNid)) {
+                                val bgPushOn = _uiState.value.settings.backgroundPushEnabled
+                                if (YukiNotifier.isAppInForeground) {
+                                    store.markNotifShownIfNew(failNid)
+                                } else if (!bgPushOn && store.markNotifShownIfNew(failNid)) {
                                     YukiNotifier.show(
                                         context = getApplication(),
                                         id = failNid,
@@ -629,7 +705,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             is BackgroundEvent.ProactiveMessage -> {
                                 val notif = ev.notification
                                 val ctx = getApplication<Application>()
-                                if (store.markNotifShownIfNew(notif.id, notif.createdAt)) {
+                                val bgPushOn = _uiState.value.settings.backgroundPushEnabled
+                                if (YukiNotifier.isAppInForeground) {
+                                    store.markNotifShownIfNew(notif.id, notif.createdAt)
+                                } else if (!bgPushOn && store.markNotifShownIfNew(notif.id, notif.createdAt)) {
                                     YukiNotifier.show(
                                         context = ctx,
                                         id = notif.id,
@@ -697,11 +776,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (list.isNotEmpty()) _uiState.update { it.copy(personas = list) }
             }
             runCatching { api.listConversations(s) }.onSuccess { list ->
-                val needSelect = _uiState.value.currentConversationId == null && list.isNotEmpty()
+                val targetId = pendingSelectConvId
+                val needSelect = (targetId != null || _uiState.value.currentConversationId == null) && list.isNotEmpty()
                 _uiState.update { it.copy(conversations = list) }
                 if (needSelect) {
-                    val master = list.firstOrNull { it.kind == "master" } ?: list.first()
-                    selectConversation(master)
+                    val chosen = targetId?.let { tid -> list.firstOrNull { it.id == tid } }
+                        ?: list.firstOrNull { it.kind == "master" }
+                        ?: list.first()
+                    if (targetId != null && chosen.id == targetId) {
+                        pendingSelectConvId = null
+                    }
+                    selectConversation(chosen)
                 }
             }
             runCatching { api.listActiveTurns(s) }.onSuccess { turns ->
@@ -866,20 +951,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         // Never cancel active streams in other conversations when switching bots!
         val active = activeStreams[conv.id]
         val takeover = if (active == null) activeTakeovers[conv.id] else null
+        val cached = messageCache[conv.id]?.let { mergeActiveStream(conv.id, it) }
         _streamingText.value = active?.contentBuilder?.toString()
             ?: takeover?.contentBuilder?.toString().orEmpty()
         _uiState.update {
             it.copy(
                 currentConversationId = conv.id,
+                messages = cached ?: if (it.currentConversationId == conv.id) it.messages else emptyList(),
                 isStreaming = active != null || takeover != null,
                 streamingMessageId = active?.assistantMsg?.id ?: takeover?.assistantMsg?.id,
                 liveStatus = active?.liveStatus ?: takeover?.liveStatus,
                 errorBanner = null
             )
         }
-        viewModelScope.launch {
+        loadMessagesJob?.cancel()
+        loadMessagesJob = viewModelScope.launch {
             runCatching { api.listMessages(_uiState.value.settings, conv.id) }
                 .onSuccess { msgs ->
+                    messageCache[conv.id] = msgs
                     if (_uiState.value.currentConversationId == conv.id) {
                         val liveNow = activeStreams[conv.id]
                         val tkNow = if (liveNow == null) activeTakeovers[conv.id] else null
@@ -897,6 +986,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 .onFailure { err ->
+                    if (err is kotlinx.coroutines.CancellationException) return@onFailure
                     _uiState.update { it.copy(errorBanner = "加载消息失败: ${err.message}") }
                 }
         }
@@ -1002,23 +1092,44 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun encodeUriToBase64(uri: Uri): String? {
         return runCatching {
             val resolver = getApplication<Application>().contentResolver
-            resolver.openInputStream(uri)?.use { stream ->
-                val raw = BitmapFactory.decodeStream(stream) ?: return null
-                val maxDim = 1280
+            val maxDim = 1280
+            // Pass 1: probe dimensions without allocating a full 50MP bitmap in RAM
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            val origW = bounds.outWidth
+            val origH = bounds.outHeight
+            if (origW <= 0 || origH <= 0) return null
+
+            var sampleSize = 1
+            while ((origW / (sampleSize * 2)) >= maxDim || (origH / (sampleSize * 2)) >= maxDim) {
+                sampleSize *= 2
+            }
+
+            // Pass 2: decode downsampled bitmap
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val raw = resolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, decodeOpts)
+            } ?: return null
+
+            var scaled: Bitmap? = null
+            try {
                 val scale = minOf(1f, maxDim.toFloat() / maxOf(raw.width, raw.height))
                 val bmp = if (scale < 1f) {
                     Bitmap.createScaledBitmap(
                         raw,
-                        (raw.width * scale).toInt(),
-                        (raw.height * scale).toInt(),
+                        (raw.width * scale).toInt().coerceAtLeast(1),
+                        (raw.height * scale).toInt().coerceAtLeast(1),
                         true
-                    )
+                    ).also { scaled = it }
                 } else {
                     raw
                 }
                 val out = ByteArrayOutputStream()
                 bmp.compress(Bitmap.CompressFormat.JPEG, 82, out)
                 "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            } finally {
+                if (scaled != null && scaled !== raw) scaled?.recycle()
+                raw.recycle()
             }
         }.getOrNull()
     }
@@ -1049,8 +1160,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     if (partial.isNotEmpty()) {
                         s.messages.map { m -> if (m.id == activeId) m.copy(content = partial) else m }
                     } else {
-                        s.messages.filterNot { m ->
-                            m.id == activeId && m.content.isBlank() && m.imageUrl == null
+                        s.messages.mapNotNull { m ->
+                            if (m.id == activeId) {
+                                if (m.content.isBlank() && m.imageUrl == null && m.toolEvents.isEmpty()) {
+                                    null
+                                } else if (m.content.isBlank() && m.toolEvents.isNotEmpty()) {
+                                    // Preserve thinking & tool-call records when explicitly stopped
+                                    m.copy(content = "（已中止，以上为已执行的思考与工具调用记录）")
+                                } else {
+                                    m
+                                }
+                            } else {
+                                m
+                            }
                         }
                     }
                 } else {
@@ -1087,18 +1209,68 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun sendMessage(overridePrompt: String? = null) {
         val state = _uiState.value
         val initialKey = currentConvKey()
-        if (activeStreams.containsKey(initialKey) || activeTakeovers.containsKey(initialKey)) {
-            stopStreamingFor(initialKey, notifyServer = false)
-        }
         val text = (overridePrompt ?: state.inputText).trim()
         val imgB64 = state.attachedImageBase64
         val files = state.attachedFiles
         if (text.isEmpty() && imgB64 == null && files.isEmpty()) return
 
-        val botName = state.conversations.firstOrNull { it.id == state.currentConversationId }?.title ?: "Yuki"
         val effectivePrompt = text.ifEmpty {
             if (files.isNotEmpty()) "请查看并处理我上传的文件" else "请帮我分析这张图片"
         }
+
+        // Native live steer: if a turn is already running in this conversation, inject
+        // the steer message into Codex `turn/steer` WITHOUT interrupting or wiping traces!
+        val isLiveBusy = initialKey != "__pending__" &&
+            (activeStreams.containsKey(initialKey) || activeTakeovers.containsKey(initialKey))
+        if (isLiveBusy) {
+            _uiState.update {
+                it.copy(
+                    inputText = if (overridePrompt == null) "" else it.inputText,
+                    attachedImageUri = null,
+                    attachedImageBase64 = null,
+                    attachedFiles = emptyList(),
+                    subagentToast = "已发送引导（未打断当前思考与执行）",
+                    errorBanner = null
+                )
+            }
+            viewModelScope.launch {
+                val steered = runCatching {
+                    api.steerTurn(
+                        settings = state.settings,
+                        convId = initialKey,
+                        message = effectivePrompt,
+                        imageBase64 = imgB64,
+                        attachments = files
+                    )
+                }.getOrDefault(false)
+                if (!steered) {
+                    // Turn finished right before steer arrived -> fall back to normal new turn
+                    sendMessageAsNewTurn(effectivePrompt, imgB64, files, clearInput = false)
+                }
+            }
+            return
+        }
+
+        sendMessageAsNewTurn(
+            effectivePrompt = effectivePrompt,
+            imgB64 = imgB64,
+            files = files,
+            clearInput = overridePrompt == null
+        )
+    }
+
+    private fun sendMessageAsNewTurn(
+        effectivePrompt: String,
+        imgB64: String?,
+        files: List<UploadedFileItem>,
+        clearInput: Boolean
+    ) {
+        val state = _uiState.value
+        val initialKey = currentConvKey()
+        if (activeStreams.containsKey(initialKey) || activeTakeovers.containsKey(initialKey)) {
+            stopStreamingFor(initialKey, notifyServer = false)
+        }
+        val botName = state.conversations.firstOrNull { it.id == state.currentConversationId }?.title ?: "Yuki"
         val displayContent = if (files.isNotEmpty()) {
             val attLines = files.joinToString("\n") { f ->
                 "📎 ${f.filename} (${formatFileSize(f.size)}) -> ${f.path}"
@@ -1139,20 +1311,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _streamingText.value = ""
         _uiState.update {
             it.copy(
-                inputText = if (overridePrompt == null) "" else it.inputText,
+                inputText = if (clearInput) "" else it.inputText,
                 attachedImageUri = null,
                 attachedImageBase64 = null,
                 attachedFiles = emptyList(),
                 messages = it.messages + userMsg + assistantPlaceholder,
                 isStreaming = true,
                 streamingMessageId = assistantLocalId,
-                streamingConvIds = activeStreams.keys.toSet(),
+                streamingConvIds = allBusyConvIds(),
                 liveStatus = initialStatus,
                 errorBanner = null
             )
         }
 
         val job = viewModelScope.launch {
+            var activeAssistantId = assistantLocalId
             var generatedImage: String? = null
             var lastFlushMs = 0L
 
@@ -1166,18 +1339,37 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 ).collect { ev ->
                     val streamKey = findStreamKeyByGen(myGen) ?: return@collect
                     val st = activeStreams[streamKey] ?: return@collect
+                    st.lastEventAtMs = android.os.SystemClock.uptimeMillis()
                     val isViewing = currentConvKey() == streamKey
 
                     when (ev) {
                         is StreamEvent.Meta -> {
-                            if (streamKey != ev.conversationId) {
+                            val prevId = activeAssistantId
+                            val newId = ev.messageId.ifBlank { prevId }
+                            if (newId != prevId) {
+                                activeAssistantId = newId
+                                st.assistantMsg = st.assistantMsg.copy(id = newId)
+                            }
+                            val movedConv = streamKey != ev.conversationId
+                            if (movedConv) {
                                 activeStreams.remove(streamKey)
                                 st.assistantMsg = st.assistantMsg.copy(conversationId = ev.conversationId)
                                 activeStreams[ev.conversationId] = st
+                            }
+                            if (movedConv || newId != prevId) {
                                 _uiState.update { s ->
+                                    val nextMsgs = if (isViewing && newId != prevId) {
+                                        s.messages.map { m ->
+                                            if (m.id == prevId) m.copy(id = newId, conversationId = ev.conversationId) else m
+                                        }
+                                    } else {
+                                        s.messages
+                                    }
                                     s.copy(
                                         currentConversationId = if (isViewing) ev.conversationId else s.currentConversationId,
-                                        streamingConvIds = activeStreams.keys.toSet()
+                                        messages = nextMsgs,
+                                        streamingMessageId = if (isViewing && s.streamingMessageId == prevId) newId else s.streamingMessageId,
+                                        streamingConvIds = allBusyConvIds()
                                     )
                                 }
                             }
@@ -1197,7 +1389,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     s.copy(
                                         liveStatus = ev.text,
                                         messages = s.messages.map { m ->
-                                            if (m.id == assistantLocalId) m.copy(
+                                            if (m.id == activeAssistantId) m.copy(
                                                 content = contentBuilder.toString(),
                                                 toolEvents = toolEvents.toList()
                                             ) else m
@@ -1219,12 +1411,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     _uiState.update { it.copy(liveStatus = null) }
                                 }
                                 val now = android.os.SystemClock.uptimeMillis()
-                                val flushMs = when (_uiState.value.settings.targetFps) {
-                                    240 -> 4L
-                                    120 -> 8L
-                                    else -> 16L
-                                }
-                                if (now - lastFlushMs >= flushMs) {
+                                if (now - lastFlushMs >= STREAM_FLUSH_MS) {
                                     lastFlushMs = now
                                     _streamingText.value = contentBuilder.toString()
                                 }
@@ -1237,7 +1424,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 _uiState.update { s ->
                                     s.copy(
                                         messages = s.messages.map { m ->
-                                            if (m.id == assistantLocalId) m.copy(imageUrl = generatedImage) else m
+                                            if (m.id == activeAssistantId) m.copy(imageUrl = generatedImage) else m
                                         }
                                     )
                                 }
@@ -1256,41 +1443,44 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             if (isViewing) {
                                 _streamingText.value = finalText
                                 _uiState.update { s ->
-                                    val updated = s.messages.map { m ->
-                                        if (m.id == assistantLocalId) {
-                                            m.copy(
-                                                id = ev.message?.id?.ifBlank { m.id } ?: m.id,
-                                                conversationId = ev.message?.conversationId ?: m.conversationId,
-                                                content = finalText,
-                                                imageUrl = finalImage,
-                                                toolEvents = finalTools,
-                                                createdAt = ev.message?.createdAt ?: m.createdAt
-                                            )
-                                        } else {
-                                            m
-                                        }
+                                    val finalMsg = MessageItem(
+                                        id = ev.message?.id?.ifBlank { activeAssistantId } ?: activeAssistantId,
+                                        conversationId = ev.message?.conversationId ?: s.currentConversationId.orEmpty(),
+                                        role = "assistant",
+                                        content = finalText,
+                                        imageUrl = finalImage,
+                                        toolEvents = finalTools,
+                                        createdAt = ev.message?.createdAt ?: ""
+                                    )
+                                    val updated = upsertAssistantBubble(s.messages, finalMsg, preferredLocalId = activeAssistantId)
+                                    val flushed = flushPendingBgMessagesLocked(s.currentConversationId, updated)
+                                    if (!s.currentConversationId.isNullOrBlank()) {
+                                        messageCache[s.currentConversationId] = flushed
                                     }
                                     s.copy(
                                         isStreaming = false,
                                         streamingMessageId = null,
-                                        streamingConvIds = activeStreams.keys.toSet(),
+                                        streamingConvIds = allBusyConvIds(),
                                         liveStatus = null,
                                         pendingSpokenText = if (voiceModeActive || s.settings.autoSpeak) finalText else s.pendingSpokenText,
-                                        messages = flushPendingBgMessagesLocked(s.currentConversationId, updated)
+                                        messages = flushed
                                     )
                                 }
                                 _streamingText.value = ""
                             } else {
                                 _uiState.update { s ->
                                     s.copy(
-                                        streamingConvIds = activeStreams.keys.toSet(),
+                                        streamingConvIds = allBusyConvIds(),
                                         pendingSpokenText = if (voiceModeActive || s.settings.autoSpeak) finalText else s.pendingSpokenText
                                     )
                                 }
                             }
-                            if (!YukiNotifier.isAppInForeground && finalText.isNotBlank()) {
-                                val nid = "reply-${ev.message?.id ?: assistantLocalId}"
-                                if (store.markNotifShownIfNew(nid)) {
+                            if (finalText.isNotBlank()) {
+                                val nid = "reply-${ev.message?.id ?: activeAssistantId}"
+                                val bgPushOn = _uiState.value.settings.backgroundPushEnabled
+                                if (YukiNotifier.isAppInForeground) {
+                                    store.markNotifShownIfNew(nid)
+                                } else if (!bgPushOn && store.markNotifShownIfNew(nid)) {
                                     YukiNotifier.show(
                                         context = getApplication(),
                                         id = nid,
@@ -1308,14 +1498,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             if (isViewing) {
                                 _uiState.update { s ->
                                     val base = if (partial.isNotEmpty()) {
-                                        s.messages.map { m -> if (m.id == assistantLocalId) m.copy(content = partial) else m }
+                                        s.messages.map { m -> if (m.id == activeAssistantId) m.copy(content = partial) else m }
                                     } else {
                                         s.messages
                                     }
                                     s.copy(
                                         isStreaming = false,
                                         streamingMessageId = null,
-                                        streamingConvIds = activeStreams.keys.toSet(),
+                                        streamingConvIds = allBusyConvIds(),
                                         liveStatus = null,
                                         errorBanner = ev.message,
                                         messages = flushPendingBgMessagesLocked(s.currentConversationId, base)
@@ -1325,7 +1515,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             } else {
                                 _uiState.update {
                                     it.copy(
-                                        streamingConvIds = activeStreams.keys.toSet(),
+                                        streamingConvIds = allBusyConvIds(),
                                         errorBanner = ev.message
                                     )
                                 }
@@ -1374,7 +1564,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         if (isViewing) {
                             _uiState.update { s ->
                                 val base = if (partial.isNotEmpty()) {
-                                    s.messages.map { m -> if (m.id == assistantLocalId) m.copy(content = partial) else m }
+                                    s.messages.map { m -> if (m.id == activeAssistantId) m.copy(content = partial) else m }
                                 } else {
                                     s.messages
                                 }

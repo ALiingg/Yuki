@@ -39,13 +39,15 @@ impl Render for YukiDesktopApp {
             self.smooth_scroll_rem = 0.0;
             self.chat_scroll.scroll_to_bottom();
             let scroll = self.chat_scroll.clone();
-            let more = self.pending_scroll_bottom_frames > 0;
             let entity = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
-                scroll.scroll_to_bottom();
-                if more {
-                    let _ = entity.update(cx, |_, cx| cx.notify());
-                }
+                let _ = entity.update(cx, |app, cx| {
+                    // Only snap if user didn't start scrolling up on the same frame!
+                    if app.pending_scroll_bottom_frames > 0 {
+                        scroll.scroll_to_bottom();
+                        cx.notify();
+                    }
+                });
             });
         } else if self.smooth_scroll_rem.abs() >= 0.4 && self.active_page == NavPage::Chat {
             let dt = self
@@ -558,7 +560,7 @@ impl YukiDesktopApp {
                             .child(breathing_dot(
                                 "tb-online-dot",
                                 if self.online { p.success } else { p.danger },
-                                self.online,
+                                false,
                             ))
                             .child(
                                 div()
@@ -1173,7 +1175,7 @@ impl YukiDesktopApp {
                             p.ink,
                             p.accent,
                             p.card_bg,
-                            true,
+                            self.has_any_stream(),
                         )),
                 )
                 .child(
@@ -1452,7 +1454,7 @@ impl YukiDesktopApp {
                                 ),
                         )
                     })
-                    .when(!self.attached_files.is_empty() || self.uploading_file, |el| {
+                    .when(!self.attached_files.is_empty() || self.uploading_count > 0, |el| {
                         el.child(
                             div()
                                 .px_3()
@@ -1509,7 +1511,7 @@ impl YukiDesktopApp {
                                                 .child("×"),
                                         )
                                 }))
-                                .when(self.uploading_file, |el| {
+                                .when(self.uploading_count > 0, |el| {
                                     el.child(
                                         div()
                                             .px_2()
@@ -1531,8 +1533,8 @@ impl YukiDesktopApp {
                             .flex()
                             .items_end()
                             .gap_2()
-                            .child(div().flex_1().child(Textarea::new(&self.chat_input)))
-                            .when(self.is_current_streaming(), |el| {
+                            .child(div().flex_1().min_w_0().child(Textarea::new(&self.chat_input)))
+                            .when(self.is_current_busy(), |el| {
                                 el.child(
                                     Button::new("chat-stop-btn")
                                         .ghost()
@@ -1547,7 +1549,7 @@ impl YukiDesktopApp {
                                 Button::new("chat-send-btn")
                                     .primary()
                                     .small()
-                                    .label("发送")
+                                    .label(if self.is_current_busy() { "引导" } else { "发送" })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.send_chat_from_input_with_window(window, cx);
                                     })),
@@ -1940,7 +1942,22 @@ impl YukiDesktopApp {
                                     .child("置顶（📌）的核心记忆会在每次对话与子智能体执行时自动注入"),
                             ),
                     )
-                    .child(div().w(px(260.)).child(Input::new(&self.mem_search_input))),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("mem-consolidate-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("整理合并")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.consolidate_memories_now(cx);
+                                    })),
+                            )
+                            .child(div().w(px(240.)).child(Input::new(&self.mem_search_input))),
+                    ),
             )
             .child(
                 div()
@@ -2260,8 +2277,18 @@ impl YukiDesktopApp {
                                                     })
                                                     .into_any_element()
                                             } else {
-                                                render_markdown(p, 5100, &t.result)
-                                                    .into_any_element()
+                                                let (sub_t, body_ss) = self.cached_markdown_parts(
+                                                    &format!("task-{}", t.id),
+                                                    &t.result,
+                                                );
+                                                render_markdown(
+                                                    p,
+                                                    &format!("task-{}", t.id),
+                                                    sub_t,
+                                                    body_ss,
+                                                    &self.config.server_url,
+                                                )
+                                                .into_any_element()
                                             }),
                                     ),
                             ),
@@ -2484,17 +2511,22 @@ impl YukiDesktopApp {
         ];
 
         div()
+            .id("settings-scroll")
             .size_full()
-            .p_5()
-            .flex()
-            .flex_col()
-            .gap_4()
+            .overflow_y_scroll()
             .child(
                 div()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("连接、模型与思考等级设置"),
-            )
+                    .w_full()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("连接、模型与思考等级设置"),
+                    )
             .child(
                 div()
                     .max_w(px(640.))
@@ -2669,7 +2701,8 @@ impl YukiDesktopApp {
             )
             .child(self.render_codex_settings_card(p, cx))
             .child(self.render_pc_bridge_settings_card(p, cx))
-            .child(self.render_update_settings_card(p, cx))
+            .child(self.render_update_settings_card(p, cx)),
+        )
     }
 
     fn render_pc_bridge_settings_card(
@@ -2882,10 +2915,7 @@ impl YukiDesktopApp {
                                             .xsmall()
                                             .label("打开授权页面")
                                             .on_click(move |_, _, _| {
-                                                #[cfg(windows)]
-                                                let _ = std::process::Command::new("cmd")
-                                                    .args(["/C", "start", "", &u_clone])
-                                                    .spawn();
+                                                crate::platform::open_url_native(&u_clone);
                                             }),
                                     )
                                 }),
@@ -3112,10 +3142,7 @@ impl YukiDesktopApp {
                                     .small()
                                     .label("GitHub Releases")
                                     .on_click(|_, _, _| {
-                                        #[cfg(windows)]
-                                        let _ = std::process::Command::new("cmd")
-                                            .args(["/C", "start", "", REPO_URL])
-                                            .spawn();
+                                        crate::platform::open_url_native(REPO_URL);
                                     }),
                             ),
                     ),
@@ -3333,7 +3360,12 @@ impl YukiDesktopApp {
                             )
                         })
                         .when(!m.content.is_empty(), |el| {
-                            el.child(render_selectable_plain(p, ("msg-u-tv", idx), &m.content))
+                            let plain_ss = self.cached_plain_html(&m.id, &m.content);
+                            el.child(render_selectable_plain(
+                                p,
+                                SharedString::from(format!("u-{}", m.id)),
+                                plain_ss,
+                            ))
                         }),
                 )
                 .when(!m.content.is_empty(), |el| {
@@ -3394,18 +3426,18 @@ impl YukiDesktopApp {
                             .border_color(p.border_strong),
                     )
                     .when(
-                        open_target.starts_with("http://") || open_target.starts_with("https://"),
+                        open_target.starts_with("http://")
+                            || open_target.starts_with("https://")
+                            || open_target.starts_with('/'),
                         |el| {
+                            let server_base = self.config.server_url.clone();
                             el.child(
                                 Button::new(("img-open-ext", idx))
                                     .ghost()
                                     .xsmall()
                                     .label("在浏览器打开原图")
                                     .on_click(move |_, _, _| {
-                                        #[cfg(windows)]
-                                        let _ = std::process::Command::new("cmd")
-                                            .args(["/C", "start", "", &open_target])
-                                            .spawn();
+                                        crate::markdown::open_url(&open_target, &server_base);
                                     }),
                             )
                         },
@@ -3414,7 +3446,14 @@ impl YukiDesktopApp {
         }
 
         if !m.content.is_empty() {
-            col = col.child(render_markdown(p, idx, &m.content));
+            let (sub_t, body_ss) = self.cached_markdown_parts(&m.id, &m.content);
+            col = col.child(render_markdown(
+                p,
+                &m.id,
+                sub_t,
+                body_ss,
+                &self.config.server_url,
+            ));
             if !is_active_stream {
                 let full_copy = m.content.clone();
                 col = col.child(

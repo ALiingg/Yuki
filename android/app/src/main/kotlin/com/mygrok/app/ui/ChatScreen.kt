@@ -2,6 +2,7 @@ package com.mygrok.app.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,12 +23,12 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -97,10 +98,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -115,6 +116,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.mygrok.app.data.AppSettings
 import com.mygrok.app.data.ConversationItem
 import com.mygrok.app.data.MemoryItem
@@ -145,6 +147,8 @@ import com.mygrok.app.update.AppUpdater
 import com.mygrok.app.update.UpdateState
 import com.mygrok.app.voice.ContinuousVoiceController
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -156,12 +160,17 @@ fun ChatScreen(
     onStopSpeaking: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
-    val voiceState by voiceController.state.collectAsState()
+    // Isolate voice RMS updates from ChatScreen root so 60Hz audio waves never recompose the message list
+    val isVoiceActiveFlow = remember(voiceController) {
+        voiceController.state.map { it.isActive }.distinctUntilChanged()
+    }
+    val isVoiceActive by isVoiceActiveFlow.collectAsState(initial = false)
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+    val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
 
     var showSettings by remember { mutableStateOf(false) }
@@ -174,20 +183,26 @@ fun ChatScreen(
         state.subagentTasks.filter { it.status == "running" }
     }
 
-    val isNearBottom by remember {
+    val nearBottomPx = remember(density) { with(density) { 80.dp.roundToPx() } }
+    val isNearBottom by remember(nearBottomPx) {
         derivedStateOf {
             val layout = listState.layoutInfo
             val total = layout.totalItemsCount
-            if (total == 0) true
-            else {
-                val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
-                lastVisible >= total - 2
+            if (total == 0) {
+                true
+            } else if (!listState.canScrollForward) {
+                true
+            } else {
+                val last = layout.visibleItemsInfo.lastOrNull()
+                last != null &&
+                    last.index >= total - 1 &&
+                    (last.offset + last.size) <= (layout.viewportEndOffset + nearBottomPx)
             }
         }
     }
 
-    LaunchedEffect(voiceState.isActive) {
-        viewModel.voiceModeActive = voiceState.isActive
+    LaunchedEffect(isVoiceActive) {
+        viewModel.voiceModeActive = isVoiceActive
     }
 
     val photoPicker = rememberLauncherForActivityResult(
@@ -211,7 +226,7 @@ fun ChatScreen(
     }
 
     fun toggleVoiceMode() {
-        if (voiceState.isActive) {
+        if (isVoiceActive) {
             voiceController.stopVoiceMode()
         } else {
             val granted = ContextCompat.checkSelfPermission(
@@ -226,35 +241,42 @@ fun ChatScreen(
         }
     }
 
-    // Smoothly snap to the bottom anchor when switching bots or new messages arrive
-    LaunchedEffect(state.currentConversationId, state.messages.size, state.messages.lastOrNull()?.id) {
+    // Snap cleanly to the bottom_anchor item when switching bots or new messages arrive
+    LaunchedEffect(state.currentConversationId, state.messages.size) {
         if (state.messages.isNotEmpty()) {
-            val lastIdx = listState.layoutInfo.totalItemsCount - 1
-            listState.scrollToItem(if (lastIdx >= 0) lastIdx else state.messages.size, Int.MAX_VALUE)
+            val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(state.messages.size)
+            listState.scrollToItem(lastIdx, 0)
         }
     }
 
-    // Keep latest messages pinned right above the rising soft keyboard whenever the input box opens
-    val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
-    var prevImeBottomPx by remember { mutableIntStateOf(0) }
-    LaunchedEffect(imeBottomPx) {
-        if (imeBottomPx > prevImeBottomPx && state.messages.isNotEmpty()) {
-            val lastIdx = listState.layoutInfo.totalItemsCount - 1
-            if (lastIdx >= 0) {
-                listState.scrollToItem(lastIdx, Int.MAX_VALUE)
+    // Observe IME height via snapshotFlow inside LaunchedEffect so keyboard animation frames
+    // do NOT recompose the entire ChatScreen; only scroll if user was near bottom when IME opened.
+    val imeInsets = WindowInsets.ime
+    LaunchedEffect(imeInsets, density) {
+        var prevIme = 0
+        var wasNearBottomOnOpen = true
+        snapshotFlow { imeInsets.getBottom(density) }.collect { curIme ->
+            if (prevIme == 0 && curIme > 0) {
+                wasNearBottomOnOpen = isNearBottom
             }
+            if (curIme > prevIme && wasNearBottomOnOpen && state.messages.isNotEmpty()) {
+                val lastIdx = listState.layoutInfo.totalItemsCount - 1
+                if (lastIdx >= 0) {
+                    listState.scrollToItem(lastIdx, 0)
+                }
+            }
+            prevIme = curIme
         }
-        prevImeBottomPx = imeBottomPx
     }
 
-    // Follow streaming growth cleanly without cancelling animations every token
+    // Follow streaming growth cleanly without fighting manual scroll-up
     LaunchedEffect(state.isStreaming) {
         if (state.isStreaming) {
             viewModel.streamingText.collect { text ->
-                if (text.isNotEmpty() && isNearBottom) {
+                if (text.isNotEmpty() && isNearBottom && !listState.isScrollInProgress) {
                     val lastIdx = listState.layoutInfo.totalItemsCount - 1
                     if (lastIdx >= 0) {
-                        listState.scrollToItem(lastIdx)
+                        listState.scrollToItem(lastIdx, 0)
                     }
                 }
             }
@@ -339,11 +361,12 @@ fun ChatScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 val iconKey = if (isMaster) "snowflake" else resolveBotIconKey(conv.avatar, conv.roleDesc, conv.title)
+                                val drawerVisible = drawerState.isOpen || drawerState.isAnimationRunning
                                 BotVectorBadge(
                                     iconKey = iconKey,
                                     badgeSize = 34.dp,
                                     highlighted = isMaster || isRunning,
-                                    running = isRunning
+                                    running = isRunning && drawerVisible
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
@@ -463,8 +486,8 @@ fun ChatScreen(
                     .fillMaxSize()
                     .background(GrokBlack)
                     .padding(padding)
+                    .consumeWindowInsets(padding)
                     .imePadding()
-                    .navigationBarsPadding()
             ) {
                 SubagentLiveIsland(
                     runningTasks = runningTasks,
@@ -567,7 +590,7 @@ fun ChatScreen(
                 if (state.messages.isEmpty()) {
                     EmptyWelcomeView(
                         modifier = Modifier.weight(1f),
-                        isVoiceActive = voiceState.isActive,
+                        isVoiceActive = isVoiceActive,
                         onQuickPrompt = { viewModel.sendMessage(it) },
                         onStartVoice = { toggleVoiceMode() }
                     )
@@ -615,9 +638,14 @@ fun ChatScreen(
                                     isActiveStream = isActiveStream,
                                     streamingTextFlow = if (isActiveStream) viewModel.streamingText else null,
                                     liveStatus = if (isActiveStream) state.liveStatus else null,
+                                    serverBaseUrl = state.settings.serverUrl,
+                                    authToken = state.settings.authToken,
                                     botIconKey = activeBotIconKey,
                                     botName = activeBotName,
-                                    onCopy = { text -> clipboard.setText(AnnotatedString(text)) },
+                                    onCopy = { text ->
+                                        clipboard.setText(AnnotatedString(text))
+                                        Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
+                                    },
                                     onSpeak = { text -> onSpeakText(text) }
                                 )
                             }
@@ -671,11 +699,14 @@ fun ChatScreen(
                     }
                 }
 
-                GrokVoiceLivePanel(
-                    voiceState = voiceState,
-                    onInterrupt = onStopSpeaking,
-                    onClose = { voiceController.stopVoiceMode() }
-                )
+                if (isVoiceActive) {
+                    val liveVoiceState by voiceController.state.collectAsState()
+                    GrokVoiceLivePanel(
+                        voiceState = liveVoiceState,
+                        onInterrupt = onStopSpeaking,
+                        onClose = { voiceController.stopVoiceMode() }
+                    )
+                }
 
                 val composerBot = state.conversations.firstOrNull { it.id == state.currentConversationId }
                 val composerPlaceholder = if (composerBot != null && composerBot.kind != "master") {
@@ -691,7 +722,7 @@ fun ChatScreen(
                     attachedFiles = state.attachedFiles,
                     uploadingFile = state.uploadingFile,
                     isStreaming = state.isStreaming,
-                    isVoiceActive = voiceState.isActive,
+                    isVoiceActive = isVoiceActive,
                     onInputChange = { viewModel.updateInput(it) },
                     onPickFile = { filePicker.launch(arrayOf("*/*")) },
                     onRemoveFile = { viewModel.removeAttachedFile(it) },
@@ -700,16 +731,6 @@ fun ChatScreen(
                     },
                     onClearImage = { viewModel.clearAttachedImage() },
                     onToggleVoice = { toggleVoiceMode() },
-                    onInputFocused = {
-                        if (state.messages.isNotEmpty()) {
-                            scope.launch {
-                                val lastIdx = listState.layoutInfo.totalItemsCount - 1
-                                if (lastIdx >= 0) {
-                                    listState.animateScrollToItem(lastIdx, Int.MAX_VALUE)
-                                }
-                            }
-                        }
-                    },
                     onSend = { viewModel.sendMessage() },
                     onStop = { viewModel.stopStreaming() }
                 )
@@ -836,6 +857,7 @@ fun ChatScreen(
             tasks = state.subagentTasks,
             memories = state.memories,
             reminders = state.reminders,
+            serverBaseUrl = state.settings.serverUrl,
             onDismiss = { showHubSheet = false },
             onDeleteTask = { viewModel.deleteTask(it) },
             onAddMemory = { viewModel.addMemory(it) },
@@ -1026,11 +1048,39 @@ private fun ExecutionTraceBlock(
 }
 
 @Composable
+private fun rememberResolvedImageModel(
+    rawUrl: String?,
+    serverBaseUrl: String,
+    authToken: String
+): Any? {
+    val ctx = LocalContext.current
+    return remember(rawUrl, serverBaseUrl, authToken) {
+        val url = rawUrl?.trim().orEmpty()
+        if (url.isEmpty()) return@remember null
+        if (url.startsWith("data:") || url.startsWith("content:") || url.startsWith("file:")) {
+            return@remember url
+        }
+        val resolved = if (url.startsWith("/") && serverBaseUrl.isNotBlank()) {
+            serverBaseUrl.trimEnd('/') + url
+        } else {
+            url
+        }
+        val builder = ImageRequest.Builder(ctx).data(resolved).crossfade(true)
+        if (authToken.isNotBlank() && resolved.startsWith(serverBaseUrl.trimEnd('/'))) {
+            builder.addHeader("Authorization", "Bearer ${authToken.trim()}")
+        }
+        builder.build()
+    }
+}
+
+@Composable
 private fun MessageBubble(
     message: MessageItem,
     isActiveStream: Boolean,
     streamingTextFlow: StateFlow<String>?,
     liveStatus: String?,
+    serverBaseUrl: String = "",
+    authToken: String = "",
     botIconKey: String = "snowflake",
     botName: String = "Yuki",
     onCopy: (String) -> Unit,
@@ -1043,6 +1093,7 @@ private fun MessageBubble(
         ""
     }
     val displayContent = if (isActiveStream && streamed.isNotEmpty()) streamed else message.content
+    val imageModel = rememberResolvedImageModel(message.imageUrl, serverBaseUrl, authToken)
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1059,7 +1110,7 @@ private fun MessageBubble(
             )
         }
 
-        if (displayContent.isBlank() && message.imageUrl.isNullOrBlank()) {
+        if (displayContent.isBlank() && imageModel == null) {
             return
         }
 
@@ -1078,9 +1129,9 @@ private fun MessageBubble(
                     .border(1.dp, GrokBorder, bubbleShape)
             ) {
                 Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp)) {
-                    if (!message.imageUrl.isNullOrBlank()) {
+                    if (imageModel != null) {
                         AsyncImage(
-                            model = message.imageUrl,
+                            model = imageModel,
                             contentDescription = "图片",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
@@ -1115,9 +1166,9 @@ private fun MessageBubble(
                     .fillMaxWidth()
                     .padding(horizontal = 4.dp, vertical = 2.dp)
             ) {
-                if (!message.imageUrl.isNullOrBlank()) {
+                if (imageModel != null) {
                     AsyncImage(
-                        model = message.imageUrl,
+                        model = imageModel,
                         contentDescription = "图片",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
@@ -1131,7 +1182,7 @@ private fun MessageBubble(
 
                 if (displayContent.isNotBlank()) {
                     SelectionContainer {
-                        MarkdownText(markdown = displayContent)
+                        MarkdownText(markdown = displayContent, serverBaseUrl = serverBaseUrl)
                     }
                 }
 
@@ -1167,7 +1218,6 @@ private fun FloatingPillComposer(
     onPickImage: () -> Unit,
     onClearImage: () -> Unit,
     onToggleVoice: () -> Unit,
-    onInputFocused: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit
 ) {
@@ -1301,11 +1351,7 @@ private fun FloatingPillComposer(
                             focusedTextColor = GrokTextPrimary,
                             unfocusedTextColor = GrokTextPrimary
                         ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .onFocusChanged { focusState ->
-                                if (focusState.isFocused) onInputFocused()
-                            }
+                        modifier = Modifier.weight(1f)
                     )
 
                     IconButton(
@@ -1583,6 +1629,7 @@ private fun YukiHubSheet(
     tasks: List<SubagentTaskItem>,
     memories: List<MemoryItem>,
     reminders: List<ReminderItem>,
+    serverBaseUrl: String = "",
     onDismiss: () -> Unit,
     onDeleteTask: (String) -> Unit,
     onAddMemory: (String) -> Unit,
@@ -1790,7 +1837,7 @@ private fun YukiHubSheet(
                         }
                     }
                     if (t.result.isNotBlank()) {
-                        MarkdownText(markdown = t.result)
+                        MarkdownText(markdown = t.result, serverBaseUrl = serverBaseUrl)
                     } else {
                         Text("暂无输出结果", color = GrokTextSecondary, fontSize = 13.sp)
                     }

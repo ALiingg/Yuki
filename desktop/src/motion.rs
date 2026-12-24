@@ -319,13 +319,14 @@ fn paint_snowflake(
         }
 
         // Smooth continuous cosine-gradient highlight gliding seamlessly around the full circle
-        let step = (2.0 * PI) / segs as f32;
-        for i in 0..segs {
+        let segs_hi: usize = 18;
+        let step = (2.0 * PI) / segs_hi as f32;
+        for i in 0..segs_hi {
             let a0 = (i as f32) * step;
-            let a1 = a0 + step * 1.15; // slight overlap avoids hairline gaps
+            let a1 = a0 + step * 1.18; // slight overlap avoids hairline gaps
             let amid = a0 + step * 0.5;
             let wave = ((1.0 + (amid - orbit_angle).cos()) * 0.5).powf(2.4);
-            if wave < 0.04 {
+            if wave < 0.08 {
                 continue;
             }
             let mut seg = PathBuilder::stroke(px(ring_sw));

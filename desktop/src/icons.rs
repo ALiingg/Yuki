@@ -408,12 +408,14 @@ pub fn bot_vector_badge_animated(
                     }
 
                     // Smooth continuous luminous wave gliding seamlessly 360°
-                    for i in 0..segs {
-                        let a0 = (i as f32) * step;
-                        let a1 = a0 + step * 1.15;
-                        let amid = a0 + step * 0.5;
+                    let segs_hi: usize = 18;
+                    let step_hi = (2.0 * PI) / segs_hi as f32;
+                    for i in 0..segs_hi {
+                        let a0 = (i as f32) * step_hi;
+                        let a1 = a0 + step_hi * 1.18;
+                        let amid = a0 + step_hi * 0.5;
                         let wave = ((1.0 + (amid - orbit).cos()) * 0.5).powf(2.4);
-                        if wave < 0.04 {
+                        if wave < 0.08 {
                             continue;
                         }
                         let mut seg = PathBuilder::stroke(px(sw));

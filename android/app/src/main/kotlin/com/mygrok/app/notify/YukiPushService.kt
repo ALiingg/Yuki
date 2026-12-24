@@ -28,7 +28,7 @@ import kotlinx.coroutines.launch
  */
 class YukiPushService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val api = MyGrokApi()
+    private val api = MyGrokApi.shared
     private lateinit var store: SettingsStore
     private var sseJob: Job? = null
     private var catchupJob: Job? = null
@@ -38,16 +38,29 @@ class YukiPushService : Service() {
         store = SettingsStore(applicationContext)
         YukiNotifier.ensureChannels(applicationContext)
         val fgNotif = YukiNotifier.buildKeepAliveNotification(applicationContext, connected = false)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                KEEPALIVE_NOTIF_ID,
-                fgNotif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(KEEPALIVE_NOTIF_ID, fgNotif)
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    KEEPALIVE_NOTIF_ID,
+                    fgNotif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                )
+            } else {
+                startForeground(KEEPALIVE_NOTIF_ID, fgNotif)
+            }
+            true
+        }.getOrDefault(false)
+        if (!started) {
+            stopSelf()
+            return
         }
         startLoops()
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        sseJob?.cancel()
+        catchupJob?.cancel()
+        stopSelf(startId)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -233,7 +246,9 @@ class YukiBootReceiver : BroadcastReceiver() {
         val action = intent?.action ?: return
         if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
             YukiPollWorker.schedule(context)
-            YukiPushService.syncState(context)
+            // On Android 15+, background FGS start from BOOT_COMPLETED may be restricted;
+            // attempt safely and rely on YukiPollWorker until user opens the app.
+            runCatching { YukiPushService.syncState(context) }
         }
     }
 }

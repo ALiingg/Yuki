@@ -1,6 +1,8 @@
 package com.mygrok.app.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -22,6 +24,10 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class MyGrokApi {
+    companion object {
+        val shared: MyGrokApi by lazy { MyGrokApi() }
+    }
+
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -324,6 +330,47 @@ class MyGrokApi {
             }
         }
 
+    suspend fun steerTurn(
+        settings: AppSettings,
+        convId: String,
+        message: String,
+        imageBase64: String? = null,
+        attachments: List<UploadedFileItem> = emptyList()
+    ): Boolean = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            put("message", message)
+            if (!imageBase64.isNullOrBlank()) put("image_base64", imageBase64)
+            if (attachments.isNotEmpty()) {
+                putJsonArray("attachments") {
+                    attachments.forEach { att ->
+                        addJsonObject {
+                            put("path", att.path)
+                            put("abs_path", att.absPath)
+                            put("filename", att.filename)
+                            put("size", att.size)
+                            put("sha256", att.sha256)
+                            put("url", att.url)
+                            put("is_text", att.isText)
+                            put("text_preview", att.textPreview)
+                        }
+                    }
+                }
+            }
+        }.toString()
+        val req = Request.Builder()
+            .url("${baseUrl(settings)}/api/turns/$convId/steer")
+            .withAuth(settings)
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@withContext false
+            val body = resp.body?.string().orEmpty()
+            runCatching {
+                json.parseToJsonElement(body).jsonObject["steered"]?.jsonPrimitive?.content == "true"
+            }.getOrDefault(false)
+        }
+    }
+
     suspend fun markNotificationsRead(settings: AppSettings, ids: List<String>) =
         withContext(Dispatchers.IO) {
             val payload = buildJsonObject {
@@ -349,13 +396,22 @@ class MyGrokApi {
             .get()
             .build()
 
-        eventClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-            val source = resp.body?.source() ?: return@use
-            var currentEvent = ""
-            while (!source.exhausted()) {
-                val line = source.readUtf8Line() ?: break
-                when {
+        val call = eventClient.newCall(req)
+        val reg = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                val source = resp.body?.source() ?: return@use
+                var currentEvent = ""
+                while (!source.exhausted()) {
+                    val line = source.readUtf8Line() ?: break
+                    if (line.isEmpty()) {
+                        currentEvent = ""
+                        continue
+                    }
+                    when {
                     line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
                     line.startsWith("data:") -> {
                         val raw = line.removePrefix("data:").trim()
@@ -461,6 +517,9 @@ class MyGrokApi {
                     }
                 }
             }
+            }
+        } finally {
+            reg?.dispose()
         }
     }.flowOn(Dispatchers.IO)
 
@@ -528,36 +587,46 @@ class MyGrokApi {
             .post(payload.toRequestBody(jsonMediaType))
             .build()
 
-        streamClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                val errBody = resp.body?.string().orEmpty()
-                emit(StreamEvent.Error("服务器返回 HTTP ${resp.code}: $errBody"))
-                return@use
-            }
-            val source = resp.body?.source() ?: run {
-                emit(StreamEvent.Error("空响应体"))
-                return@use
-            }
+        val call = streamClient.newCall(req)
+        val reg = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errBody = resp.body?.string().orEmpty()
+                    emit(StreamEvent.Error("服务器返回 HTTP ${resp.code}: $errBody"))
+                    return@use
+                }
+                val source = resp.body?.source() ?: run {
+                    emit(StreamEvent.Error("空响应体"))
+                    return@use
+                }
 
-            var currentEvent = ""
-            while (!source.exhausted()) {
-                val line = source.readUtf8Line() ?: break
-                when {
-                    line.startsWith("event:") -> {
-                        currentEvent = line.removePrefix("event:").trim()
+                var currentEvent = ""
+                while (!source.exhausted()) {
+                    val line = source.readUtf8Line() ?: break
+                    if (line.isEmpty()) {
+                        currentEvent = ""
+                        continue
                     }
-                    line.startsWith("data:") -> {
-                        val raw = line.removePrefix("data:").trim()
-                        if (raw.isEmpty()) continue
-                        runCatching {
-                            val obj = json.parseToJsonElement(raw).jsonObject
-                            when (currentEvent) {
-                                "meta" -> emit(
-                                    StreamEvent.Meta(
-                                        conversationId = obj["conversation_id"]?.jsonPrimitive?.content.orEmpty(),
-                                        persona = obj["persona"]?.jsonPrimitive?.content.orEmpty()
+                    when {
+                        line.startsWith("event:") -> {
+                            currentEvent = line.removePrefix("event:").trim()
+                        }
+                        line.startsWith("data:") -> {
+                            val raw = line.removePrefix("data:").trim()
+                            if (raw.isEmpty()) continue
+                            runCatching {
+                                val obj = json.parseToJsonElement(raw).jsonObject
+                                when (currentEvent) {
+                                    "meta" -> emit(
+                                        StreamEvent.Meta(
+                                            conversationId = obj["conversation_id"]?.jsonPrimitive?.content.orEmpty(),
+                                            persona = obj["persona"]?.jsonPrimitive?.content.orEmpty(),
+                                            messageId = obj["message_id"]?.jsonPrimitive?.content.orEmpty()
+                                        )
                                     )
-                                )
                                 "status" -> emit(
                                     StreamEvent.Status(obj["text"]?.jsonPrimitive?.content.orEmpty())
                                 )
@@ -593,6 +662,9 @@ class MyGrokApi {
                     }
                 }
             }
+            }
+        } finally {
+            reg?.dispose()
         }
     }.flowOn(Dispatchers.IO)
 }

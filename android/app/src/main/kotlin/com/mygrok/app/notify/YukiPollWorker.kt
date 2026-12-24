@@ -20,7 +20,7 @@ class YukiPollWorker(
     override suspend fun doWork(): Result {
         val store = SettingsStore(applicationContext)
         val settings = store.load()
-        val api = MyGrokApi()
+        val api = MyGrokApi.shared
         return runCatching {
             val cursor = store.getLastNotifCursor()
             if (cursor.isBlank()) {

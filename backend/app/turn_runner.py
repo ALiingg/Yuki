@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator
 
 from .agent import stream_chat_turn
+from .codex_runtime import persist_data_url_image
 from .db import Database
 from .subagents import event_bus
 
@@ -37,6 +38,7 @@ class ActiveTurn:
     done: bool = False
     replaced: bool = False
     subscribers: list[asyncio.Queue[str | None]] = field(default_factory=list)
+    steer_queue: asyncio.Queue[dict[str, Any] | None] = field(default_factory=asyncio.Queue)
     task: asyncio.Task[Any] | None = None
 
     def snapshot(self) -> dict[str, Any]:
@@ -68,6 +70,82 @@ def cancel_active_turn(conversation_id: str) -> bool:
         turn.task.cancel()
         return True
     return False
+
+
+async def steer_active_turn(
+    *,
+    database: Database,
+    conversation_id: str,
+    user_message: str,
+    image_base64: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Inject a live user steer message into a running turn WITHOUT interrupting or wiping its trace."""
+    turn = _ACTIVE_TURNS.get(conversation_id)
+    if not turn or turn.done:
+        return {"steered": False, "reason": "no_active_turn"}
+
+    att_list = attachments or []
+    display_content = user_message.strip()
+    att_ctx = ""
+    if att_list:
+        summary_lines = []
+        detail_blocks = []
+        for att in att_list:
+            fname = str(att.get("filename") or "file")
+            rel_p = str(att.get("path") or "")
+            abs_p = str(att.get("abs_path") or (f"/app/workspace/{rel_p}" if rel_p else ""))
+            sz = int(att.get("size") or 0)
+            sz_str = f"{sz / 1024:.1f} KB" if sz >= 1024 else f"{sz} B"
+            summary_lines.append(f"📎 {fname} ({sz_str}) -> {rel_p}")
+            detail_blocks.append(f"### 上传文件：{fname}\n- 容器绝对路径：`{abs_p}`\n")
+        if "📎 " not in display_content:
+            display_content = f"{display_content}\n\n" + "\n".join(summary_lines)
+        att_ctx = "\n\n【用户追加上传的文件】\n" + "\n".join(detail_blocks)
+
+    img_data_url = (
+        image_base64
+        if (image_base64 and image_base64.startswith("data:"))
+        else (f"data:image/jpeg;base64,{image_base64}" if image_base64 else None)
+    )
+    full_prompt = user_message.strip() + att_ctx
+
+    loop = asyncio.get_running_loop()
+    ack: asyncio.Future[bool] = loop.create_future()
+    await turn.steer_queue.put(
+        {
+            "prompt": full_prompt,
+            "display": user_message.strip(),
+            "image_data_url": img_data_url,
+            "ack": ack,
+        }
+    )
+    try:
+        accepted = bool(await asyncio.wait_for(ack, timeout=6.0))
+    except Exception:
+        accepted = False
+
+    if not accepted:
+        return {"steered": False, "reason": "steer_not_accepted"}
+
+    stored_img_url = img_data_url
+    if img_data_url:
+        persisted = persist_data_url_image(img_data_url, prefix="steer_img")
+        if persisted and persisted.get("url"):
+            stored_img_url = persisted["url"]
+
+    saved_user = database.add_message(
+        conversation_id=conversation_id,
+        role="user",
+        content=display_content,
+        image_url=stored_img_url,
+    )
+    return {
+        "steered": True,
+        "conversation_id": conversation_id,
+        "message_id": turn.message_id,
+        "user_message": saved_user,
+    }
 
 
 def _parse_sse_frame(frame: str) -> tuple[str, dict[str, Any] | None]:
@@ -152,6 +230,7 @@ def start_detached_chat_turn(
                 enable_search=enable_search,
                 reasoning_effort_override=reasoning_effort_override,
                 message_id=message_id,
+                steer_queue=turn.steer_queue,
             )
             async for frame in gen:
                 _fanout(turn, frame)
@@ -250,15 +329,16 @@ def start_detached_chat_turn(
                             },
                         )
         except asyncio.CancelledError:
-            # Explicit user cancel via POST /api/turns/{conv_id}/cancel: save partial reply if any
+            # Explicit user cancel via POST /api/turns/{conv_id}/cancel:
+            # ALWAYS preserve partial reply AND/OR accumulated thinking/tool_events so traces never vanish!
             partial = turn.content.strip()
             saved_partial = None
-            if partial and turn.conversation_id and database.get_conversation(turn.conversation_id):
+            if (partial or turn.tool_events or turn.image_url) and turn.conversation_id and database.get_conversation(turn.conversation_id):
                 try:
                     saved_partial = database.add_message(
                         conversation_id=turn.conversation_id,
                         role="assistant",
-                        content=partial,
+                        content=partial or "（已中止，以上为已执行的思考与工具调用记录）",
                         image_url=turn.image_url,
                         tool_events=turn.tool_events,
                         message_id=message_id,
@@ -292,6 +372,15 @@ def start_detached_chat_turn(
                 )
         finally:
             turn.done = True
+            while not turn.steer_queue.empty():
+                try:
+                    pending_req = turn.steer_queue.get_nowait()
+                    if isinstance(pending_req, dict):
+                        ack_fut = pending_req.get("ack")
+                        if ack_fut and not ack_fut.done():
+                            ack_fut.set_result(False)
+                except Exception:
+                    break
             _fanout(turn, None)
             if _ACTIVE_TURNS.get(current_key) is turn:
                 _ACTIVE_TURNS.pop(current_key, None)

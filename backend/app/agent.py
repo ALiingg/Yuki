@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import AsyncGenerator
 from datetime import datetime
@@ -7,7 +8,7 @@ from zoneinfo import ZoneInfo
 from openai import AsyncOpenAI, BadRequestError
 
 from app.automemory import schedule_auto_memory
-from app.codex_runtime import get_codex_status, stream_codex_turn
+from app.codex_runtime import get_codex_status, persist_data_url_image, stream_codex_turn
 from app.config import settings
 from app.db import Database
 from app.personas import get_persona
@@ -70,6 +71,7 @@ async def stream_chat_turn(
     reasoning_effort_override: str | None = None,
     client: AsyncOpenAI | None = None,
     message_id: str | None = None,
+    steer_queue: asyncio.Queue[dict[str, Any] | None] | None = None,
 ) -> AsyncGenerator[str, None]:
     cfg = database.effective_config()
 
@@ -120,11 +122,19 @@ async def stream_chat_turn(
         if (image_base64 and image_base64.startswith("data:"))
         else (f"data:image/jpeg;base64,{image_base64}" if image_base64 else None)
     )
+    # Persist user image to workspace uploads/ and store a compact `/api/uploads/...` URL
+    # in SQLite so `/api/conversations/{id}/messages` stays lightweight (~40KB instead of 450KB!).
+    stored_img_url = user_img_data_url
+    if user_img_data_url:
+        persisted = persist_data_url_image(user_img_data_url, prefix="user_img")
+        if persisted and persisted.get("url"):
+            stored_img_url = persisted["url"]
+
     saved_user = database.add_message(
         conversation_id=conversation_id,
         role="user",
         content=user_display_content,
-        image_url=user_img_data_url,
+        image_url=stored_img_url,
     )
     if from_dingtalk and isinstance(saved_user, dict):
         event_bus.publish(
@@ -145,7 +155,14 @@ async def stream_chat_turn(
                 "spoken_summary": "",
             },
         )
-    yield _sse("meta", {"conversation_id": conversation_id, "persona": persona_id})
+    yield _sse(
+        "meta",
+        {
+            "conversation_id": conversation_id,
+            "persona": persona_id,
+            "message_id": message_id or "",
+        },
+    )
 
     # 3. Build STATIC system prompt (Core Memory + Persona + Swarm Guide + Workspace) for high KV Cache hit rate,
     #    and DYNAMIC per-turn context (live time + Cross-Bot Episodic Feed + Hybrid Recalled Memories + Roster + Blackboards)
@@ -304,13 +321,17 @@ async def stream_chat_turn(
                 msg_text += attachment_llm_context
             if dynamic_ctx_suffix:
                 msg_text += dynamic_ctx_suffix
-        if msg["role"] == "user" and msg.get("image_url"):
+        if msg["role"] == "user" and (
+            (is_latest_user and user_img_data_url)
+            or (msg.get("image_url") and str(msg["image_url"]).startswith(("data:", "http://", "https://")))
+        ):
+            img_for_oai = user_img_data_url if (is_latest_user and user_img_data_url) else msg["image_url"]
             oai_messages.append(
                 {
                     "role": "user",
                     "content": [
                         {"type": "text", "text": msg_text or "请帮我看看这张图"},
-                        {"type": "image_url", "image_url": {"url": msg["image_url"]}},
+                        {"type": "image_url", "image_url": {"url": img_for_oai}},
                     ],
                 }
             )
@@ -402,6 +423,7 @@ async def stream_chat_turn(
                 sender_name=bot_display_name,
                 sender_session_id=conv.get("session_id") or "",
                 project_id=conv.get("project_id") or "general",
+                steer_queue=steer_queue,
             ):
                 ctype = cev.get("type")
                 if ctype == "thread" and cev.get("thread_id"):

@@ -616,12 +616,52 @@ mod win_impl {
             }
         });
     }
+
+    pub fn cleanup_tray() {
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_QUIT};
+        let raw = TRAY_HWND.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let hwnd = HWND(raw as *mut _);
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SUMMON_ID);
+                let nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: 1,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                let _ = PostMessageW(Some(hwnd), WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    pub fn open_url_native(target: &str) {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let op = to_wide("open");
+        let file = to_wide(trimmed);
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                PCWSTR(op.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use win_impl::{
-    bind_main_window_icon, hide_to_tray, pick_any_file_dialog, read_clipboard_files,
-    show_tray_notification, start_tray_and_hotkey,
+    bind_main_window_icon, cleanup_tray, hide_to_tray, open_url_native, pick_any_file_dialog,
+    read_clipboard_files, show_tray_notification, start_tray_and_hotkey,
 };
 
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
@@ -684,6 +724,15 @@ pub fn detect_display_refresh_hz() -> u32 {
 
 #[cfg(not(windows))]
 pub fn bind_main_window_icon() {}
+#[cfg(not(windows))]
+pub fn cleanup_tray() {}
+#[cfg(not(windows))]
+pub fn open_url_native(target: &str) {
+    let trimmed = target.trim();
+    if !trimmed.is_empty() {
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    }
+}
 #[cfg(not(windows))]
 pub fn hide_to_tray() {}
 #[cfg(not(windows))]

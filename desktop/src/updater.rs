@@ -170,7 +170,8 @@ pub async fn download_installer(
     let update_dir = std::env::temp_dir().join("yuki-update");
     tokio::fs::create_dir_all(&update_dir).await?;
     let file_path = update_dir.join(&info.asset_name);
-    let mut file = tokio::fs::File::create(&file_path).await?;
+    let part_path = update_dir.join(format!("{}.part", info.asset_name));
+    let mut file = tokio::fs::File::create(&part_path).await?;
 
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
@@ -196,10 +197,12 @@ pub async fn download_installer(
     if let Some(expected) = &info.expected_sha256 {
         let actual = format!("{:x}", hasher.finalize());
         if !actual.eq_ignore_ascii_case(expected) {
-            let _ = tokio::fs::remove_file(&file_path).await;
+            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(anyhow!("安装包 SHA-256 校验失败，已中止更新"));
         }
     }
+    let _ = tokio::fs::remove_file(&file_path).await;
+    tokio::fs::rename(&part_path, &file_path).await?;
     let _ = progress_tx.try_send(100);
     Ok(file_path)
 }

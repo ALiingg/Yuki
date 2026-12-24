@@ -44,29 +44,31 @@ class SettingsStore(context: Context) {
      * Per-device notification dedup shared between YukiPushService, YukiPollWorker, and ChatViewModel.
      * Returns true if this ID has NOT been shown on this phone before (and records it atomically).
      */
-    @Synchronized
     fun markNotifShownIfNew(id: String, createdAt: String = ""): Boolean {
         if (id.isBlank()) return false
-        val raw = prefs.getString(KEY_SHOWN_NOTIF_IDS, "") ?: ""
-        val list = if (raw.isBlank()) mutableListOf() else raw.split(",").filter { it.isNotBlank() }.toMutableList()
-        if (list.contains(id)) {
-            if (createdAt.isNotBlank()) setLastNotifCursor(createdAt)
-            return false
-        }
-        list.add(id)
-        val trimmed = if (list.size > 100) list.takeLast(100) else list
-        val editor = prefs.edit().putString(KEY_SHOWN_NOTIF_IDS, trimmed.joinToString(","))
-        if (createdAt.isNotBlank()) {
-            val cur = getLastNotifCursor()
-            if (cur.isBlank() || createdAt > cur) {
-                editor.putString(KEY_LAST_NOTIF_AT, createdAt)
+        synchronized(dedupLock) {
+            val raw = prefs.getString(KEY_SHOWN_NOTIF_IDS, "") ?: ""
+            val list = if (raw.isBlank()) mutableListOf() else raw.split(",").filter { it.isNotBlank() }.toMutableList()
+            if (list.contains(id)) {
+                if (createdAt.isNotBlank()) setLastNotifCursor(createdAt)
+                return false
             }
+            list.add(id)
+            val trimmed = if (list.size > 120) list.takeLast(120) else list
+            val editor = prefs.edit().putString(KEY_SHOWN_NOTIF_IDS, trimmed.joinToString(","))
+            if (createdAt.isNotBlank()) {
+                val cur = getLastNotifCursor()
+                if (cur.isBlank() || createdAt > cur) {
+                    editor.putString(KEY_LAST_NOTIF_AT, createdAt)
+                }
+            }
+            editor.apply()
+            return true
         }
-        editor.apply()
-        return true
     }
 
     companion object {
+        private val dedupLock = Any()
         private const val KEY_LAST_NOTIF_AT = "device_last_notif_created_at"
         private const val KEY_SHOWN_NOTIF_IDS = "device_shown_notif_ids"
     }

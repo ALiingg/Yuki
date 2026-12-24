@@ -18,6 +18,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import time
 import uuid
 from collections import deque
 from collections.abc import AsyncGenerator
@@ -65,9 +66,16 @@ _LOGIN_STATE: dict[str, Any] = {
     "last_error": "",
 }
 _LOGIN_PROC: asyncio.subprocess.Process | None = None
+_STATUS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_STATUS_CACHE_TTL = 30.0
 
 # Active app-server process manager (one shared process per turn or pooled)
 _CODEX_HOME = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+
+
+def invalidate_codex_status_cache() -> None:
+    _STATUS_CACHE["ts"] = 0.0
+    _STATUS_CACHE["data"] = None
 
 
 def _strip_ansi(s: str) -> str:
@@ -116,8 +124,23 @@ def _codex_bin() -> str | None:
     return shutil.which("codex")
 
 
-def get_codex_status() -> dict[str, Any]:
-    """Return safe Codex installation & login status (NEVER exposes auth tokens)."""
+def get_codex_status(force_refresh: bool = False) -> dict[str, Any]:
+    """Return safe Codex installation & login status (NEVER exposes auth tokens).
+
+    Uses a 30s TTL cache so `/health`, `/api/codex/status`, and every chat turn do NOT
+    block FastAPI's asyncio event loop for ~85ms running `codex login status` subprocesses.
+    """
+    now_m = time.monotonic()
+    in_login = bool(_LOGIN_STATE.get("in_progress"))
+    cached = _STATUS_CACHE.get("data")
+    if (
+        not force_refresh
+        and not in_login
+        and cached is not None
+        and (now_m - float(_STATUS_CACHE.get("ts") or 0.0)) < _STATUS_CACHE_TTL
+    ):
+        return dict(cached)
+
     bin_path = _codex_bin()
     installed = bool(bin_path)
     version = ""
@@ -164,7 +187,7 @@ def get_codex_status() -> dict[str, Any]:
         _LOGIN_STATE["in_progress"] = False
         _LOGIN_STATE["message"] = "Codex 设备码登录已成功！"
 
-    return {
+    result = {
         "installed": installed,
         "version": version,
         "logged_in": logged_in,
@@ -176,6 +199,9 @@ def get_codex_status() -> dict[str, Any]:
         "login_message": _LOGIN_STATE.get("message") or "",
         "last_error": _LOGIN_STATE.get("last_error") or "",
     }
+    _STATUS_CACHE["ts"] = now_m
+    _STATUS_CACHE["data"] = result
+    return dict(result)
 
 
 async def start_codex_device_login() -> dict[str, Any]:
@@ -257,10 +283,12 @@ async def start_codex_device_login() -> dict[str, Any]:
     except asyncio.TimeoutError:
         pass
 
-    return {"ok": True, **get_codex_status()}
+    invalidate_codex_status_cache()
+    return {"ok": True, **get_codex_status(force_refresh=True)}
 
 
 async def logout_codex() -> dict[str, Any]:
+    invalidate_codex_status_cache()
     bin_path = _codex_bin()
     if bin_path:
         try:
@@ -289,21 +317,33 @@ async def logout_codex() -> dict[str, Any]:
             "last_error": "",
         }
     )
-    return {"ok": True, **get_codex_status()}
+    return {"ok": True, **get_codex_status(force_refresh=True)}
 
 
-def _save_temp_image_for_codex(data_url: str) -> str | None:
-    """Persist a base64 image data-URL into workspace uploads/ so Codex `localImage` can read it."""
-    if not data_url.startswith("data:image/"):
+def persist_data_url_image(data_url: str, prefix: str = "chat_img") -> dict[str, str] | None:
+    """Persist a base64 image data-URL into workspace uploads/ and return {abs_path, url}."""
+    if not data_url or not data_url.startswith("data:image/"):
         return None
     try:
         header, b64 = data_url.split(";base64,", 1)
         ext = "png" if "png" in header else ("webp" if "webp" in header else "jpg")
         raw = base64.b64decode(b64.strip())
-        info = workspace.save_upload(f"codex_img_{uuid.uuid4().hex[:6]}.{ext}", raw)
-        return info.get("abs_path")
+        if not raw:
+            return None
+        info = workspace.save_upload(f"{prefix}_{uuid.uuid4().hex[:8]}.{ext}", raw)
+        return {
+            "abs_path": str(info.get("abs_path") or ""),
+            "url": str(info.get("url") or ""),
+            "path": str(info.get("path") or ""),
+        }
     except Exception:
         return None
+
+
+def _save_temp_image_for_codex(data_url: str) -> str | None:
+    """Persist a base64 image data-URL into workspace uploads/ so Codex `localImage` can read it."""
+    saved = persist_data_url_image(data_url, prefix="codex_img")
+    return saved["abs_path"] if saved and saved.get("abs_path") else None
 
 
 def _one_line(text: Any, limit: int = 104) -> str:
@@ -361,6 +401,7 @@ async def stream_codex_turn(
     sender_name: str = "Yuki",
     sender_session_id: str = "",
     project_id: str = "general",
+    steer_queue: asyncio.Queue[dict[str, Any] | None] | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Run one turn on native `codex app-server --listen stdio://` and yield structured events.
 
@@ -488,8 +529,63 @@ async def stream_codex_turn(
     stderr_task = asyncio.create_task(stderr_reader_loop())
     active_tid = (thread_id or "").strip()
     active_turn_id = ""
+    turn_ready = asyncio.Event()
     deltas: list[str] = []
     final_agent_text = ""
+
+    async def steer_pump_loop() -> None:
+        if steer_queue is None:
+            return
+        try:
+            await turn_ready.wait()
+            while True:
+                req = await steer_queue.get()
+                if req is None:
+                    break
+                fut = req.get("ack")
+                if not active_tid or not active_turn_id:
+                    if fut and not fut.done():
+                        fut.set_result(False)
+                    continue
+                s_text = str(req.get("prompt") or "").strip()
+                s_display = str(req.get("display") or s_text).strip()
+                s_img = req.get("image_data_url")
+                s_items: list[dict[str, Any]] = []
+                if s_text:
+                    s_items.append({"type": "text", "text": s_text})
+                if s_img:
+                    s_path = _save_temp_image_for_codex(str(s_img))
+                    if s_path:
+                        s_items.append({"type": "localImage", "path": s_path})
+                if not s_items:
+                    if fut and not fut.done():
+                        fut.set_result(False)
+                    continue
+                try:
+                    await rpc_call(
+                        "turn/steer",
+                        {
+                            "threadId": active_tid,
+                            "expectedTurnId": active_turn_id,
+                            "input": s_items,
+                        },
+                    )
+                    await notif_queue.put(
+                        {
+                            "method": "__yuki_steered",
+                            "params": {"text": _one_line(s_display, 92)},
+                        }
+                    )
+                    if fut and not fut.done():
+                        fut.set_result(True)
+                except Exception as exc:
+                    logger.info("Codex turn/steer failed: %s", exc)
+                    if fut and not fut.done():
+                        fut.set_result(False)
+        except asyncio.CancelledError:
+            raise
+
+    steer_task = asyncio.create_task(steer_pump_loop()) if steer_queue is not None else None
 
     try:
         # 1. Handshake
@@ -561,6 +657,7 @@ async def stream_codex_turn(
 
         t_res = await rpc_call("turn/start", turn_params)
         active_turn_id = str((t_res.get("turn") or {}).get("id") or "")
+        turn_ready.set()
 
         # 4. Pump live streaming notifications until turn/completed
         while True:
@@ -570,6 +667,12 @@ async def stream_codex_turn(
             method = str(msg.get("method") or "")
             params = msg.get("params") or {}
 
+            if method == "__yuki_steered":
+                st_txt = str(params.get("text") or "").strip()
+                if st_txt:
+                    yield {"type": "status", "text": f"Steered  {st_txt}"}
+                continue
+
             if method == "item/agentMessage/delta":
                 d = str(params.get("delta") or "")
                 if d:
@@ -578,6 +681,15 @@ async def stream_codex_turn(
 
             elif method == "item/started":
                 item = params.get("item") or {}
+                itype = str(item.get("type") or "")
+                # Insert a clean paragraph break when Codex starts a new agentMessage
+                # after intermediate commentary/tool calls so paragraphs never glue together!
+                if itype == "agentMessage" and deltas:
+                    tail_txt = "".join(deltas[-4:])
+                    if tail_txt and not tail_txt.endswith("\n\n"):
+                        sep = "\n" if tail_txt.endswith("\n") else "\n\n"
+                        deltas.append(sep)
+                        yield {"type": "delta", "text": sep}
                 trace_line = _format_codex_item_trace(item)
                 if trace_line:
                     yield {"type": "status", "text": trace_line}
@@ -635,6 +747,8 @@ async def stream_codex_turn(
         detail = f"{exc}" + (f" | {stderr_hint[:240]}" if stderr_hint else "")
         yield {"type": "error", "message": f"Codex 运行异常：{detail}"}
     finally:
+        if steer_task is not None:
+            steer_task.cancel()
         reader_task.cancel()
         stderr_task.cancel()
         if proc.returncode is None:
