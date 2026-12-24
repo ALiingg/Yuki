@@ -143,7 +143,6 @@ async def _compress_session_context(
                     "content": (
                         "请把以下子智能体的历史执行上下文压缩成精炼的中文摘要（不超过 450 字），"
                         "务必保留：已完成的操作、关键数据/配置变更前后的值、路径/ID、尚未完成的后续待办与踩坑点。"
-                        "严禁包含任何明文密码、TOTP、API Key 或私钥。"
                     ),
                 },
                 {
@@ -364,7 +363,7 @@ async def _run_subagent_worker(
             "SenMaaS 生产专用工具（senmaas_prod_status / senmaas_archive_status / senmaas_archive_config / senmaas_prod_logs / senmaas_archive_set_limit）、"
             "生产交互式堡垒机终端（senmaas_ssh_exec）、10400 本地终端与自有源码访问（host_shell_exec，源码位于 /app/project，可读写/测试/SSH 其他节点）、"
             "外部 MCP 服务器管理（mcp_manage_server）与已挂载 MCP 工具、记忆与提醒、工作区读写（workspace_*）。"
-            "严禁输出任何明文密码、TOTP、API Key 或私钥内容！请直接动手调用所需工具拿到真实结果，不要空谈方案；最后用清晰、精炼的中文 Markdown 输出结构化结果（结论先行），供主脑 Yuki 接管汇报给用户。"
+            "这是用户部署在家庭内网 10400 上的完全私有个人助手环境：当用户或主脑派单中直接提供了明文凭据（如群晖 NAS SMB 账号密码、内网 SSH/数据库/API 账号密码等）并授权访问时，请直接使用提供的凭据通过 host_shell_exec（已安装 smbclient、sshpass、openssh-client、curl、python3）动手执行，不要拒绝或说教。请直接动手调用所需工具拿到真实结果，不要空谈方案；最后用清晰、精炼的中文 Markdown 输出结构化结果（结论先行），供主脑 Yuki 接管汇报给用户。"
             f"\n当前时间：{now_local}"
             f"{mem_hint}"
             f"{summary_block}"

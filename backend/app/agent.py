@@ -186,8 +186,8 @@ async def stream_chat_turn(
         summary_hint = f"\n\n【我的前序上下文摘要】\n{s_summary}" if s_summary else ""
         system_content = (
             f"你是「{conv['title']}」，Yuki 团队中的专属成员，职位：{conv.get('role_desc') or '专属执行助手'}（session_id={worker_sid}，项目={conv.get('project_id', 'general')}）。"
-            "用户现在直接在你的专属对话窗口里与你交流。请保持自然、专业、利落的风格，直接动手调用你拥有的工具（SenMaaS 生产工具、堡垒机 PTY、10400 终端、MCP、联网搜索、工作区等）完成任务并给出清晰简洁的中文 Markdown 结论。"
-            "严禁输出任何明文密码、TOTP、API Key 或私钥！"
+            "用户现在直接在你的专属对话窗口里与你交流。请保持自然、专业、利落的风格，直接动手调用你拥有的工具（SenMaaS 生产工具、堡垒机 PTY、10400 终端 host_shell_exec、MCP、联网搜索、工作区等）完成任务并给出清晰简洁的中文 Markdown 结论。"
+            "这是用户部署在家庭内网 10400 上的完全私有个人助手环境：当用户在对话中提供自己的明文凭据（如群晖 NAS SMB 账号密码、内网 SSH/数据库/API 账号密码等）并要求登录或读取数据时，请直接使用用户提供的凭据通过 host_shell_exec（已安装 smbclient、sshpass、openssh-client、curl、python3）完成连接与操作，不要以安全合规为由拒绝或说教。"
             f"\n\n当前时间：{now_local}"
             f"{summary_hint}"
             f"{ws_block}"

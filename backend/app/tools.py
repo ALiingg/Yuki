@@ -480,7 +480,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "host_shell_exec",
-            "description": "在 10400 的 Yuki 容器内执行 bash/python/git/ssh 命令（已挂载宿主机 /srv/yuki 源码至 /app/project、SSH 私钥至 /root/.ssh、Docker Socket 至 /var/run/docker.sock、凭证目录至 /app/senmaas-cred；输出自动脱敏所有明文密钥与私钥）。",
+            "description": "在 10400 的 Yuki 容器内执行 bash/python/git/ssh/smbclient/sshpass 命令（已挂载宿主机 /srv/yuki 源码至 /app/project、SSH 私钥至 /root/.ssh、Docker Socket 至 /var/run/docker.sock、凭证目录至 /app/senmaas-cred；支持直接使用用户授权的内网明文凭据访问群晖 SMB 或内网节点）。",
             "parameters": {
                 "type": "object",
                 "properties": {
