@@ -1,8 +1,11 @@
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 from typing import Any
+import uuid
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,6 +13,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response, Streamin
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
+from app import pc_bridge as pc_bridge_mod
+from app import subagents as subagents_mod
 from app.agent import stream_chat_turn
 from app.codex_runtime import (
     INTERNAL_TOOL_TOKEN,
@@ -189,6 +194,7 @@ class CreateMemoryReq(BaseModel):
     pinned: bool = False
     memory_key: str = ""
     scope: str = "global"
+    visibility: str | None = None
 
 
 class UpdateMemoryReq(BaseModel):
@@ -200,6 +206,39 @@ class UpdateMemoryReq(BaseModel):
     pinned: bool | None = None
     memory_key: str | None = None
     scope: str | None = None
+    visibility: str | None = None
+
+
+class CreateSideThreadReq(BaseModel):
+    title: str = "新任务线程"
+    thread_kind: str = "side_thread"
+    started_by_bot: str = ""
+
+
+class ArchiveSideThreadReq(BaseModel):
+    archived: bool = True
+
+
+class EnqueueMessageReq(BaseModel):
+    content: str = ""
+    thread_id: str = ""
+    sender: str = "user"
+    attachments_json: str | list[Any] = "[]"
+
+
+class UpdateQueuedMessageReq(BaseModel):
+    content: str = ""
+    edit_token: str = ""
+
+
+class RunInNewThreadReq(BaseModel):
+    title: str = ""
+
+
+class TaskInstructionReq(BaseModel):
+    content: str = ""
+    sender: str = "user"
+    intent: str = ""
 
 
 class CreateReminderReq(BaseModel):
@@ -469,9 +508,319 @@ async def list_personas() -> list[dict[str, str]]:
     ]
 
 
+def _parse_visibility_filter(visibility: str | None) -> list[str] | None:
+    if not visibility or not visibility.strip():
+        return None
+    raw = visibility.strip().lower()
+    if raw == "all":
+        return None
+    items = [v.strip().lower() for v in raw.split(",") if v.strip()]
+    return items or None
+
+
+def _is_recent_iso(raw: str | None, max_age_hours: float = 24.0) -> bool:
+    s = (raw or "").strip()
+    if not s:
+        return True
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)) <= timedelta(
+            hours=max_age_hours
+        )
+    except Exception:
+        return True
+
+
+def _get_queued_message_row(conv_id: str, msg_id: str) -> dict[str, Any] | None:
+    mid = (msg_id or "").strip()
+    cid = (conv_id or "").strip()
+    if not mid or not cid:
+        return None
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM message_queue WHERE id = ? AND conversation_id = ?",
+            (mid, cid),
+        ).fetchone()
+        return db._deserialize_queued_message(row) if row else None
+
+
 @app.get("/api/conversations", dependencies=[Depends(verify_auth)])
-async def list_conversations() -> list[dict[str, Any]]:
-    return db.list_conversations()
+async def list_conversations(
+    include_side_threads: bool = False,
+    include_archived: bool = False,
+) -> list[dict[str, Any]]:
+    return db.list_conversations(
+        include_side_threads=include_side_threads,
+        include_archived=include_archived,
+    )
+
+
+@app.get("/api/conversations/{conv_id}/threads", dependencies=[Depends(verify_auth)])
+async def list_conversation_threads(
+    conv_id: str,
+    include_archived: bool = False,
+) -> dict[str, Any]:
+    threads = db.list_side_threads(conv_id, include_archived=include_archived)
+    normalized: list[dict[str, Any]] = []
+    for t in threads:
+        item = dict(t)
+        item.setdefault("id", "")
+        item.setdefault("title", "")
+        item.setdefault("parent_conv_id", conv_id)
+        item.setdefault("thread_kind", "side_thread")
+        item.setdefault("started_by_bot", "")
+        item["archived"] = bool(item.get("archived", False))
+        item.setdefault("updated_at", "")
+        item.setdefault("bot_status", "idle")
+        normalized.append(item)
+    return {"threads": normalized}
+
+
+@app.post("/api/conversations/{conv_id}/threads", dependencies=[Depends(verify_auth)])
+async def create_conversation_thread(
+    conv_id: str,
+    req: CreateSideThreadReq | None = None,
+) -> dict[str, Any]:
+    parent = db.get_conversation(conv_id)
+    if not parent:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    body = req or CreateSideThreadReq()
+    clean_title = (body.title or "").strip() or "新任务线程"
+    thread = db.create_side_thread(
+        parent_conv_id=conv_id,
+        title=clean_title,
+        thread_kind=(body.thread_kind or "side_thread").strip() or "side_thread",
+        started_by_bot=(body.started_by_bot or "").strip(),
+        visibility=parent.get("visibility") or "private",
+        channel=parent.get("channel") or "app",
+        project_id=parent.get("project_id") or "general",
+        persona=parent.get("persona") or "grok",
+    )
+    return {"thread": thread}
+
+
+@app.post(
+    "/api/conversations/{conv_id}/threads/{thread_id}/archive",
+    dependencies=[Depends(verify_auth)],
+)
+async def archive_conversation_thread(
+    conv_id: str,
+    thread_id: str,
+    req: ArchiveSideThreadReq | None = None,
+) -> dict[str, Any]:
+    existing = db.get_conversation(thread_id)
+    if not existing or existing.get("parent_conv_id") != conv_id:
+        raise HTTPException(status_code=404, detail="Side thread not found")
+    archived = req.archived if req is not None else True
+    updated = db.archive_side_thread(thread_id, archived=archived)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Side thread not found")
+    return {"thread": updated}
+
+
+@app.get("/api/conversations/{conv_id}/queue", dependencies=[Depends(verify_auth)])
+async def list_conversation_queue(
+    conv_id: str,
+    thread_id: str = "",
+) -> dict[str, Any]:
+    return {"items": db.list_queued_messages(conv_id, thread_id=thread_id)}
+
+
+@app.post("/api/conversations/{conv_id}/queue", dependencies=[Depends(verify_auth)])
+async def enqueue_conversation_message(
+    conv_id: str,
+    req: EnqueueMessageReq,
+) -> dict[str, Any]:
+    clean_content = (req.content or "").strip()
+    if not clean_content:
+        raise HTTPException(status_code=400, detail="Message content cannot be empty")
+    item = db.enqueue_chat_message(
+        conversation_id=conv_id,
+        content=clean_content,
+        thread_id=(req.thread_id or "").strip(),
+        sender=(req.sender or "user").strip() or "user",
+        attachments_json=req.attachments_json,
+    )
+    return {"item": item}
+
+
+@app.patch("/api/conversations/{conv_id}/queue/{msg_id}", dependencies=[Depends(verify_auth)])
+async def update_conversation_queue_item(
+    conv_id: str,
+    msg_id: str,
+    req: UpdateQueuedMessageReq,
+) -> dict[str, Any]:
+    existing = _get_queued_message_row(conv_id, msg_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Queued message not found")
+    clean_content = (req.content or "").strip()
+    if not clean_content:
+        raise HTTPException(status_code=400, detail="Message content cannot be empty")
+    token = (req.edit_token or "").strip()
+    if not token:
+        token = uuid.uuid4().hex
+        held = db.hold_queued_message_for_edit(msg_id, token)
+        if not held:
+            raise HTTPException(
+                status_code=409,
+                detail="Queued message is locked or no longer editable",
+            )
+    updated = db.update_queued_message(msg_id, token, clean_content)
+    if not updated:
+        raise HTTPException(
+            status_code=409,
+            detail="Edit token conflict or queued message is no longer editable",
+        )
+    return {"item": updated}
+
+
+@app.delete("/api/conversations/{conv_id}/queue/{msg_id}", dependencies=[Depends(verify_auth)])
+async def delete_conversation_queue_item(
+    conv_id: str,
+    msg_id: str,
+) -> dict[str, bool]:
+    existing = _get_queued_message_row(conv_id, msg_id)
+    if not existing:
+        return {"ok": False}
+    return {"ok": db.cancel_queued_message(msg_id)}
+
+
+@app.post(
+    "/api/conversations/{conv_id}/queue/{msg_id}/run-in-new-thread",
+    dependencies=[Depends(verify_auth)],
+)
+async def run_queued_message_in_new_thread(
+    conv_id: str,
+    msg_id: str,
+    req: RunInNewThreadReq | None = None,
+) -> dict[str, Any]:
+    existing = _get_queued_message_row(conv_id, msg_id)
+    if not existing or existing.get("status") not in ("queued", "editing"):
+        raise HTTPException(status_code=404, detail="Queued message not found")
+    parent = db.get_conversation(conv_id)
+    if not parent:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    content = str(existing.get("content") or "")
+    cancelled = db.cancel_queued_message(msg_id)
+    if not cancelled:
+        raise HTTPException(status_code=409, detail="Queued message could not be cancelled")
+    req_title = (req.title or "").strip() if req is not None else ""
+    fallback_title = re.sub(r"\s+", " ", content).strip()[:24] or "新任务线程"
+    thread = db.create_side_thread(
+        parent_conv_id=conv_id,
+        title=req_title or fallback_title,
+        thread_kind="side_thread",
+        started_by_bot="",
+        visibility=parent.get("visibility") or "private",
+        channel=parent.get("channel") or "app",
+        project_id=parent.get("project_id") or "general",
+        persona=parent.get("persona") or "grok",
+    )
+    return {"thread": thread, "content": content}
+
+
+@app.get("/api/conversations/{conv_id}/awaiting", dependencies=[Depends(verify_auth)])
+async def list_conversation_awaiting_tasks(conv_id: str) -> dict[str, Any]:
+    conv = db.get_conversation(conv_id)
+    is_master = bool((conv and conv.get("kind") == "master") or conv_id == "yuki-master")
+
+    all_convs = db.list_conversations(
+        limit=500, include_side_threads=True, include_archived=True
+    )
+    conv_by_id: dict[str, dict[str, Any]] = {c["id"]: c for c in all_convs}
+    bot_by_session: dict[str, dict[str, Any]] = {}
+    for c in all_convs:
+        sid = str(c.get("session_id") or "").strip()
+        if sid and sid not in bot_by_session:
+            bot_by_session[sid] = c
+
+    session_name_cache: dict[str, str] = {}
+
+    def _resolve_bot_info(task: dict[str, Any]) -> tuple[str, str]:
+        sid = str(task.get("session_id") or "").strip()
+        if sid and sid in bot_by_session:
+            bc = bot_by_session[sid]
+            return str(bc.get("title") or sid), str(bc.get("id") or "")
+        t_thread = str(task.get("thread_conv_id") or "").strip()
+        if t_thread and t_thread in conv_by_id:
+            tc = conv_by_id[t_thread]
+            bname = (
+                str(tc.get("started_by_bot") or "").strip()
+                or str(tc.get("title") or "").strip()
+                or sid
+                or "Subagent"
+            )
+            return bname, t_thread
+        if sid:
+            if sid not in session_name_cache:
+                sess = db.get_subagent_session(sid)
+                session_name_cache[sid] = (
+                    str((sess or {}).get("name") or "").strip() or sid
+                )
+            return session_name_cache[sid], ""
+        return "Subagent", ""
+
+    tasks = db.list_subagent_tasks(limit=100)
+    awaiting: list[dict[str, Any]] = []
+    recent: list[dict[str, Any]] = []
+
+    for t in tasks:
+        src = str(t.get("source_conv_id") or "").strip()
+        t_conv = str(t.get("conversation_id") or "").strip()
+        t_thread = str(t.get("thread_conv_id") or "").strip()
+        thread_parent = str((conv_by_id.get(t_thread) or {}).get("parent_conv_id") or "").strip()
+        t_conv_parent = str((conv_by_id.get(t_conv) or {}).get("parent_conv_id") or "").strip()
+        src_parent = str((conv_by_id.get(src) or {}).get("parent_conv_id") or "").strip()
+        bot_name, bot_conv_id = _resolve_bot_info(t)
+
+        matched = (
+            src == conv_id
+            or t_conv == conv_id
+            or t_thread == conv_id
+            or (thread_parent != "" and thread_parent == conv_id)
+            or (t_conv_parent != "" and t_conv_parent == conv_id)
+            or (src_parent != "" and src_parent == conv_id)
+            or (bot_conv_id != "" and bot_conv_id == conv_id)
+            or (is_master and not src and (not t_conv or t_conv == conv_id))
+        )
+        if not matched:
+            continue
+
+        item = {
+            "task_id": t["id"],
+            "title": str(t.get("title") or ""),
+            "bot_name": bot_name,
+            "bot_conv_id": bot_conv_id,
+            "thread_conv_id": t_thread,
+            "status": str(t.get("status") or "unknown"),
+            "outcome": str(t.get("outcome") or "unknown"),
+            "verification_status": str(t.get("verification_status") or "unverified"),
+            "verification_reason": str(t.get("verification_reason") or ""),
+            "delivery_status": str(t.get("delivery_status") or "pending"),
+            "delivery_error": str(t.get("delivery_error") or ""),
+            "failure_reason": str(t.get("failure_reason") or ""),
+            "progress_text": str(t.get("progress_text") or ""),
+            "report_path": str(t.get("report_path") or ""),
+            "task_version": int(t.get("task_version") or 1),
+            "instruction_version": int(t.get("instruction_version") or 1),
+            "updated_at": str(t.get("updated_at") or ""),
+        }
+
+        st = item["status"]
+        dst = item["delivery_status"]
+        if st in ("queued", "running") or (
+            st in ("done", "failed")
+            and dst == "pending"
+            and _is_recent_iso(item["updated_at"])
+        ):
+            awaiting.append(item)
+        elif st in ("done", "failed", "cancelled"):
+            recent.append(item)
+
+    recent.sort(key=lambda x: x["updated_at"], reverse=True)
+    return {"awaiting": awaiting, "recent": recent[:5]}
 
 
 @app.post("/api/conversations", dependencies=[Depends(verify_auth)])
@@ -646,18 +995,35 @@ async def codex_logout_api() -> dict[str, Any]:
 
 
 @app.get("/api/pc/status", dependencies=[Depends(verify_auth)])
+@app.get("/api/pc-bridge/status", dependencies=[Depends(verify_auth)])
 async def pc_status_api() -> dict[str, Any]:
-    return get_pc_status()
+    return pc_bridge_mod.get_pc_status()
 
 
 @app.get("/api/pc/stream", dependencies=[Depends(verify_auth)])
+@app.get("/api/pc-bridge/stream", dependencies=[Depends(verify_auth)])
 async def pc_stream_api(
     hostname: str = "Windows-PC",
     username: str = "",
     os_name: str = "windows",
+    device_id: str = "",
+    supports_cancel: bool = False,
+    conn_id: str | None = None,
+    x_pc_device_id: str | None = Header(default=None),
+    x_pc_conn_id: str | None = Header(default=None),
 ) -> StreamingResponse:
+    eff_device_id = (device_id or "").strip() or (x_pc_device_id or "").strip()
+    eff_conn_id = (conn_id or "").strip() or (x_pc_conn_id or "").strip() or None
     return StreamingResponse(
-        pc_command_stream(hostname=hostname, username=username, os_name=os_name),
+        pc_bridge_mod.pc_command_stream(
+            hostname=hostname,
+            username=username,
+            os_name=os_name,
+            device_id=eff_device_id,
+            supports_cancel=supports_cancel,
+            conn_id=eff_conn_id,
+            database=db,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -668,8 +1034,82 @@ async def pc_stream_api(
 
 
 @app.post("/api/pc/result/{job_id}", dependencies=[Depends(verify_auth)])
-async def pc_result_api(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    ok = submit_pc_job_result(job_id, payload)
+@app.post("/api/pc-bridge/result/{job_id}", dependencies=[Depends(verify_auth)])
+async def pc_result_api(
+    job_id: str,
+    payload: dict[str, Any],
+    device_id: str | None = None,
+    conn_id: str | None = None,
+    x_pc_device_id: str | None = Header(default=None),
+    x_pc_conn_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    eff_device_id = device_id if device_id is not None else x_pc_device_id
+    eff_conn_id = (
+        conn_id
+        if conn_id is not None
+        else (
+            x_pc_conn_id
+            if x_pc_conn_id is not None
+            else (
+                str(payload.get("conn_id"))
+                if isinstance(payload, dict) and payload.get("conn_id") is not None
+                else None
+            )
+        )
+    )
+    ok = pc_bridge_mod.submit_pc_job_result(
+        job_id,
+        payload,
+        device_id=eff_device_id,
+        conn_id=eff_conn_id,
+        database=db,
+    )
+    return {"ok": ok}
+
+
+@app.post("/api/pc-bridge/result", dependencies=[Depends(verify_auth)])
+async def pc_bridge_result_body_api(
+    payload: dict[str, Any],
+    job_id: str | None = None,
+    device_id: str | None = None,
+    conn_id: str | None = None,
+    x_pc_device_id: str | None = Header(default=None),
+    x_pc_conn_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    eff_job_id = (job_id or "").strip() or str(payload.get("job_id") or "").strip()
+    if not eff_job_id:
+        raise HTTPException(status_code=400, detail="job_id is required")
+    eff_device_id = (
+        device_id
+        if device_id is not None
+        else (
+            x_pc_device_id
+            if x_pc_device_id is not None
+            else (str(payload["device_id"]) if payload.get("device_id") is not None else None)
+        )
+    )
+    eff_conn_id = (
+        conn_id
+        if conn_id is not None
+        else (
+            x_pc_conn_id
+            if x_pc_conn_id is not None
+            else (str(payload["conn_id"]) if payload.get("conn_id") is not None else None)
+        )
+    )
+    if isinstance(payload.get("result"), dict) and "ok" not in payload:
+        result_body = dict(payload["result"])
+        if payload.get("task_id") and "task_id" not in result_body:
+            result_body["task_id"] = payload["task_id"]
+    else:
+        result_body = payload
+    ok = pc_bridge_mod.submit_pc_job_result(
+        eff_job_id,
+        result_body,
+        device_id=eff_device_id,
+        conn_id=eff_conn_id,
+        database=db,
+    )
     return {"ok": ok}
 
 
@@ -808,9 +1248,18 @@ async def cancel_turn(conv_id: str) -> dict[str, bool]:
 
 @app.get("/api/memories", dependencies=[Depends(verify_auth)])
 async def list_memories(
-    q: str | None = None, category: str | None = None
+    q: str | None = None,
+    category: str | None = None,
+    scope: str | None = None,
+    visibility: str | None = None,
 ) -> list[dict[str, Any]]:
-    return db.list_memories(category=category, query=q)
+    allowed_vis = _parse_visibility_filter(visibility)
+    return db.list_memories(
+        category=category,
+        query=q,
+        scope=scope,
+        allowed_visibilities=allowed_vis,
+    )
 
 
 @app.post("/api/memories", dependencies=[Depends(verify_auth)])
@@ -825,6 +1274,7 @@ async def create_memory(req: CreateMemoryReq) -> dict[str, Any]:
         source="manual",
         memory_key=req.memory_key,
         scope=req.scope,
+        visibility=req.visibility,
     )
 
 
@@ -840,6 +1290,7 @@ async def update_memory(memory_id: str, req: UpdateMemoryReq) -> dict[str, Any]:
         pinned=req.pinned,
         memory_key=req.memory_key,
         scope=req.scope,
+        visibility=req.visibility,
     )
     if not updated:
         raise HTTPException(status_code=404, detail="Memory not found")
@@ -862,9 +1313,23 @@ async def trigger_memory_consolidation() -> dict[str, Any]:
 
 @app.get("/api/team-events", dependencies=[Depends(verify_auth)])
 async def list_team_events_api(
-    project_id: str | None = None, limit: int = 20
+    project_id: str | None = None,
+    limit: int = 20,
+    visibility: str | None = None,
 ) -> list[dict[str, Any]]:
-    return db.list_team_events(limit=max(1, min(60, limit)), project_id=project_id)
+    raw_vis = (visibility or "").strip().lower()
+    if raw_vis == "all":
+        return db.list_team_events(
+            limit=max(1, min(60, limit)),
+            project_id=project_id,
+            include_private=True,
+        )
+    allowed_vis = _parse_visibility_filter(visibility)
+    return db.list_team_events(
+        limit=max(1, min(60, limit)),
+        project_id=project_id,
+        allowed_visibilities=allowed_vis,
+    )
 
 
 # --- Proactive Heartbeat, Recurring Schedules & Notifications ---
@@ -1078,6 +1543,7 @@ async def delete_reminder(reminder_id: str) -> dict[str, bool]:
 
 
 @app.get("/api/tasks", dependencies=[Depends(verify_auth)])
+@app.get("/api/subagents/tasks", dependencies=[Depends(verify_auth)])
 async def list_tasks(limit: int = 35) -> list[dict[str, Any]]:
     return db.list_subagent_tasks(limit=max(1, min(100, limit)))
 
@@ -1100,8 +1566,57 @@ async def delete_task(task_id: str) -> dict[str, bool]:
 
 
 @app.post("/api/tasks/{task_id}/cancel", dependencies=[Depends(verify_auth)])
+@app.post("/api/subagents/tasks/{task_id}/cancel", dependencies=[Depends(verify_auth)])
 async def cancel_task_api(task_id: str) -> dict[str, Any]:
     return cancel_subagent_task(db, task_id=task_id)
+
+
+@app.post("/api/subagents/tasks/{task_id}/retry-report", dependencies=[Depends(verify_auth)])
+async def retry_subagent_task_report_api(task_id: str) -> dict[str, Any]:
+    task = db.get_subagent_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return await subagents_mod.retry_task_report(db, task_id)
+
+
+@app.post("/api/subagents/tasks/{task_id}/instructions", dependencies=[Depends(verify_auth)])
+async def add_subagent_task_instruction_api(
+    task_id: str,
+    req: TaskInstructionReq,
+) -> dict[str, Any]:
+    clean_content = (req.content or "").strip()
+    if not clean_content:
+        raise HTTPException(status_code=400, detail="Instruction content cannot be empty")
+    task = db.get_subagent_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return subagents_mod.send_message_to_subagent(
+        database=db,
+        conversation_id=task.get("source_conv_id")
+        or task.get("conversation_id")
+        or "yuki-master",
+        session_id=task.get("session_id") or "",
+        message=clean_content,
+        task_id=task_id,
+        sender=(req.sender or "user").strip() or "user",
+        intent=(req.intent or "").strip(),
+    )
+
+
+@app.get("/api/subagents/tasks/{task_id}/instructions", dependencies=[Depends(verify_auth)])
+async def list_subagent_task_instructions_api(
+    task_id: str,
+    after_version: int = 0,
+) -> dict[str, Any]:
+    return {"instructions": db.list_task_instructions(task_id, after_version=after_version)}
+
+
+@app.get("/api/subagents/tasks/{task_id}/receipts", dependencies=[Depends(verify_auth)])
+async def list_subagent_task_receipts_api(
+    task_id: str,
+    limit: int = 50,
+) -> dict[str, Any]:
+    return {"receipts": db.list_action_receipts(task_id=task_id, limit=max(1, min(200, limit)))}
 
 
 @app.get("/api/subagent/sessions", dependencies=[Depends(verify_auth)])
