@@ -1,5 +1,9 @@
+import asyncio
+import hashlib
+import inspect
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -8,7 +12,7 @@ from bs4 import BeautifulSoup
 from openai import AsyncOpenAI
 
 from app.config import settings
-from app.db import Database
+from app.db import Database, db as default_db
 from app.pc_bridge import dispatch_pc_action, get_pc_status
 from app.infra import (
     full_infra_health_report,
@@ -117,6 +121,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "project_id": {"type": "string", "description": "项目标识（如 senmaas / 10400 / general）", "default": "general"},
+                    "scope": {"type": "string", "description": "可选作用域标识（如 team / group / private）", "default": ""},
                 },
             },
         },
@@ -136,6 +141,19 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "enum": ["append", "replace"],
                         "description": "append=追加条目（默认），replace=重写整张黑板",
                         "default": "append",
+                    },
+                    "visibility": {
+                        "type": "string",
+                        "enum": ["private", "team", "group"],
+                        "description": "可见性级别：private=仅私密会话, team=项目团队内（默认）, group=群组可见",
+                    },
+                    "expected_version": {
+                        "type": "integer",
+                        "description": "可选乐观锁版本号，不匹配时拒绝写入防止覆盖",
+                    },
+                    "observed_at": {
+                        "type": "string",
+                        "description": "可选观测时间戳（ISO 8601），拒绝旧结论倒退覆盖新结论",
                     },
                 },
                 "required": ["content"],
@@ -935,6 +953,469 @@ async def run_fetch_webpage(url: str) -> dict[str, Any]:
         return {"url": url, "error": str(exc)}
 
 
+_VALID_VISIBILITIES = {"private", "team", "group"}
+
+_STOP_DELIVERY_PATTERNS = (
+    "先别发",
+    "别发",
+    "不要发",
+    "停止发送",
+    "暂停发送",
+    "暂不发送",
+    "先不要发",
+    "别外发",
+    "不要外发",
+    "中止发送",
+    "取消发送",
+    "stop sending",
+    "do not send",
+    "don't send",
+    "hold delivery",
+)
+
+_RESUME_DELIVERY_PATTERNS = (
+    "继续发",
+    "可以发了",
+    "恢复发送",
+    "允许发送",
+    "resume sending",
+    "allow delivery",
+)
+
+_CANCEL_TASK_PATTERNS = (
+    "取消任务",
+    "中止任务",
+    "停止任务",
+    "cancel task",
+    "abort task",
+)
+
+_SQL_OR_EXEC_ERROR_RE = re.compile(
+    r"(sql\s*error\s*\d+|error\s+1055\b|only_full_group_by|syntax\s+error|"
+    r"permission\s+denied|command\s+not\s+found|traceback\s+\(most\s+recent)",
+    re.IGNORECASE,
+)
+
+_UNCERTAIN_ERROR_KEYWORDS = (
+    "timeout",
+    "timed out",
+    "disconnect",
+    "connection reset",
+    "connection aborted",
+    "broken pipe",
+    "network unreachable",
+    "eof occurred",
+    "uncertain",
+)
+
+
+def detect_instruction_intent(content: str, explicit_intent: str = "") -> str:
+    """Classify a mid-flight user instruction into a normalized intent."""
+    if explicit_intent and explicit_intent.strip():
+        return explicit_intent.strip().lower()
+    low = (content or "").strip().lower()
+    if not low:
+        return "update"
+    if any(p in low for p in _STOP_DELIVERY_PATTERNS):
+        return "stop_delivery"
+    if any(p in low for p in _CANCEL_TASK_PATTERNS):
+        return "cancel"
+    if any(p in low for p in _RESUME_DELIVERY_PATTERNS):
+        return "resume_delivery"
+    return "update"
+
+
+def get_active_stop_instruction(
+    database: Database, task_id: str
+) -> dict[str, Any] | None:
+    """Return the latest active stop_delivery/cancel instruction for task_id, or None if not stopped."""
+    tid = (task_id or "").strip()
+    if not tid:
+        return None
+    instructions = database.list_task_instructions(tid, after_version=0)
+    if not instructions:
+        return None
+    latest_ctrl: dict[str, Any] | None = None
+    for ins in instructions:
+        intent = detect_instruction_intent(ins.get("content", ""), ins.get("intent", ""))
+        if intent in ("stop_delivery", "cancel", "resume_delivery"):
+            latest_ctrl = {**ins, "intent": intent}
+    if latest_ctrl and latest_ctrl["intent"] in ("stop_delivery", "cancel"):
+        return latest_ctrl
+    return None
+
+
+def _is_uncertain_exception(exc: BaseException) -> bool:
+    if getattr(exc, "uncertain", False):
+        return True
+    if isinstance(
+        exc,
+        (TimeoutError, asyncio.TimeoutError, ConnectionError, httpx.TransportError),
+    ):
+        return True
+    msg = str(exc).lower()
+    return any(k in msg for k in _UNCERTAIN_ERROR_KEYWORDS)
+
+
+def _is_tool_failure_payload(payload: Any) -> tuple[bool, str]:
+    """Detect deterministic tool execution failure from dict or JSON/text payload."""
+    data: Any = payload
+    if isinstance(payload, str):
+        stripped = payload.strip()
+        try:
+            data = json.loads(stripped)
+        except Exception:
+            if _SQL_OR_EXEC_ERROR_RE.search(stripped):
+                return True, stripped[:240]
+            return False, ""
+    if isinstance(data, dict):
+        if data.get("ok") is False:
+            return True, str(data.get("error") or data.get("stderr") or data.get("message") or "tool_failed")[:240]
+        if data.get("error"):
+            return True, str(data.get("error"))[:240]
+        rc = data.get("returncode")
+        if isinstance(rc, int) and rc != 0:
+            return True, str(data.get("stderr") or data.get("error") or f"exit_code={rc}")[:240]
+        if str(data.get("status") or "").lower() in ("failed", "error", "denied", "blocked"):
+            return True, str(data.get("error") or data.get("reason") or data.get("status"))[:240]
+        for field in ("stderr", "stdout", "output", "message"):
+            val = data.get(field)
+            if isinstance(val, str) and _SQL_OR_EXEC_ERROR_RE.search(val):
+                return True, val[:240]
+    return False, ""
+
+
+async def execute_guarded_action(
+    action_key: str,
+    tool_name: str,
+    fn: Callable[[], Any],
+    *,
+    database: Database | None = None,
+    task_id: str = "",
+    session_id: str = "",
+    conversation_id: str = "",
+    actor: str = "",
+    grant_key: str | None = None,
+    risk_level: str = "normal",
+    instruction_version: int = 1,
+    idempotent: bool = True,
+    args_hash: str = "",
+    reconcile_fn: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Guard tool execution with instruction checks, idempotency receipts, and atomic grant quotas."""
+    db_inst = database or default_db
+    clean_key = (action_key or "").strip()
+    clean_tool = (tool_name or "").strip()
+    if not clean_key:
+        raise ValueError("action_key must be non-empty")
+
+    eff_inst_ver = max(1, int(instruction_version or 1))
+    if task_id:
+        latest_any = db_inst.get_latest_instruction(task_id)
+        if latest_any:
+            eff_inst_ver = max(eff_inst_ver, int(latest_any.get("version") or 1))
+
+    # 1. Check existing action_receipt FIRST:
+    #    - Never re-execute an already-succeeded action (and never falsely claim it was blocked).
+    #    - For pending/unknown, reconcile if idempotent + reconcile_fn provided; otherwise stay unknown.
+    existing = db_inst.get_action_receipt(clean_key)
+    if existing:
+        ex_status = str(existing.get("status") or "").lower()
+        if ex_status == "succeeded":
+            return {
+                "ok": True,
+                "status": "succeeded",
+                "reused_receipt": True,
+                "already_executed": True,
+                "action_key": clean_key,
+                "external_receipt": existing.get("external_receipt", ""),
+                "result_summary": existing.get("result_summary", ""),
+                "executed_at": existing.get("updated_at", ""),
+                "receipt": existing,
+            }
+        if ex_status in ("pending", "unknown"):
+            if idempotent and reconcile_fn is not None:
+                try:
+                    rec_out = reconcile_fn(clean_key)
+                    if inspect.isawaitable(rec_out):
+                        rec_out = await rec_out
+                except Exception as rec_exc:
+                    rec_out = {"status": "unknown", "error": str(rec_exc)}
+                if isinstance(rec_out, dict) and (
+                    str(rec_out.get("status") or "").lower() == "succeeded"
+                    or (rec_out.get("found") is True and str(rec_out.get("status") or "").lower() != "failed")
+                ):
+                    ext_r = str(
+                        rec_out.get("external_receipt")
+                        or rec_out.get("receipt")
+                        or rec_out.get("message_id")
+                        or existing.get("external_receipt")
+                        or ""
+                    )
+                    res_sum = str(
+                        rec_out.get("result_summary")
+                        or rec_out.get("summary")
+                        or existing.get("result_summary")
+                        or "reconciled_succeeded"
+                    )[:400]
+                    updated = db_inst.upsert_action_receipt(
+                        clean_key,
+                        clean_tool,
+                        status="succeeded",
+                        task_id=task_id,
+                        session_id=session_id,
+                        conversation_id=conversation_id,
+                        actor=actor,
+                        risk_level=risk_level,
+                        args_hash=args_hash,
+                        instruction_version=eff_inst_ver,
+                        result_summary=res_sum,
+                        external_receipt=ext_r,
+                    )
+                    return {
+                        "ok": True,
+                        "status": "succeeded",
+                        "reconciled": True,
+                        "reused_receipt": True,
+                        "already_executed": True,
+                        "action_key": clean_key,
+                        "external_receipt": ext_r,
+                        "result_summary": res_sum,
+                        "executed_at": updated.get("updated_at", ""),
+                        "result": rec_out,
+                        "receipt": updated,
+                    }
+            # Cannot verify previous attempt -> stay unknown, NEVER blindly resend!
+            unk_rec = db_inst.upsert_action_receipt(
+                clean_key,
+                clean_tool,
+                status="unknown",
+                task_id=task_id,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                actor=actor,
+                risk_level=risk_level,
+                args_hash=args_hash,
+                instruction_version=eff_inst_ver,
+                result_summary=existing.get("result_summary") or "unverified_previous_attempt",
+            )
+            return {
+                "ok": False,
+                "status": "unknown",
+                "reconciled": False,
+                "blocked_reason": "unverified_previous_attempt",
+                "action_key": clean_key,
+                "receipt": unk_rec,
+            }
+
+    # 2. Check latest task instructions before execution
+    if task_id:
+        stop_ins = get_active_stop_instruction(db_inst, task_id)
+        if stop_ins:
+            stop_ver = int(stop_ins["version"])
+            db_inst.mark_task_instructions_status(task_id, stop_ver, "adopted")
+            db_inst.mark_task_instructions_status(task_id, stop_ver, "applied")
+            rec = db_inst.upsert_action_receipt(
+                clean_key,
+                clean_tool,
+                status="blocked",
+                task_id=task_id,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                actor=actor,
+                risk_level=risk_level,
+                args_hash=args_hash,
+                instruction_version=stop_ver,
+                result_summary=f"blocked_by_instruction:v{stop_ver}:{stop_ins['intent']}",
+            )
+            return {
+                "ok": False,
+                "blocked": True,
+                "status": "blocked",
+                "reason": f"instruction_stop:{stop_ins['intent']}",
+                "instruction_version": stop_ver,
+                "action_key": clean_key,
+                "receipt": rec,
+            }
+
+    # 3. Atomically consume grant quota BEFORE execution (never refunded on tool error/rework)
+    if grant_key:
+        consumed = db_inst.consume_action_grant(grant_key, count=1)
+        if not consumed:
+            rec = db_inst.upsert_action_receipt(
+                clean_key,
+                clean_tool,
+                status="denied",
+                task_id=task_id,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                actor=actor,
+                risk_level=risk_level,
+                args_hash=args_hash,
+                instruction_version=eff_inst_ver,
+                result_summary=f"grant_exhausted_or_invalid:{grant_key}",
+            )
+            return {
+                "ok": False,
+                "denied": True,
+                "status": "denied",
+                "error": f"授权额度已耗尽或无效（grant_key={grant_key}）",
+                "grant_key": grant_key,
+                "action_key": clean_key,
+                "receipt": rec,
+            }
+
+    # 4. Pre-record pending receipt so a crash after external side-effect is detectable
+    db_inst.upsert_action_receipt(
+        clean_key,
+        clean_tool,
+        status="pending",
+        task_id=task_id,
+        session_id=session_id,
+        conversation_id=conversation_id,
+        actor=actor,
+        risk_level=risk_level,
+        args_hash=args_hash,
+        instruction_version=eff_inst_ver,
+        result_summary="executing",
+    )
+
+    # 5. Execute the underlying action
+    try:
+        res = fn()
+        if inspect.isawaitable(res):
+            res = await res
+    except Exception as exc:
+        err_status = "unknown" if _is_uncertain_exception(exc) else "failed"
+        rec = db_inst.upsert_action_receipt(
+            clean_key,
+            clean_tool,
+            status=err_status,
+            task_id=task_id,
+            session_id=session_id,
+            conversation_id=conversation_id,
+            actor=actor,
+            risk_level=risk_level,
+            args_hash=args_hash,
+            instruction_version=eff_inst_ver,
+            result_summary=f"{type(exc).__name__}: {str(exc)[:300]}",
+        )
+        return {
+            "ok": False,
+            "status": err_status,
+            "error": str(exc),
+            "action_key": clean_key,
+            "receipt": rec,
+        }
+
+    # 6. Classify outcome and persist receipt
+    parsed_res = res
+    if isinstance(res, str):
+        try:
+            parsed_res = json.loads(res)
+        except Exception:
+            parsed_res = res
+
+    if isinstance(parsed_res, dict) and (
+        str(parsed_res.get("status") or "").lower() == "unknown"
+        or parsed_res.get("uncertain") is True
+    ):
+        rec = db_inst.upsert_action_receipt(
+            clean_key,
+            clean_tool,
+            status="unknown",
+            task_id=task_id,
+            session_id=session_id,
+            conversation_id=conversation_id,
+            actor=actor,
+            risk_level=risk_level,
+            args_hash=args_hash,
+            instruction_version=eff_inst_ver,
+            result_summary=str(parsed_res.get("error") or parsed_res.get("message") or "uncertain_result")[:400],
+            external_receipt=str(parsed_res.get("external_receipt") or parsed_res.get("receipt") or ""),
+        )
+        return {
+            "ok": False,
+            "status": "unknown",
+            "result": res,
+            "error": str(parsed_res.get("error") or "uncertain_result"),
+            "action_key": clean_key,
+            "receipt": rec,
+        }
+
+    failed, fail_msg = _is_tool_failure_payload(parsed_res)
+    if failed:
+        ext_r = (
+            str(parsed_res.get("external_receipt") or parsed_res.get("receipt") or "")
+            if isinstance(parsed_res, dict)
+            else ""
+        )
+        rec = db_inst.upsert_action_receipt(
+            clean_key,
+            clean_tool,
+            status="failed",
+            task_id=task_id,
+            session_id=session_id,
+            conversation_id=conversation_id,
+            actor=actor,
+            risk_level=risk_level,
+            args_hash=args_hash,
+            instruction_version=eff_inst_ver,
+            result_summary=fail_msg[:400],
+            external_receipt=ext_r,
+        )
+        return {
+            "ok": False,
+            "status": "failed",
+            "result": res,
+            "error": fail_msg,
+            "action_key": clean_key,
+            "receipt": rec,
+        }
+
+    ext_receipt = ""
+    if isinstance(parsed_res, dict):
+        ext_receipt = str(
+            parsed_res.get("external_receipt")
+            or parsed_res.get("receipt")
+            or parsed_res.get("message_id")
+            or ""
+        )
+        summary_text = str(
+            parsed_res.get("result_summary")
+            or parsed_res.get("summary")
+            or parsed_res.get("message")
+            or json.dumps(parsed_res, ensure_ascii=False)
+        )[:400]
+    else:
+        summary_text = str(res)[:400]
+
+    rec = db_inst.upsert_action_receipt(
+        clean_key,
+        clean_tool,
+        status="succeeded",
+        task_id=task_id,
+        session_id=session_id,
+        conversation_id=conversation_id,
+        actor=actor,
+        risk_level=risk_level,
+        args_hash=args_hash,
+        instruction_version=eff_inst_ver,
+        result_summary=summary_text,
+        external_receipt=ext_receipt,
+    )
+    return {
+        "ok": True,
+        "status": "succeeded",
+        "result": res,
+        "external_receipt": ext_receipt,
+        "result_summary": summary_text,
+        "executed_at": rec.get("updated_at", ""),
+        "action_key": clean_key,
+        "receipt": rec,
+    }
+
+
 async def execute_tool(
     name: str,
     arguments_json: str,
@@ -942,8 +1423,61 @@ async def execute_tool(
     openai_client: AsyncOpenAI,
     ws: WorkspaceManager | None = None,
     source: str = "auto",
+    *,
+    task_id: str = "",
+    session_id: str = "",
+    conversation_id: str = "",
+    action_key: str = "",
+    grant_key: str | None = None,
+    risk_level: str = "normal",
+    idempotent: bool = True,
+    allowed_visibilities: list[str] | tuple[str, ...] | set[str] | None = None,
+    allowed_project_id: str | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Execute a tool call and return (json_result_for_llm, optional_ui_event)."""
+    if action_key or grant_key:
+        eff_key = (
+            action_key.strip()
+            if action_key and action_key.strip()
+            else f"{task_id or 'tool'}:{name}:{hashlib.sha256((arguments_json or '').encode('utf-8')).hexdigest()[:16]}"
+        )
+        ui_holder: list[dict[str, Any] | None] = [None]
+
+        async def _run_inner() -> str:
+            out_s, ui_ev = await execute_tool(
+                name=name,
+                arguments_json=arguments_json,
+                database=database,
+                openai_client=openai_client,
+                ws=ws,
+                source=source,
+                allowed_visibilities=allowed_visibilities,
+                allowed_project_id=allowed_project_id,
+            )
+            ui_holder[0] = ui_ev
+            return out_s
+
+        guarded = await execute_guarded_action(
+            eff_key,
+            name,
+            _run_inner,
+            database=database,
+            task_id=task_id,
+            session_id=session_id,
+            conversation_id=conversation_id,
+            actor=source,
+            grant_key=grant_key,
+            risk_level=risk_level,
+            idempotent=idempotent,
+            args_hash=hashlib.sha256((arguments_json or "").encode("utf-8")).hexdigest()[:32],
+        )
+        if guarded.get("reused_receipt") or not guarded.get("ok"):
+            return json.dumps(guarded, ensure_ascii=False), None
+        inner_res = guarded.get("result")
+        if isinstance(inner_res, str):
+            return inner_res, ui_holder[0]
+        return json.dumps(guarded, ensure_ascii=False), ui_holder[0]
+
     try:
         args = json.loads(arguments_json) if arguments_json else {}
     except json.JSONDecodeError:
@@ -975,7 +1509,7 @@ async def execute_tool(
             source=source,
             memory_key=str(args.get("memory_key") or ""),
             scope=str(args.get("scope") or "global"),
-            author_bot=sender_name or "Yuki",
+            author_bot=source or "Yuki",
         )
         return json.dumps({"saved": True, "memory": mem}, ensure_ascii=False), None
 
@@ -1179,19 +1713,83 @@ async def execute_tool(
         return json.dumps({"created": True, "schedule": sched}, ensure_ascii=False), None
 
     if name == "blackboard_read":
-        pid = (args.get("project_id") or "general").strip()
+        pid = re.sub(r"[^a-zA-Z0-9_\-]+", "-", (args.get("project_id") or "general").strip().lower()).strip("-") or "general"
+        if allowed_project_id:
+            norm_allowed = re.sub(r"[^a-zA-Z0-9_\-]+", "-", allowed_project_id.strip().lower()).strip("-")
+            if norm_allowed and pid not in (norm_allowed, "general"):
+                return json.dumps(
+                    {"ok": False, "error": f"blackboard_scope_denied: project '{pid}' not in allowed scope '{norm_allowed}'"},
+                    ensure_ascii=False,
+                ), None
+        req_scope = str(args.get("scope") or "").strip().lower()
+        if req_scope and req_scope not in _VALID_VISIBILITIES:
+            return json.dumps(
+                {"ok": False, "error": f"invalid_blackboard_scope: {req_scope}"},
+                ensure_ascii=False,
+            ), None
         bb = database.get_blackboard(pid)
+        bb_vis = str(bb.get("visibility") or "team").lower()
+        if allowed_visibilities is not None:
+            vis_set = {str(v).strip().lower() for v in allowed_visibilities if str(v).strip()}
+            if bb_vis not in vis_set:
+                return json.dumps(
+                    {"ok": False, "error": "blackboard_visibility_denied", "project_id": pid, "visibility": bb_vis},
+                    ensure_ascii=False,
+                ), None
+        if req_scope and bb_vis == "private" and req_scope != "private":
+            return json.dumps(
+                {"ok": False, "error": "blackboard_visibility_denied", "project_id": pid, "visibility": bb_vis},
+                ensure_ascii=False,
+            ), None
         return json.dumps({"ok": True, **bb}, ensure_ascii=False), None
 
     if name == "blackboard_update":
-        pid = (args.get("project_id") or "general").strip()
+        pid = re.sub(r"[^a-zA-Z0-9_\-]+", "-", (args.get("project_id") or "general").strip().lower()).strip("-") or "general"
+        if allowed_project_id:
+            norm_allowed = re.sub(r"[^a-zA-Z0-9_\-]+", "-", allowed_project_id.strip().lower()).strip("-")
+            if norm_allowed and pid not in (norm_allowed, "general"):
+                return json.dumps(
+                    {"ok": False, "error": f"blackboard_scope_denied: project '{pid}' not in allowed scope '{norm_allowed}'"},
+                    ensure_ascii=False,
+                ), None
+        raw_vis = args.get("visibility")
+        clean_vis: str | None = None
+        if raw_vis is not None and str(raw_vis).strip() != "":
+            clean_vis = str(raw_vis).strip().lower()
+            if clean_vis not in _VALID_VISIBILITIES:
+                return json.dumps(
+                    {"ok": False, "error": f"invalid_blackboard_visibility: {clean_vis}"},
+                    ensure_ascii=False,
+                ), None
+        if allowed_visibilities is not None:
+            vis_set = {str(v).strip().lower() for v in allowed_visibilities if str(v).strip()}
+            target_vis = clean_vis or str(database.get_blackboard(pid).get("visibility") or "team").lower()
+            if target_vis not in vis_set:
+                return json.dumps(
+                    {"ok": False, "error": "blackboard_visibility_denied", "project_id": pid, "visibility": target_vis},
+                    ensure_ascii=False,
+                ), None
+        content_txt = str(args.get("content") or "")
+        if clean_vis == "group":
+            try:
+                from app.privacy import redact_for_channel  # type: ignore[import-not-found]
+                content_txt = redact_for_channel(content_txt, target_visibility="group")
+            except ImportError:
+                pass
+            except Exception:
+                pass
+        exp_ver = args.get("expected_version")
+        exp_ver_int = int(exp_ver) if exp_ver is not None and str(exp_ver).strip() != "" else None
         bb = database.update_blackboard(
             project_id=pid,
-            content=str(args.get("content") or ""),
+            content=content_txt,
             updated_by=source,
             mode=(args.get("mode") or "append").strip().lower(),
+            visibility=clean_vis,
+            expected_version=exp_ver_int,
+            observed_at=str(args.get("observed_at") or ""),
         )
-        return json.dumps({"ok": True, **bb}, ensure_ascii=False), None
+        return json.dumps({"ok": bool(bb.get("applied", True)), **bb}, ensure_ascii=False), None
 
     if name == "pc_exec":
         res = await dispatch_pc_action(
