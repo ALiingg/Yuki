@@ -810,9 +810,15 @@ async def list_conversation_awaiting_tasks(conv_id: str) -> dict[str, Any]:
 
         st = item["status"]
         dst = item["delivery_status"]
+        is_legacy_unmigrated = (
+            item["outcome"] == "unknown"
+            and item["verification_status"] == "unverified"
+            and item["task_version"] <= 1
+        )
         if st in ("queued", "running") or (
             st in ("done", "failed")
             and dst == "pending"
+            and not is_legacy_unmigrated
             and _is_recent_iso(item["updated_at"])
         ):
             awaiting.append(item)
