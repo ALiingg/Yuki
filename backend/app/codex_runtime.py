@@ -346,6 +346,55 @@ def _save_temp_image_for_codex(data_url: str) -> str | None:
     return saved["abs_path"] if saved and saved.get("abs_path") else None
 
 
+_SANDBOX_LINK_RE = re.compile(
+    r"\[([^\]]+)\]\(((?:sandbox:|file://)?(?:/mnt/data/|/app/workspace/|/tmp/)[^)\s]+)\)"
+)
+
+
+def rewrite_sandbox_links(text: str) -> str:
+    """Persist Codex/ChatGPT-style `sandbox:/mnt/data/...` or container file links into
+    `/app/workspace/uploads/` and rewrite them to clickable `/api/uploads/...` URLs."""
+    if not text or ("sandbox:" not in text and "/mnt/data/" not in text and "/app/workspace/" not in text and "/tmp/" not in text):
+        return text
+
+    uploads_root = str((workspace.root / "uploads").resolve())
+    saved_cache: dict[str, str] = {}
+
+    def _repl(m: re.Match[str]) -> str:
+        label, raw_url = m.group(1), m.group(2)
+        real_path = raw_url
+        if real_path.startswith("sandbox:"):
+            real_path = real_path[len("sandbox:") :]
+        elif real_path.startswith("file://"):
+            real_path = real_path[len("file://") :]
+        if real_path in saved_cache:
+            return f"[{label}]({saved_cache[real_path]})"
+        try:
+            if not os.path.isfile(real_path):
+                return m.group(0)
+            resolved = os.path.realpath(real_path)
+            if resolved.startswith(uploads_root + os.sep):
+                rel = os.path.relpath(resolved, uploads_root).replace("\\", "/")
+                url = f"/api/uploads/{rel}"
+                saved_cache[real_path] = url
+                return f"[{label}]({url})"
+            sz = os.path.getsize(resolved)
+            if sz <= 0 or sz > 50 * 1024 * 1024:
+                return m.group(0)
+            with open(resolved, "rb") as fh:
+                raw_bytes = fh.read()
+            info = workspace.save_upload(os.path.basename(resolved), raw_bytes)
+            url = str(info.get("url") or "")
+            if url:
+                saved_cache[real_path] = url
+                return f"[{label}]({url})"
+        except Exception as exc:
+            logger.debug("rewrite_sandbox_links skipped %s: %s", real_path, exc)
+        return m.group(0)
+
+    return _SANDBOX_LINK_RE.sub(_repl, text)
+
+
 def _one_line(text: Any, limit: int = 104) -> str:
     s = re.sub(r"\s+", " ", str(text or "")).strip()
     return (s[: limit - 1] + "…") if len(s) > limit else s

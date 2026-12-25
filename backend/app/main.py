@@ -432,16 +432,29 @@ async def upload_file(file: UploadFile = File(...)) -> dict[str, Any]:
 
 @app.get("/api/uploads/{subpath:path}", dependencies=[Depends(verify_auth)])
 async def download_uploaded_file(subpath: str) -> Response:
+    import mimetypes
+    import re
+    from urllib.parse import quote
+
     try:
         target = workspace._safe_resolve(f"uploads/{subpath}")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="Uploaded file not found")
+
+    clean_name = re.sub(r"^[0-9a-f]{8}_", "", target.name) or target.name
+    mime, _ = mimetypes.guess_type(clean_name)
+    media_type = mime or "application/octet-stream"
+    disp_type = "inline" if media_type.startswith("image/") else "attachment"
+    ascii_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", clean_name).strip("_") or "download"
+    utf8_name = quote(clean_name, safe="")
     return Response(
         content=target.read_bytes(),
-        media_type="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{target.name}"'},
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f"{disp_type}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_name}"
+        },
     )
 
 

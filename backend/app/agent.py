@@ -8,7 +8,12 @@ from zoneinfo import ZoneInfo
 from openai import AsyncOpenAI, BadRequestError
 
 from app.automemory import schedule_auto_memory
-from app.codex_runtime import get_codex_status, persist_data_url_image, stream_codex_turn
+from app.codex_runtime import (
+    get_codex_status,
+    persist_data_url_image,
+    rewrite_sandbox_links,
+    stream_codex_turn,
+)
 from app.config import settings
 from app.db import Database
 from app.personas import get_persona
@@ -462,7 +467,7 @@ async def stream_chat_turn(
                         final_text_parts.append(cev["text"])
                         yield _sse("delta", {"text": cev["text"]})
 
-            assistant_text = "".join(final_text_parts).strip()
+            assistant_text = rewrite_sandbox_links("".join(final_text_parts).strip())
             saved = database.add_message(
                 conversation_id=conversation_id,
                 role="assistant",

@@ -28,6 +28,7 @@ from app.automemory import schedule_auto_memory
 from app.codex_runtime import (
     get_codex_status,
     persist_data_url_image,
+    rewrite_sandbox_links,
     stream_codex_turn,
 )
 from app.config import settings
@@ -585,7 +586,7 @@ async def stream_group_chat_turn(
                             )
                         )
 
-            final_text = "".join(text_parts).strip()
+            final_text = rewrite_sandbox_links("".join(text_parts).strip())
             if not final_text and not tool_events_log:
                 return None
             saved = database.add_message(
