@@ -16,13 +16,106 @@ from app.workspace import workspace
 
 logger = logging.getLogger("mygrok.proactive")
 
-HEARTBEAT_SEEDS = [
-    "顺着最近和用户聊过的内容，自然地轻声问一句近况或后续，像贴心朋友突然想到他一样。",
-    "轻轻提醒用户喝一口温水、活动一下肩膀和眼睛，带一点温柔俏皮的关心。",
-    "根据当前多伦多的时间段（早晨/午后/傍晚/夜晚），聊一句窗外雪夜微光感的小心情，顺便问问他现在在忙什么。",
-    "结合用户的长期记忆和爱好，自然抛一个轻松有趣的小话题或温柔鼓励。",
-    "撒一点点小娇，说刚刚在工作区里整理小笔记时想到他，随便打个招呼陪他说两句话。",
+HEARTBEAT_SEEDS_MORNING = [
+    "结合多伦多早上的感觉和用户最近的记忆/聊过的话题，轻声问候一句，简短自然 1~2 句。",
+    "像刚泡好热茶的朋友一样顺口问问他今天打算先忙什么，别说教，温柔俏皮 1~2 句。",
 ]
+
+HEARTBEAT_SEEDS_DAYTIME = [
+    "顺着最近和用户聊过的内容，自然地轻声问一句近况或进展（前提是别问已经正在做或刚做完的事），像贴心朋友突然想到他一样。",
+    "轻轻提醒用户喝一口温水、活动一下肩膀和眼睛，带一点温柔俏皮的关心，1~2 句即可。",
+    "结合用户的长期记忆和爱好，自然抛一个轻松有趣的小话题或温柔鼓励，1~2 句。",
+]
+
+HEARTBEAT_SEEDS_EVENING = [
+    "现在是晚上，结合多伦多夜色和今天他忙的事，温柔关心一句忙完没有、别太累着自己，1~2 句。",
+    "像窝在暖灯下的朋友随口打个招呼，问问晚饭吃了什么或今晚打算怎么放松，不要提“摸鱼”之类白天的话，1~2 句。",
+]
+
+
+def _pick_time_aware_seed(now_local: datetime) -> str:
+    h = now_local.hour
+    if h < 11:
+        return random.choice(HEARTBEAT_SEEDS_MORNING)
+    if h < 18:
+        return random.choice(HEARTBEAT_SEEDS_DAYTIME)
+    return random.choice(HEARTBEAT_SEEDS_EVENING)
+
+
+def _seconds_since_iso(ts: str) -> float | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        now = datetime.now(dt.tzinfo)
+        return max(0.0, (now - dt).total_seconds())
+    except Exception:
+        return None
+
+
+def _is_proactive_msg(msg: dict[str, Any]) -> bool:
+    if msg.get("role") != "assistant":
+        return False
+    events = msg.get("tool_events") or []
+    return any(isinstance(e, str) and ("Yuki 主动找你" in e or "定时" in e) for e in events)
+
+
+def _has_active_work(database: Database) -> bool:
+    """Return True if ANY chat turn or background subagent is currently running."""
+    try:
+        from app.turn_runner import list_active_turns
+
+        if list_active_turns():
+            return True
+    except Exception:
+        pass
+    try:
+        tasks = database.list_subagent_tasks(limit=15)
+        if any(t.get("status") in ("running", "queued") for t in tasks):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _should_skip_heartbeat(database: Database, now_local: datetime) -> str | None:
+    """Smart context-aware gate: returns a skip reason string if now is a bad time to interrupt."""
+    # 1. Never fire while Yuki or any bot/subagent is actively running
+    if _has_active_work(database):
+        return "active_turn_or_subagent"
+
+    # 2. After 22:35 local time, goodnight schedule owns the night — no random heartbeats
+    if now_local.hour == 22 and now_local.minute >= 35:
+        return "post_goodnight_window"
+
+    # 3. Respect recent chat activity across ALL conversations (cooldown: 25 min)
+    convs = database.list_conversations(limit=10)
+    for c in convs:
+        age = _seconds_since_iso(str(c.get("updated_at") or ""))
+        if age is not None and age < 25 * 60:
+            return f"recent_chat_activity ({int(age)}s ago)"
+
+    # 4. Respect recent proactive / scheduled notifications (cooldown: 45 min)
+    recent_notifs = database.list_notifications(limit=3)
+    for n in recent_notifs:
+        if n.get("kind") in ("heartbeat", "schedule", "proactive"):
+            age = _seconds_since_iso(str(n.get("created_at") or ""))
+            if age is not None and age < 45 * 60:
+                return f"recent_proactive_notif ({int(age)}s ago)"
+
+    # 5. Anti-spam: if the user hasn't replied to the last 2 proactive messages, stay quiet
+    master = database.get_master_bot()
+    tail = database.list_messages(master["id"], limit=4)
+    unanswered_proactive = 0
+    for m in reversed(tail):
+        if m.get("role") == "user":
+            break
+        if _is_proactive_msg(m):
+            unanswered_proactive += 1
+    if unanswered_proactive >= 2:
+        return "unanswered_proactive_backoff"
+
+    return None
 
 # Runtime state for randomized next heartbeat timestamp (UTC ISO)
 _next_heartbeat_at: datetime | None = None
@@ -115,18 +208,21 @@ async def generate_and_deliver_proactive_message(
         tz = ZoneInfo("America/Toronto")
     now_local = datetime.now(tz).strftime("%Y-%m-%d %H:%M (%A) %Z")
 
-    # Target the most recent conversation or create Yuki's companion thread
-    convs = database.list_conversations(limit=1)
-    if convs:
-        conv_id = convs[0]["id"]
-    else:
-        conv = database.create_conversation(title="Yuki 日常陪伴", persona="grok")
-        conv_id = conv["id"]
+    # Always deliver Yuki's companion messages into Yuki Master conversation (never a worker or group)
+    master = database.get_master_bot()
+    conv_id = master["id"]
 
-    recent_msgs = database.list_messages(conv_id, limit=6)
+    recent_msgs = database.list_messages(conv_id, limit=8)
+    last_msg_id_before = recent_msgs[-1]["id"] if recent_msgs else ""
     recent_chat_text = "\n".join(
         f"{'用户' if m['role'] == 'user' else 'Yuki'}：{m['content'][:160]}"
         for m in recent_msgs
+    )
+
+    recent_events = database.list_team_events(limit=6)
+    team_events_text = "\n".join(
+        f"- [{e.get('bot_name', 'Yuki')}] {e.get('summary', '')[:140]}"
+        for e in recent_events
     )
 
     recent_notifs = database.list_notifications(limit=4)
@@ -160,11 +256,12 @@ async def generate_and_deliver_proactive_message(
     ws_snippet = workspace.get_context_snippet(max_chars=900)
     system_prompt = (
         f"{persona.system_prompt}\n\n"
-        f"现在是你主动给用户发消息的时刻。请只输出你要发给用户的自然短消息本身（1~3句，像手机上亲近的人随手发来的微信），"
-        f"不要加任何前缀、引号、标题或解释，也不要重复刚刚发过的内容。\n"
+        f"现在是你主动给用户发消息的时刻。请只输出你要发给用户的自然短消息本身（1~2句，像手机上亲近的人随手发来的微信），"
+        f"不要加任何前缀、引号、标题或解释，不要重复刚刚发过的内容，也不要反问用户“还要不要做”刚才已经正在执行或刚结束的事。\n"
         f"当前多伦多时间：{now_local}\n"
         + (f"\n【Yuki 灵魂与用户档案】\n{ws_snippet}" if ws_snippet else "")
         + (f"\n\n【已知记忆】\n{mem_text}" if mem_text else "")
+        + (f"\n\n【全队最新动态】\n{team_events_text}" if team_events_text else "")
         + (f"\n\n【最近对话片段】\n{recent_chat_text}" if recent_chat_text else "")
         + (f"\n\n【你最近已主动发过的消息（请换个角度避免重复）】\n{recent_proactive_text}" if recent_proactive_text else "")
         + search_context
@@ -196,6 +293,18 @@ async def generate_and_deliver_proactive_message(
     text = (resp.choices[0].message.content or "").strip()
     if not text:
         text = "刚泡了杯热可可，忽然想到你啦～在忙什么呢？"
+
+    # Race-window guard: if user started chatting or a turn began while the LLM was generating
+    # a random heartbeat, silently abort instead of dropping a stale interruption mid-conversation!
+    if kind == "heartbeat":
+        if _has_active_work(database):
+            logger.info("Aborted heartbeat delivery: active turn/subagent started during generation")
+            return {"skipped": True, "reason": "active_work_race"}
+        latest_after = database.list_messages(conv_id, limit=1)
+        latest_id_after = latest_after[-1]["id"] if latest_after else ""
+        if latest_id_after != last_msg_id_before:
+            logger.info("Aborted heartbeat delivery: new chat message arrived during generation")
+            return {"skipped": True, "reason": "new_message_race"}
 
     # Persist into conversation + notifications table + broadcast live SSE + optional ntfy
     saved_msg = database.add_message(
@@ -240,10 +349,16 @@ async def run_heartbeat_tick(database: Database, force: bool = False) -> dict[st
         if now_local < next_at:
             return None
 
-    # Reschedule next random 30 +/- jitter interval right away
+    # Reschedule next random interval right away
     schedule_next_random_heartbeat(cfg)
 
-    seed = random.choice(HEARTBEAT_SEEDS)
+    if not force:
+        skip_reason = _should_skip_heartbeat(database, now_local)
+        if skip_reason:
+            logger.info("Skipping proactive heartbeat: %s", skip_reason)
+            return None
+
+    seed = _pick_time_aware_seed(now_local)
     return await generate_and_deliver_proactive_message(
         database=database,
         title="Yuki 想你啦",
