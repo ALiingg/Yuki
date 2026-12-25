@@ -9,9 +9,9 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 
 use crate::api::{
-    BgEvent, ChatStreamEvent, CodexStatusResp, ConversationItem, DesktopConfig, MemoryItem,
-    MessageItem, PersonaItem, RuntimeConfigResp, SubagentTaskItem, UploadedFileItem,
-    WorkspaceFileItem, YukiClient,
+    AwaitingTaskItem, BgEvent, ChatStreamEvent, CodexStatusResp, ConversationItem, DesktopConfig,
+    MemoryItem, MessageItem, PersonaItem, QueuedMessageItem, RuntimeConfigResp, SideThreadItem,
+    SubagentTaskItem, UploadedFileItem, WorkspaceFileItem, YukiClient,
 };
 use crate::motion::IconMotions;
 use crate::platform::{
@@ -49,6 +49,36 @@ pub struct ActiveTakeover {
     pub started_at: std::time::Instant,
 }
 
+#[derive(Clone, Debug)]
+pub struct SidePanelTarget {
+    pub task_id: String,
+    pub title: String,
+    pub bot_name: String,
+    pub bot_conv_id: String,
+    pub thread_conv_id: String,
+    pub status: String,
+    pub outcome: String,
+    pub verification_status: String,
+    pub verification_reason: String,
+    pub delivery_status: String,
+    pub delivery_error: String,
+    pub failure_reason: String,
+    pub progress_text: String,
+    pub report_path: String,
+    pub task_version: u32,
+    pub instruction_version: u32,
+}
+
+impl SidePanelTarget {
+    pub fn effective_conv_id(&self) -> &str {
+        if !self.thread_conv_id.is_empty() {
+            &self.thread_conv_id
+        } else {
+            &self.bot_conv_id
+        }
+    }
+}
+
 pub struct YukiDesktopApp {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub client: YukiClient,
@@ -82,7 +112,23 @@ pub struct YukiDesktopApp {
     pub measured_fps: u32,
     pub personas: Vec<PersonaItem>,
     pub conversations: Vec<ConversationItem>,
+    pub active_root_conv_id: Option<String>,
+    pub active_thread_id: Option<String>,
     pub current_conv_id: Option<String>,
+    pub side_threads: HashMap<String, Vec<SideThreadItem>>,
+    pub thread_fetch_seq: u64,
+    pub queued_messages: Vec<QueuedMessageItem>,
+    pub queue_fetch_seq: u64,
+    pub awaiting_tasks: Vec<AwaitingTaskItem>,
+    pub recent_awaiting_tasks: Vec<AwaitingTaskItem>,
+    pub awaiting_fetch_seq: u64,
+    pub side_panel: Option<SidePanelTarget>,
+    pub side_panel_messages: Vec<MessageItem>,
+    pub side_panel_loading: bool,
+    pub side_panel_scroll: ScrollHandle,
+    pub side_panel_fetch_seq: u64,
+    pub side_panel_seq: u64,
+    pub side_panel_instr_input: Entity<InputState>,
     pub messages: Vec<MessageItem>,
     pub per_conv_messages: HashMap<String, Vec<MessageItem>>,
     pub msg_fetch_seq: u64,
@@ -136,8 +182,10 @@ pub struct YukiDesktopApp {
     // Subagents state
     pub tasks: Vec<SubagentTaskItem>,
     pub selected_task_id: Option<String>,
+    pub expanded_task_cards: HashSet<String>,
     pub task_title_input: Entity<InputState>,
     pub task_goal_input: Entity<InputState>,
+    pub task_detail_instr_input: Entity<InputState>,
     pub task_toast: Option<String>,
 
     // Settings inputs
@@ -233,6 +281,12 @@ impl YukiDesktopApp {
             InputState::new(window, cx)
                 .placeholder("详细任务目标（后台子智能体完成后自动推送并归档至工作区）")
         });
+        let task_detail_instr_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("追加版本化指令给当前子智能体…")
+        });
+        let side_panel_instr_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("给这位队友追加指令…")
+        });
 
         let set_url_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -311,7 +365,23 @@ impl YukiDesktopApp {
                 },
             ],
             conversations: Vec::new(),
+            active_root_conv_id: None,
+            active_thread_id: None,
             current_conv_id: None,
+            side_threads: HashMap::new(),
+            thread_fetch_seq: 0,
+            queued_messages: Vec::new(),
+            queue_fetch_seq: 0,
+            awaiting_tasks: Vec::new(),
+            recent_awaiting_tasks: Vec::new(),
+            awaiting_fetch_seq: 0,
+            side_panel: None,
+            side_panel_messages: Vec::new(),
+            side_panel_loading: false,
+            side_panel_scroll: ScrollHandle::new(),
+            side_panel_fetch_seq: 0,
+            side_panel_seq: 0,
+            side_panel_instr_input,
             messages: Vec::new(),
             per_conv_messages: HashMap::new(),
             msg_fetch_seq: 0,
@@ -357,8 +427,10 @@ impl YukiDesktopApp {
             _mem_search_sub: mem_search_sub,
             tasks: Vec::new(),
             selected_task_id: None,
+            expanded_task_cards: HashSet::new(),
             task_title_input,
             task_goal_input,
+            task_detail_instr_input,
             task_toast: None,
             set_url_input,
             set_token_input,
@@ -759,6 +831,11 @@ impl YukiDesktopApp {
                 self.scroll_chat_to_bottom(true);
                 self.refresh_conversations(cx);
                 self.reload_current_messages_force(true, cx);
+                if let Some(root_id) = self.root_conv_id() {
+                    self.refresh_side_threads(root_id.clone(), cx);
+                    self.refresh_queue(root_id.clone(), cx);
+                    self.refresh_awaiting(root_id, cx);
+                }
             }
         }
         cx.notify();
@@ -976,6 +1053,14 @@ impl YukiDesktopApp {
                                         app.refresh_tasks(cx);
                                         app.refresh_conversations(cx);
                                         app.reload_current_messages(cx);
+                                        if let Some(root_id) = app.root_conv_id() {
+                                            app.refresh_side_threads(root_id.clone(), cx);
+                                            app.refresh_queue(root_id.clone(), cx);
+                                            app.refresh_awaiting(root_id, cx);
+                                        }
+                                        if app.side_panel.is_some() {
+                                            app.refresh_side_panel_messages(cx);
+                                        }
                                     }
                                     had_connected_before = true;
                                 }
@@ -984,14 +1069,17 @@ impl YukiDesktopApp {
                                 }
                                 BgEvent::TaskCreated(t) | BgEvent::TaskUpdate(t) => {
                                     let t_sid = t.session_id.clone();
+                                    let refresh_sp = app.sync_side_panel_from_task(&t);
                                     app.upsert_task(t);
+                                    if refresh_sp {
+                                        app.refresh_side_panel_messages(cx);
+                                    }
+                                    if let Some(root_id) = app.root_conv_id() {
+                                        app.refresh_awaiting(root_id, cx);
+                                    }
                                     if !t_sid.is_empty() {
                                         let viewing_this_bot = app
-                                            .current_conv_id
-                                            .as_deref()
-                                            .and_then(|cid| {
-                                                app.conversations.iter().find(|c| c.id == cid)
-                                            })
+                                            .active_bot_item()
                                             .map(|b| b.session_id == t_sid)
                                             .unwrap_or(false);
                                         if viewing_this_bot {
@@ -1067,11 +1155,23 @@ impl YukiDesktopApp {
                                             == Some(conversation_id.as_str());
                                     if same && !app.is_current_streaming() {
                                         if let Some(existing) = app.messages.iter_mut().find(|m| m.id == message_id) {
-                                            existing.tool_events = msg.tool_events;
+                                            existing.tool_events = msg.tool_events.clone();
                                         } else {
-                                            app.messages.push(msg);
+                                            app.messages.push(msg.clone());
                                         }
                                         need_scroll = true;
+                                    }
+                                    if app.is_side_panel_watching(&conversation_id) {
+                                        if let Some(existing) = app
+                                            .side_panel_messages
+                                            .iter_mut()
+                                            .find(|m| m.id == message_id)
+                                        {
+                                            existing.tool_events = msg.tool_events;
+                                        } else {
+                                            app.side_panel_messages.push(msg);
+                                        }
+                                        app.side_panel_scroll.scroll_to_bottom();
                                     }
                                 }
                                 BgEvent::TakeoverDelta {
@@ -1120,6 +1220,20 @@ impl YukiDesktopApp {
                                         }
                                         need_scroll = true;
                                     }
+                                    if app.is_side_panel_watching(&conversation_id) {
+                                        if let Some(m) = app
+                                            .side_panel_messages
+                                            .iter_mut()
+                                            .find(|m| m.id == message_id)
+                                        {
+                                            m.content.push_str(&delta);
+                                        } else if let Some(tk) =
+                                            app.active_takeovers.get(&conversation_id)
+                                        {
+                                            app.side_panel_messages.push(tk.assistant_msg.clone());
+                                        }
+                                        app.side_panel_scroll.scroll_to_bottom();
+                                    }
                                 }
                                 BgEvent::TurnDone {
                                     conversation_id,
@@ -1134,6 +1248,23 @@ impl YukiDesktopApp {
                                     let same = app.current_conv_id.is_none()
                                         || app.current_conv_id.as_deref()
                                             == Some(conversation_id.as_str());
+                                    let sp_watching = app.is_side_panel_watching(&conversation_id);
+                                    if sp_watching {
+                                        if let Some(msg) = message.clone() {
+                                            if let Some(existing) = app
+                                                .side_panel_messages
+                                                .iter_mut()
+                                                .find(|m| m.id == msg.id || m.id == message_id)
+                                            {
+                                                *existing = msg;
+                                            } else {
+                                                app.side_panel_messages.push(msg);
+                                            }
+                                            app.side_panel_scroll.scroll_to_bottom();
+                                        } else {
+                                            app.refresh_side_panel_messages(cx);
+                                        }
+                                    }
                                     if same {
                                         if let Some(msg) = message {
                                             if let Some(existing) = app.messages.iter_mut().find(
@@ -1159,6 +1290,15 @@ impl YukiDesktopApp {
                                             }
                                         }
                                     }
+                                    if let Some(root_id) = app.root_conv_id() {
+                                        if root_id == conversation_id
+                                            || app.current_conv_id.as_deref()
+                                                == Some(conversation_id.as_str())
+                                        {
+                                            app.refresh_queue(root_id.clone(), cx);
+                                            app.refresh_awaiting(root_id, cx);
+                                        }
+                                    }
                                     app.refresh_conversations(cx);
                                 }
                                 BgEvent::TaskDone { task, message } => {
@@ -1167,7 +1307,14 @@ impl YukiDesktopApp {
                                     let summary_preview: String =
                                         task.result.chars().take(90).collect();
                                     app.active_takeovers.remove(&cid);
+                                    let refresh_sp = app.sync_side_panel_from_task(&task);
                                     app.upsert_task(task);
+                                    if refresh_sp {
+                                        app.refresh_side_panel_messages(cx);
+                                    }
+                                    if let Some(root_id) = app.root_conv_id() {
+                                        app.refresh_awaiting(root_id, cx);
+                                    }
                                     app.set_task_toast(
                                         format!("后台子智能体已完成：{title}（已归档工作区）"),
                                         cx,
@@ -1195,8 +1342,15 @@ impl YukiDesktopApp {
                                 }
                                 BgEvent::TaskFailed(t) => {
                                     app.active_takeovers.remove(&t.conversation_id);
+                                    let refresh_sp = app.sync_side_panel_from_task(&t);
                                     app.set_task_toast(format!("子智能体失败：{}", t.title), cx);
                                     app.upsert_task(t);
+                                    if refresh_sp {
+                                        app.refresh_side_panel_messages(cx);
+                                    }
+                                    if let Some(root_id) = app.root_conv_id() {
+                                        app.refresh_awaiting(root_id, cx);
+                                    }
                                 }
                                 BgEvent::ProactiveMessage {
                                     title,
@@ -1226,22 +1380,57 @@ impl YukiDesktopApp {
                                 }
                                 BgEvent::BotUpdated(bot) => {
                                     let bid = bot.id.clone();
-                                    app.conversations.retain(|c| c.id != bid);
-                                    if bot.kind == "master" {
-                                        app.conversations.insert(0, bot);
+                                    let is_side_thread = bot.thread_kind == "side_thread"
+                                        || !bot.parent_conv_id.is_empty();
+                                    if is_side_thread {
+                                        if !bot.parent_conv_id.is_empty() {
+                                            if let Some(list) =
+                                                app.side_threads.get_mut(&bot.parent_conv_id)
+                                            {
+                                                if let Some(th) =
+                                                    list.iter_mut().find(|t| t.id == bid)
+                                                {
+                                                    th.bot_status = bot.bot_status.clone();
+                                                    if !bot.title.is_empty() {
+                                                        th.title = bot.title.clone();
+                                                    }
+                                                }
+                                            }
+                                        }
                                     } else {
-                                        let insert_at = app
-                                            .conversations
-                                            .iter()
-                                            .position(|c| c.kind != "master")
-                                            .unwrap_or(app.conversations.len());
-                                        app.conversations.insert(insert_at, bot);
+                                        app.conversations.retain(|c| c.id != bid);
+                                        if bot.kind == "master" {
+                                            app.conversations.insert(0, bot);
+                                        } else {
+                                            let insert_at = app
+                                                .conversations
+                                                .iter()
+                                                .position(|c| c.kind != "master")
+                                                .unwrap_or(app.conversations.len());
+                                            app.conversations.insert(insert_at, bot);
+                                        }
                                     }
                                     // Refresh current worker bot messages live both when a new order starts AND when it finishes
                                     if !app.is_conv_streaming(&bid)
                                         && app.current_conv_id.as_deref() == Some(bid.as_str())
                                     {
                                         app.reload_current_messages(cx);
+                                    }
+                                    if app.is_side_panel_watching(&bid) {
+                                        app.refresh_side_panel_messages(cx);
+                                    }
+                                }
+                                BgEvent::CollabSync { conversation_id } => {
+                                    if let Some(root_id) = app.root_conv_id() {
+                                        if conversation_id.is_empty()
+                                            || conversation_id == root_id
+                                            || app.current_conv_id.as_deref()
+                                                == Some(conversation_id.as_str())
+                                        {
+                                            app.refresh_side_threads(root_id.clone(), cx);
+                                            app.refresh_queue(root_id.clone(), cx);
+                                            app.refresh_awaiting(root_id, cx);
+                                        }
                                     }
                                 }
                             }
@@ -1479,19 +1668,157 @@ impl YukiDesktopApp {
         msgs
     }
 
-    fn sync_chat_placeholder(&self, cx: &mut Context<Self>) {
-        let placeholder = match self
-            .current_conv_id
-            .as_deref()
+    pub fn root_conv_id(&self) -> Option<String> {
+        self.active_root_conv_id
+            .clone()
+            .or_else(|| self.current_conv_id.clone())
+    }
+
+    pub fn active_bot_item(&self) -> Option<&ConversationItem> {
+        self.root_conv_id()
             .and_then(|cid| self.conversations.iter().find(|c| c.id == cid))
-        {
-            Some(b) if b.kind == "group" => {
-                format!("在「{}」发消息，点下方 @ 芯片或输入 @名字 点名…", b.title)
+    }
+
+    pub fn active_side_threads(&self) -> &[SideThreadItem] {
+        self.active_root_conv_id
+            .as_deref()
+            .and_then(|rid| self.side_threads.get(rid))
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn is_root_bot_busy(&self, root_id: &str) -> bool {
+        if self.is_conv_streaming(root_id) {
+            return true;
+        }
+        if let Some(threads) = self.side_threads.get(root_id) {
+            for t in threads {
+                if !t.archived && (t.bot_status == "running" || self.is_conv_streaming(&t.id)) {
+                    return true;
+                }
             }
-            Some(b) if b.kind != "master" => {
-                format!("给 {} 发消息…（Enter 发送 · Shift+Enter 换行）", b.title)
+        }
+        false
+    }
+
+    pub fn resolve_task_bot_name(&self, t: &SubagentTaskItem) -> String {
+        if !t.bot_name.trim().is_empty() {
+            return t.bot_name.clone();
+        }
+        if !t.bot_conv_id.is_empty() {
+            if let Some(c) = self.conversations.iter().find(|c| c.id == t.bot_conv_id) {
+                return c.title.clone();
             }
-            _ => "问 Yuki 任何事…（Enter 发送 · Shift+Enter 换行）".to_string(),
+        }
+        if !t.session_id.is_empty() {
+            if let Some(c) = self
+                .conversations
+                .iter()
+                .find(|c| !c.session_id.is_empty() && c.session_id == t.session_id)
+            {
+                return c.title.clone();
+            }
+        }
+        "子智能体".to_string()
+    }
+
+    pub fn resolve_task_bot_conv_id(&self, t: &SubagentTaskItem) -> String {
+        if !t.bot_conv_id.is_empty() {
+            return t.bot_conv_id.clone();
+        }
+        if !t.session_id.is_empty() {
+            if let Some(c) = self
+                .conversations
+                .iter()
+                .find(|c| !c.session_id.is_empty() && c.session_id == t.session_id)
+            {
+                return c.id.clone();
+            }
+        }
+        String::new()
+    }
+
+    pub fn is_side_panel_watching(&self, conv_id: &str) -> bool {
+        if conv_id.is_empty() {
+            return false;
+        }
+        self.side_panel
+            .as_ref()
+            .map(|sp| sp.effective_conv_id() == conv_id || sp.bot_conv_id == conv_id)
+            .unwrap_or(false)
+    }
+
+    fn sync_side_panel_from_task(&mut self, t: &SubagentTaskItem) -> bool {
+        let bot_name = self.resolve_task_bot_name(t);
+        let bot_conv_id = self.resolve_task_bot_conv_id(t);
+        if let Some(sp) = self.side_panel.as_mut() {
+            if sp.task_id == t.id {
+                sp.status = t.status.clone();
+                if !t.outcome.is_empty() {
+                    sp.outcome = t.outcome.clone();
+                }
+                if !t.verification_status.is_empty() {
+                    sp.verification_status = t.verification_status.clone();
+                }
+                if !t.verification_reason.is_empty() {
+                    sp.verification_reason = t.verification_reason.clone();
+                }
+                if !t.delivery_status.is_empty() {
+                    sp.delivery_status = t.delivery_status.clone();
+                }
+                if !t.delivery_error.is_empty() {
+                    sp.delivery_error = t.delivery_error.clone();
+                }
+                if !t.failure_reason.is_empty() {
+                    sp.failure_reason = t.failure_reason.clone();
+                }
+                if !t.progress_text.is_empty() {
+                    sp.progress_text = t.progress_text.clone();
+                }
+                if !t.report_path.is_empty() {
+                    sp.report_path = t.report_path.clone();
+                }
+                if !t.thread_conv_id.is_empty() {
+                    sp.thread_conv_id = t.thread_conv_id.clone();
+                }
+                if !bot_conv_id.is_empty() && sp.bot_conv_id.is_empty() {
+                    sp.bot_conv_id = bot_conv_id;
+                }
+                if !bot_name.is_empty() && sp.bot_name.is_empty() {
+                    sp.bot_name = bot_name;
+                }
+                if t.task_version > 0 {
+                    sp.task_version = t.task_version;
+                }
+                if t.instruction_version > 0 {
+                    sp.instruction_version = t.instruction_version;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn sync_chat_placeholder(&self, cx: &mut Context<Self>) {
+        let placeholder = if let Some(tid) = self.active_thread_id.as_deref() {
+            let th_title = self
+                .active_side_threads()
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.title.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "独立子线程".to_string());
+            format!("在子线程「{th_title}」发消息…（不阻塞主对话 · Enter 发送）")
+        } else {
+            match self.active_bot_item() {
+                Some(b) if b.kind == "group" => {
+                    format!("在「{}」发消息，点下方 @ 芯片或输入 @名字 点名…", b.title)
+                }
+                Some(b) if b.kind != "master" => {
+                    format!("给 {} 发消息…（Enter 发送 · Shift+Enter 换行）", b.title)
+                }
+                _ => "问 Yuki 任何事…（Enter 发送 · Shift+Enter 换行）".to_string(),
+            }
         };
         let input = self.chat_input.clone();
         let _ = self.main_window.update(cx, |_, win, cx| {
@@ -1504,14 +1831,23 @@ impl YukiDesktopApp {
     pub fn start_new_chat(&mut self, cx: &mut Context<Self>) {
         // Keep any existing bot streams running in the background when switching away
         self.pending_bg_messages.clear();
+        self.active_root_conv_id = None;
+        self.active_thread_id = None;
         self.current_conv_id = None;
+        self.queued_messages.clear();
+        self.awaiting_tasks.clear();
+        self.recent_awaiting_tasks.clear();
         self.messages.clear();
         self.sync_chat_placeholder(cx);
         cx.notify();
     }
 
     pub fn select_conversation(&mut self, conv_id: String, cx: &mut Context<Self>) {
-        if self.current_conv_id.as_deref() == Some(conv_id.as_str()) && !self.messages.is_empty() {
+        if self.active_root_conv_id.as_deref() == Some(conv_id.as_str())
+            && self.active_thread_id.is_none()
+            && self.current_conv_id.as_deref() == Some(conv_id.as_str())
+            && !self.messages.is_empty()
+        {
             return;
         }
         // Save current messages to cache before switching so switching bots never flashes stale Bot A content
@@ -1520,15 +1856,27 @@ impl YukiDesktopApp {
                 self.per_conv_messages.insert(old_id, self.messages.clone());
             }
         }
+        let switched_root = self.active_root_conv_id.as_deref() != Some(conv_id.as_str());
         self.pending_bg_messages.clear();
         self.visible_msg_limit = 14;
         self.conv_seq = self.conv_seq.wrapping_add(1);
+        self.active_root_conv_id = Some(conv_id.clone());
+        self.active_thread_id = None;
         self.current_conv_id = Some(conv_id.clone());
+        if switched_root {
+            self.queued_messages.clear();
+            self.awaiting_tasks.clear();
+            self.recent_awaiting_tasks.clear();
+        }
         let cached = self.per_conv_messages.get(&conv_id).cloned().unwrap_or_default();
         self.messages = self.merge_active_stream_into_messages(&conv_id, cached);
         self.sync_chat_placeholder(cx);
         self.scroll_chat_to_bottom(true);
         cx.notify();
+
+        self.refresh_side_threads(conv_id.clone(), cx);
+        self.refresh_queue(conv_id.clone(), cx);
+        self.refresh_awaiting(conv_id.clone(), cx);
 
         self.msg_fetch_seq = self.msg_fetch_seq.wrapping_add(1);
         let my_seq = self.msg_fetch_seq;
@@ -1558,6 +1906,824 @@ impl YukiDesktopApp {
         .detach();
     }
 
+    pub fn select_side_thread(&mut self, thread_id: Option<String>, cx: &mut Context<Self>) {
+        let Some(root_id) = self.root_conv_id() else {
+            return;
+        };
+        let target_cid = thread_id.clone().unwrap_or_else(|| root_id.clone());
+        if self.current_conv_id.as_deref() == Some(target_cid.as_str())
+            && self.active_thread_id == thread_id
+        {
+            return;
+        }
+        if let Some(old_id) = self.current_conv_id.clone() {
+            if !self.messages.is_empty() {
+                self.per_conv_messages.insert(old_id, self.messages.clone());
+            }
+        }
+        self.pending_bg_messages.clear();
+        self.visible_msg_limit = 14;
+        self.conv_seq = self.conv_seq.wrapping_add(1);
+        self.active_root_conv_id = Some(root_id.clone());
+        self.active_thread_id = thread_id;
+        self.current_conv_id = Some(target_cid.clone());
+        let cached = self
+            .per_conv_messages
+            .get(&target_cid)
+            .cloned()
+            .unwrap_or_default();
+        self.messages = self.merge_active_stream_into_messages(&target_cid, cached);
+        self.sync_chat_placeholder(cx);
+        self.scroll_chat_to_bottom(true);
+        cx.notify();
+
+        self.refresh_queue(root_id, cx);
+
+        self.msg_fetch_seq = self.msg_fetch_seq.wrapping_add(1);
+        let my_seq = self.msg_fetch_seq;
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let cid_fetch = target_cid.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.list_messages(&cfg, &cid_fetch).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(msgs)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.per_conv_messages.insert(target_cid.clone(), msgs.clone());
+                    if app.msg_fetch_seq == my_seq
+                        && app.current_conv_id.as_deref() == Some(target_cid.as_str())
+                    {
+                        app.messages = app.merge_active_stream_into_messages(&target_cid, msgs);
+                        app.ensure_message_images_loaded(cx);
+                        app.scroll_chat_to_bottom(true);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_side_threads(&mut self, root_id: String, cx: &mut Context<Self>) {
+        let is_group = self
+            .conversations
+            .iter()
+            .find(|c| c.id == root_id)
+            .map(|c| c.kind == "group")
+            .unwrap_or(false);
+        if is_group || root_id.is_empty() {
+            return;
+        }
+        self.thread_fetch_seq = self.thread_fetch_seq.wrapping_add(1);
+        let my_seq = self.thread_fetch_seq;
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let rid_c = root_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.list_side_threads(&cfg, &rid_c, false).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(threads)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    let visible: Vec<SideThreadItem> =
+                        threads.into_iter().filter(|t| !t.archived).collect();
+                    app.side_threads.insert(root_id.clone(), visible);
+                    if app.thread_fetch_seq == my_seq
+                        && app.active_root_conv_id.as_deref() == Some(root_id.as_str())
+                    {
+                        app.sync_chat_placeholder(cx);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn create_side_thread(&mut self, cx: &mut Context<Self>) {
+        let Some(root_id) = self.root_conv_id() else {
+            return;
+        };
+        let next_idx = self
+            .side_threads
+            .get(&root_id)
+            .map(|v| v.len() + 1)
+            .unwrap_or(1);
+        let title = format!("线程 {next_idx}");
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let rid_c = root_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.create_side_thread(&cfg, &rid_c, &title).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(th) => {
+                        let tid = th.id.clone();
+                        let tname = if th.title.is_empty() {
+                            "新线程".to_string()
+                        } else {
+                            th.title.clone()
+                        };
+                        let entry = app.side_threads.entry(root_id.clone()).or_default();
+                        entry.retain(|x| x.id != tid);
+                        entry.push(th);
+                        app.select_side_thread(Some(tid), cx);
+                        app.set_banner(format!("已创建并切入子线程：{tname}"), false, cx);
+                    }
+                    Err(e) => {
+                        app.set_banner(format!("新建子线程失败（请确认后端已升级）：{e}"), true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn archive_side_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        let Some(root_id) = self.root_conv_id() else {
+            return;
+        };
+        if let Some(list) = self.side_threads.get_mut(&root_id) {
+            list.retain(|t| t.id != thread_id);
+        }
+        if self.active_thread_id.as_deref() == Some(thread_id.as_str()) {
+            self.select_side_thread(None, cx);
+        } else {
+            cx.notify();
+        }
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let rid_c = root_id.clone();
+        let tid_c = thread_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx
+                .send(client.archive_side_thread(&cfg, &rid_c, &tid_c, true).await)
+                .await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(_) => {
+                        app.set_banner("已归档该子线程", false, cx);
+                    }
+                    Err(e) => {
+                        app.set_banner(format!("归档子线程失败：{e}"), true, cx);
+                        app.refresh_side_threads(root_id, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_queue(&mut self, root_id: String, cx: &mut Context<Self>) {
+        if root_id.is_empty() {
+            return;
+        }
+        self.queue_fetch_seq = self.queue_fetch_seq.wrapping_add(1);
+        let my_seq = self.queue_fetch_seq;
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let rid_c = root_id.clone();
+        let tid_filter = self.active_thread_id.clone().unwrap_or_default();
+        let tid_check = self.active_thread_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.list_queue(&cfg, &rid_c, &tid_filter).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(items)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.queue_fetch_seq == my_seq
+                        && app.root_conv_id().as_deref() == Some(root_id.as_str())
+                        && app.active_thread_id == tid_check
+                    {
+                        app.queued_messages = items
+                            .into_iter()
+                            .filter(|q| {
+                                !matches!(
+                                    q.status.as_str(),
+                                    "done" | "completed" | "cancelled" | "deleted"
+                                )
+                            })
+                            .collect();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn enqueue_chat_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.chat_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            self.set_banner("请先输入要排队的补充消息", false, cx);
+            return;
+        }
+        let Some(root_id) = self.root_conv_id() else {
+            self.send_chat_from_input_with_window(window, cx);
+            return;
+        };
+        let thread_id = self.active_thread_id.clone().unwrap_or_default();
+        self.chat_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.chat_input.update(cx, |s, cx| s.focus(window, cx));
+
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let rid_c = root_id.clone();
+        let text_c = text.clone();
+        let tid_c = thread_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx
+                .send(client.enqueue_message(&cfg, &rid_c, &text_c, &tid_c).await)
+                .await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(item) => {
+                        if app.root_conv_id().as_deref() == Some(root_id.as_str()) {
+                            app.queued_messages.retain(|x| x.id != item.id);
+                            app.queued_messages.push(item);
+                        }
+                        app.set_banner("已放入 FIFO 队列，当前回复结束后自动依次处理", false, cx);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.set_banner(format!("加入排队失败（请确认后端已升级）：{e}"), true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn withdraw_queued_message(&mut self, msg_id: String, cx: &mut Context<Self>) {
+        let Some(root_id) = self.root_conv_id() else {
+            return;
+        };
+        self.queued_messages.retain(|q| q.id != msg_id);
+        cx.notify();
+
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let rid_c = root_id.clone();
+        let mid_c = msg_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx
+                .send(client.delete_queued_message(&cfg, &rid_c, &mid_c).await)
+                .await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if let Err(e) = res {
+                        app.set_banner(format!("撤回排队消息失败：{e}"), true, cx);
+                        app.refresh_queue(root_id, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn run_queued_in_new_thread(&mut self, item: QueuedMessageItem, cx: &mut Context<Self>) {
+        let Some(root_id) = self.root_conv_id() else {
+            return;
+        };
+        let msg_id = item.id.clone();
+        let fallback_content = item.content.clone();
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let rid_c = root_id.clone();
+        let mid_c = msg_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx
+                .send(client.run_queued_in_new_thread(&cfg, &rid_c, &mid_c, "").await)
+                .await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(resp) => {
+                        app.queued_messages.retain(|q| q.id != msg_id);
+                        let tid = resp.thread.id.clone();
+                        let send_content = if resp.content.trim().is_empty() {
+                            fallback_content
+                        } else {
+                            resp.content
+                        };
+                        if !tid.is_empty() {
+                            let entry = app.side_threads.entry(root_id.clone()).or_default();
+                            entry.retain(|t| t.id != tid);
+                            entry.push(resp.thread);
+                            app.select_side_thread(Some(tid), cx);
+                            if !send_content.trim().is_empty() {
+                                app.send_prompt(send_content, cx);
+                            }
+                            app.set_banner("已转入新线程并发出", false, cx);
+                        } else {
+                            app.refresh_side_threads(root_id, cx);
+                        }
+                    }
+                    Err(e) => {
+                        app.set_banner(format!("新线程运行失败：{e}"), true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_awaiting(&mut self, root_id: String, cx: &mut Context<Self>) {
+        if root_id.is_empty() {
+            return;
+        }
+        self.awaiting_fetch_seq = self.awaiting_fetch_seq.wrapping_add(1);
+        let my_seq = self.awaiting_fetch_seq;
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let rid_c = root_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.get_awaiting(&cfg, &rid_c).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(opt)) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.awaiting_fetch_seq != my_seq
+                        || app.root_conv_id().as_deref() != Some(root_id.as_str())
+                    {
+                        return;
+                    }
+                    if let Some(resp) = opt {
+                        // Sync side panel metadata if currently viewing any of these tasks
+                        if let Some(sp) = app.side_panel.as_mut() {
+                            if let Some(found) = resp
+                                .awaiting
+                                .iter()
+                                .chain(resp.recent.iter())
+                                .find(|a| a.task_id == sp.task_id)
+                            {
+                                sp.status = found.status.clone();
+                                sp.outcome = found.outcome.clone();
+                                sp.verification_status = found.verification_status.clone();
+                                sp.verification_reason = found.verification_reason.clone();
+                                sp.delivery_status = found.delivery_status.clone();
+                                sp.delivery_error = found.delivery_error.clone();
+                                sp.failure_reason = found.failure_reason.clone();
+                                sp.progress_text = found.progress_text.clone();
+                                sp.report_path = found.report_path.clone();
+                                if !found.thread_conv_id.is_empty() {
+                                    sp.thread_conv_id = found.thread_conv_id.clone();
+                                }
+                                if !found.bot_conv_id.is_empty() {
+                                    sp.bot_conv_id = found.bot_conv_id.clone();
+                                }
+                            }
+                        }
+                        app.awaiting_tasks = resp.awaiting;
+                        app.recent_awaiting_tasks = resp.recent;
+                    } else {
+                        // Graceful degradation on older server without /awaiting endpoint
+                        let is_master = app
+                            .conversations
+                            .iter()
+                            .find(|c| c.id == root_id)
+                            .map(|c| c.kind == "master")
+                            .unwrap_or(false);
+                        let fallback: Vec<AwaitingTaskItem> = app
+                            .tasks
+                            .iter()
+                            .filter(|t| {
+                                (t.status == "running" || t.status == "queued")
+                                    && (t.conversation_id == root_id || is_master)
+                            })
+                            .map(|t| AwaitingTaskItem {
+                                task_id: t.id.clone(),
+                                title: t.title.clone(),
+                                bot_name: app.resolve_task_bot_name(t),
+                                bot_conv_id: app.resolve_task_bot_conv_id(t),
+                                thread_conv_id: t.thread_conv_id.clone(),
+                                status: t.status.clone(),
+                                outcome: t.outcome.clone(),
+                                verification_status: t.verification_status.clone(),
+                                verification_reason: t.verification_reason.clone(),
+                                delivery_status: t.delivery_status.clone(),
+                                delivery_error: t.delivery_error.clone(),
+                                failure_reason: t.failure_reason.clone(),
+                                progress_text: t.progress_text.clone(),
+                                report_path: t.report_path.clone(),
+                                task_version: t.task_version,
+                                instruction_version: t.instruction_version,
+                                updated_at: t.updated_at.clone(),
+                            })
+                            .collect();
+                        app.awaiting_tasks = fallback;
+                        app.recent_awaiting_tasks.clear();
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn stop_awaiting_task(&mut self, item: AwaitingTaskItem, cx: &mut Context<Self>) {
+        let target_cid = if !item.thread_conv_id.is_empty() {
+            item.thread_conv_id.clone()
+        } else {
+            item.bot_conv_id.clone()
+        };
+        let task_id = item.task_id.clone();
+        let label = if item.bot_name.is_empty() {
+            item.title.clone()
+        } else {
+            item.bot_name.clone()
+        };
+        if !target_cid.is_empty() || !task_id.is_empty() {
+            let client = self.client.clone();
+            let cfg = self.config.clone();
+            let rt = self.rt.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            rt.spawn(async move {
+                if !task_id.is_empty() {
+                    let _ = client.cancel_subagent_task(&cfg, &task_id).await;
+                }
+                if !target_cid.is_empty() {
+                    let _ = client.cancel_turn(&cfg, &target_cid).await;
+                }
+                let _ = tx.send(()).await;
+            });
+            self.set_banner(format!("已发送停止指令给 {label}"), false, cx);
+            cx.spawn(async move |this, cx| {
+                let _ = rx.recv().await;
+                let _ = this.update(cx, |app, cx| {
+                    app.refresh_tasks(cx);
+                    if let Some(rid) = app.root_conv_id() {
+                        app.refresh_awaiting(rid, cx);
+                    }
+                    if app.side_panel.is_some() {
+                        app.refresh_side_panel_messages(cx);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.set_banner(format!("任务「{label}」未绑定可中止的会话"), false, cx);
+        }
+    }
+
+    pub fn open_side_panel_target(
+        &mut self,
+        target: SidePanelTarget,
+        switch_to_chat: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let eff_cid = target.effective_conv_id().to_string();
+        self.side_panel_seq = self.side_panel_seq.wrapping_add(1);
+        let my_panel_seq = self.side_panel_seq;
+        self.side_panel = Some(target);
+        self.side_panel_messages = if !eff_cid.is_empty() {
+            let cached = self
+                .per_conv_messages
+                .get(&eff_cid)
+                .cloned()
+                .unwrap_or_default();
+            self.merge_active_stream_into_messages(&eff_cid, cached)
+        } else {
+            Vec::new()
+        };
+        if switch_to_chat && self.active_page != NavPage::Chat {
+            self.active_page = NavPage::Chat;
+            self.page_seq = self.page_seq.wrapping_add(1);
+        }
+        self.side_panel_scroll.scroll_to_bottom();
+        self.refresh_side_panel_messages(cx);
+        cx.notify();
+
+        // Lightweight auto-sync poll while the panel stays open on a running task
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(4))
+                    .await;
+                let keep_polling = this
+                    .update(cx, |app, cx| {
+                        if app.side_panel_seq != my_panel_seq {
+                            return false;
+                        }
+                        let Some(sp) = app.side_panel.as_ref() else {
+                            return false;
+                        };
+                        let still_active =
+                            matches!(sp.status.as_str(), "running" | "queued" | "pending" | "");
+                        if !still_active {
+                            return false;
+                        }
+                        app.refresh_side_panel_messages(cx);
+                        if let Some(rid) = app.root_conv_id() {
+                            app.refresh_awaiting(rid, cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_polling {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_side_panel_for_awaiting(&mut self, item: AwaitingTaskItem, cx: &mut Context<Self>) {
+        let target = SidePanelTarget {
+            task_id: item.task_id,
+            title: item.title,
+            bot_name: if item.bot_name.is_empty() {
+                "队友".to_string()
+            } else {
+                item.bot_name
+            },
+            bot_conv_id: item.bot_conv_id,
+            thread_conv_id: item.thread_conv_id,
+            status: item.status,
+            outcome: item.outcome,
+            verification_status: item.verification_status,
+            verification_reason: item.verification_reason,
+            delivery_status: item.delivery_status,
+            delivery_error: item.delivery_error,
+            failure_reason: item.failure_reason,
+            progress_text: item.progress_text,
+            report_path: item.report_path,
+            task_version: item.task_version,
+            instruction_version: item.instruction_version,
+        };
+        self.open_side_panel_target(target, false, cx);
+    }
+
+    pub fn open_side_panel_for_task(
+        &mut self,
+        t: SubagentTaskItem,
+        switch_to_chat: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let bot_name = self.resolve_task_bot_name(&t);
+        let bot_conv_id = self.resolve_task_bot_conv_id(&t);
+        let target = SidePanelTarget {
+            task_id: t.id,
+            title: t.title,
+            bot_name,
+            bot_conv_id,
+            thread_conv_id: t.thread_conv_id,
+            status: t.status,
+            outcome: t.outcome,
+            verification_status: t.verification_status,
+            verification_reason: t.verification_reason,
+            delivery_status: t.delivery_status,
+            delivery_error: t.delivery_error,
+            failure_reason: t.failure_reason,
+            progress_text: t.progress_text,
+            report_path: t.report_path,
+            task_version: t.task_version,
+            instruction_version: t.instruction_version,
+        };
+        self.open_side_panel_target(target, switch_to_chat, cx);
+    }
+
+    pub fn close_side_panel(&mut self, cx: &mut Context<Self>) {
+        self.side_panel = None;
+        self.side_panel_seq = self.side_panel_seq.wrapping_add(1);
+        self.side_panel_loading = false;
+        cx.notify();
+    }
+
+    pub fn refresh_side_panel_messages(&mut self, cx: &mut Context<Self>) {
+        let Some(sp) = self.side_panel.as_ref() else {
+            return;
+        };
+        let target_cid = sp.effective_conv_id().to_string();
+        if target_cid.is_empty() {
+            self.side_panel_loading = false;
+            return;
+        }
+        self.side_panel_fetch_seq = self.side_panel_fetch_seq.wrapping_add(1);
+        let my_seq = self.side_panel_fetch_seq;
+        self.side_panel_loading = true;
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let cid_c = target_cid.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.list_messages(&cfg, &cid_c).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.recv().await;
+            let _ = this.update(cx, |app, cx| {
+                if app.side_panel_fetch_seq != my_seq {
+                    return;
+                }
+                app.side_panel_loading = false;
+                if let Ok(Ok(msgs)) = res {
+                    app.per_conv_messages.insert(target_cid.clone(), msgs.clone());
+                    if app
+                        .side_panel
+                        .as_ref()
+                        .map(|s| s.effective_conv_id() == target_cid)
+                        .unwrap_or(false)
+                    {
+                        app.side_panel_messages =
+                            app.merge_active_stream_into_messages(&target_cid, msgs);
+                        app.side_panel_scroll.scroll_to_bottom();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_side_panel_in_main_window(&mut self, cx: &mut Context<Self>) {
+        let Some(sp) = self.side_panel.clone() else {
+            return;
+        };
+        self.close_side_panel(cx);
+        if self.active_page != NavPage::Chat {
+            self.active_page = NavPage::Chat;
+            self.page_seq = self.page_seq.wrapping_add(1);
+        }
+        let has_bot_in_roster = !sp.bot_conv_id.is_empty()
+            && self.conversations.iter().any(|c| c.id == sp.bot_conv_id);
+        if has_bot_in_roster {
+            if !sp.thread_conv_id.is_empty() && sp.thread_conv_id != sp.bot_conv_id {
+                self.active_root_conv_id = Some(sp.bot_conv_id.clone());
+                self.refresh_side_threads(sp.bot_conv_id.clone(), cx);
+                self.refresh_queue(sp.bot_conv_id.clone(), cx);
+                self.refresh_awaiting(sp.bot_conv_id, cx);
+                self.select_side_thread(Some(sp.thread_conv_id), cx);
+            } else {
+                self.select_conversation(sp.bot_conv_id, cx);
+            }
+        } else if !sp.thread_conv_id.is_empty() {
+            self.select_conversation(sp.thread_conv_id, cx);
+        } else if !sp.bot_conv_id.is_empty() {
+            self.select_conversation(sp.bot_conv_id, cx);
+        }
+    }
+
+    pub fn send_side_panel_instruction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task_id) = self.side_panel.as_ref().map(|s| s.task_id.clone()) else {
+            return;
+        };
+        if task_id.is_empty() {
+            return;
+        }
+        let content = self
+            .side_panel_instr_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            return;
+        }
+        self.side_panel_instr_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.send_task_instruction(task_id, content, cx);
+    }
+
+    pub fn send_task_detail_instruction(
+        &mut self,
+        task_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let content = self
+            .task_detail_instr_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            return;
+        }
+        self.task_detail_instr_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.send_task_instruction(task_id, content, cx);
+    }
+
+    pub fn send_task_instruction(
+        &mut self,
+        task_id: String,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let tid_c = task_id.clone();
+        let content_c = content.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx
+                .send(client.append_task_instruction(&cfg, &tid_c, &content_c).await)
+                .await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(_) => {
+                        app.set_banner("已追加版本化指令给队友", false, cx);
+                        app.refresh_tasks(cx);
+                        if let Some(rid) = app.root_conv_id() {
+                            app.refresh_awaiting(rid, cx);
+                        }
+                        if app.side_panel.is_some() {
+                            app.refresh_side_panel_messages(cx);
+                        }
+                    }
+                    Err(e) => {
+                        app.set_banner(format!("追加指令失败：{e}"), true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_task_card_expanded(&mut self, task_id: String, cx: &mut Context<Self>) {
+        if !self.expanded_task_cards.remove(&task_id) {
+            self.expanded_task_cards.insert(task_id);
+        }
+        cx.notify();
+    }
+
+    pub fn retry_task_report(&mut self, task_id: String, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let cfg = self.config.clone();
+        let rt = self.rt.clone();
+        let tid_c = task_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(client.retry_task_report(&cfg, &tid_c).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(_) => {
+                        app.set_banner("已触发仅补发汇报（不重跑工具）", false, cx);
+                        app.refresh_tasks(cx);
+                        if let Some(rid) = app.root_conv_id() {
+                            app.refresh_awaiting(rid, cx);
+                        }
+                    }
+                    Err(e) => {
+                        app.set_banner(format!("补发汇报失败：{e}"), true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_report_in_workspace(
+        &mut self,
+        report_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if report_path.trim().is_empty() {
+            return;
+        }
+        self.active_page = NavPage::Workspace;
+        self.page_seq = self.page_seq.wrapping_add(1);
+        self.refresh_workspace(Some(window), cx);
+        self.open_workspace_file(report_path, window, cx);
+        cx.notify();
+    }
+
     pub fn delete_conversation(&mut self, conv_id: String, cx: &mut Context<Self>) {
         self.interrupt_stream_for(&conv_id, true, cx);
         self.per_conv_messages.remove(&conv_id);
@@ -1573,8 +2739,16 @@ impl YukiDesktopApp {
             if let Ok(Ok(())) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
                     app.conversations.retain(|c| c.id != conv_id);
-                    if app.current_conv_id.as_deref() == Some(conv_id.as_str()) {
+                    app.side_threads.remove(&conv_id);
+                    if app.active_root_conv_id.as_deref() == Some(conv_id.as_str())
+                        || app.current_conv_id.as_deref() == Some(conv_id.as_str())
+                    {
+                        app.active_root_conv_id = None;
+                        app.active_thread_id = None;
                         app.current_conv_id = None;
+                        app.queued_messages.clear();
+                        app.awaiting_tasks.clear();
+                        app.recent_awaiting_tasks.clear();
                         app.messages.clear();
                     }
                     cx.notify();
@@ -1842,8 +3016,14 @@ impl YukiDesktopApp {
             let res = rx.recv().await;
             let _ = this.update(cx, |app, cx| {
                 app.conv_refresh_inflight = false;
-                if let Ok(Ok(list)) = res {
-                    let need_select = app.current_conv_id.is_none() && !list.is_empty();
+                if let Ok(Ok(raw_list)) = res {
+                    let list: Vec<ConversationItem> = raw_list
+                        .into_iter()
+                        .filter(|c| c.thread_kind != "side_thread" && c.parent_conv_id.is_empty())
+                        .collect();
+                    let need_select = app.active_root_conv_id.is_none()
+                        && app.current_conv_id.is_none()
+                        && !list.is_empty();
                     let master_id = list
                         .iter()
                         .find(|c| c.kind == "master")
@@ -2065,9 +3245,7 @@ impl YukiDesktopApp {
         let my_gen = self.stream_gen_seq;
 
         let bot_name = self
-            .current_conv_id
-            .as_deref()
-            .and_then(|cid| self.conversations.iter().find(|c| c.id == cid))
+            .active_bot_item()
             .map(|c| c.title.clone())
             .unwrap_or_else(|| "Yuki".to_string());
 
@@ -2092,9 +3270,7 @@ impl YukiDesktopApp {
         };
 
         let is_group = self
-            .current_conv_id
-            .as_deref()
-            .and_then(|cid| self.conversations.iter().find(|c| c.id == cid))
+            .active_bot_item()
             .map(|c| c.kind == "group")
             .unwrap_or(false);
 
@@ -2262,6 +3438,10 @@ impl YukiDesktopApp {
                                                 }
                                                 stream_key = conversation_id.clone();
                                                 if is_viewing {
+                                                    if app.active_root_conv_id.is_none() {
+                                                        app.active_root_conv_id =
+                                                            Some(conversation_id.clone());
+                                                    }
                                                     app.current_conv_id = Some(conversation_id);
                                                 }
                                                 is_viewing = app.current_conv_key() == stream_key;
@@ -2357,6 +3537,9 @@ impl YukiDesktopApp {
                                         }
                                         ChatStreamEvent::TaskStarted(t) => {
                                             app.upsert_task(t);
+                                            if let Some(rid) = app.root_conv_id() {
+                                                app.refresh_awaiting(rid, cx);
+                                            }
                                         }
                                         ChatStreamEvent::Done(saved) => {
                                             stream_ended = true;
@@ -2389,6 +3572,10 @@ impl YukiDesktopApp {
                                                 }
                                                 app.flush_pending_bg_messages(cx);
                                                 app.scroll_chat_to_bottom(false);
+                                            }
+                                            if let Some(rid) = app.root_conv_id() {
+                                                app.refresh_queue(rid.clone(), cx);
+                                                app.refresh_awaiting(rid, cx);
                                             }
                                             app.refresh_conversations(cx);
                                             cx.notify();

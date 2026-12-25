@@ -6,8 +6,8 @@ use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::api::ConversationItem;
-use crate::app::{NavPage, YukiDesktopApp};
+use crate::api::{AwaitingTaskItem, ConversationItem, SubagentTaskItem};
+use crate::app::{NavPage, SidePanelTarget, YukiDesktopApp};
 use crate::icons::{
     BOT_ICON_SPECS, bot_vector_badge, bot_vector_badge_animated, bot_vector_icon, icon_color,
     resolve_icon_key,
@@ -1171,14 +1171,10 @@ impl YukiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active_bot = self
-            .current_conv_id
-            .as_deref()
-            .and_then(|cid| self.conversations.iter().find(|c| c.id == cid))
-            .cloned();
+        let active_root_id = self.root_conv_id();
+        let active_bot = self.active_bot_item().cloned();
 
-        let sel_conv_idx = self
-            .current_conv_id
+        let sel_conv_idx = active_root_id
             .as_deref()
             .and_then(|cid| self.conversations.iter().position(|c| c.id == cid));
         let conv_stride = 58.0_f32; // 52px row + 6px gap
@@ -1369,11 +1365,11 @@ impl YukiDesktopApp {
                                 )
                             })
                             .children(self.conversations.iter().enumerate().map(|(i, conv)| {
-                                let selected = self.current_conv_id.as_deref() == Some(conv.id.as_str());
+                                let selected = active_root_id.as_deref() == Some(conv.id.as_str());
                                 let is_master = conv.kind == "master";
                                 let is_group = conv.kind == "group";
                                 let is_running = conv.bot_status == "running"
-                                    || self.is_conv_streaming(&conv.id);
+                                    || self.is_root_bot_busy(&conv.id);
                                 let cid = conv.id.clone();
                                 let cid_del = conv.id.clone();
                                 let hbg = p.hover;
@@ -1588,7 +1584,57 @@ impl YukiDesktopApp {
             );
 
         // Message stream or welcome view
-        let main_stream = if self.messages.is_empty() {
+        let in_side_thread = self.active_thread_id.is_some();
+        let main_stream = if self.messages.is_empty() && in_side_thread {
+            let th_title = self
+                .active_thread_id
+                .as_deref()
+                .and_then(|tid| self.active_side_threads().iter().find(|t| t.id == tid))
+                .map(|t| t.title.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "独立子线程".to_string());
+            let bot_label = active_bot
+                .as_ref()
+                .map(|b| b.title.clone())
+                .unwrap_or_else(|| "Yuki".to_string());
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2p5()
+                .px_8()
+                .child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(99.))
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(Hsla::from(p.accent).opacity(0.45))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent)
+                        .child(format!("Side Thread · {bot_label}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(17.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.ink)
+                        .child(th_title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(p.ink_2)
+                        .child("独立上下文线程：在此发消息不会阻塞或污染主对话，可随时切回主对话或归档。"),
+                )
+                .into_any_element()
+        } else if self.messages.is_empty() {
             let prompts = [
                 "帮我后台调研一下今天最火的 AI 开源项目，咱先聊别的",
                 "帮我查一下多伦多今天的天气和穿衣建议",
@@ -1854,7 +1900,10 @@ impl YukiDesktopApp {
                                         )),
                                 )
                             },
-                        ),
+                        )
+                        .when_some(self.render_chat_recent_tasks_block(p, cx), |el, block| {
+                            el.child(block)
+                        }),
                 )
                 .into_any_element()
         };
@@ -2080,6 +2129,24 @@ impl YukiDesktopApp {
                                         })),
                                 )
                             })
+                            .when(
+                                self.is_current_busy()
+                                    || active_bot
+                                        .as_ref()
+                                        .map(|b| b.kind == "worker" && b.bot_status == "running")
+                                        .unwrap_or(false),
+                                |el| {
+                                    el.child(
+                                        Button::new("chat-queue-btn")
+                                            .ghost()
+                                            .small()
+                                            .label("排队")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.enqueue_chat_from_input(window, cx);
+                                            })),
+                                    )
+                                },
+                            )
                             .child(
                                 Button::new("chat-send-btn")
                                     .primary()
@@ -2268,6 +2335,11 @@ impl YukiDesktopApp {
                     .into_any_element()
             });
 
+                let side_thread_bar = active_bot
+                    .as_ref()
+                    .filter(|b| b.kind != "group")
+                    .map(|b| self.render_side_thread_tabs(p, b, cx));
+                let awaiting_queue_strip = self.render_awaiting_and_queue_strip(p, cx);
                 let show_scroll_bottom_btn =
                     !self.messages.is_empty() && !self.is_chat_near_bottom();
                 div()
@@ -2277,6 +2349,7 @@ impl YukiDesktopApp {
                     .flex()
                     .flex_col()
                     .when_some(worker_header, |el, h| el.child(h))
+                    .when_some(side_thread_bar, |el, bar| el.child(bar))
                     .child(
                         div()
                             .flex_1()
@@ -2338,8 +2411,31 @@ impl YukiDesktopApp {
                                 )
                             }),
                     )
+                    .when_some(awaiting_queue_strip, |el, strip| el.child(strip))
                     .child(composer)
             })
+            .when_some(
+                {
+                    let target_w = if self.side_panel.is_some() { 368.0 } else { 0.0 };
+                    let panel_w = animate_f32(
+                        "yuki-side-panel-w",
+                        target_w,
+                        220,
+                        ease_move,
+                        false,
+                        window,
+                        cx,
+                    );
+                    if panel_w > 6.0 {
+                        self.side_panel
+                            .as_ref()
+                            .map(|sp| self.render_teammate_side_panel(p, sp, panel_w, cx))
+                    } else {
+                        None
+                    }
+                },
+                |el, panel| el.child(panel),
+            )
     }
 
     // ── 4. Workspace IDE Page ───────────────────────────────────────────────
@@ -2711,7 +2807,7 @@ impl YukiDesktopApp {
             )
     }
 
-    // ── 6. Background Subagents Page (Compact List + Click-to-Detail View) ──
+    // ── 6. Background Subagents Page (OpenBot UiBlockCard 4-Axis Collapsible Cards) ──
 
     fn render_subagents_page(
         &self,
@@ -2721,15 +2817,15 @@ impl YukiDesktopApp {
         if let Some(sel_id) = self.selected_task_id.as_deref() {
             if let Some(t) = self.tasks.iter().find(|x| x.id == sel_id).cloned() {
                 let tid = t.id.clone();
-                let running = t.status == "running";
-                let done = t.status == "done";
-                let status_color = if running {
-                    p.accent
-                } else if done {
-                    p.success
-                } else {
-                    p.danger
-                };
+                let tid_retry = t.id.clone();
+                let tid_instr = t.id.clone();
+                let running = matches!(t.status.as_str(), "running" | "queued" | "pending");
+                let bot_name = self.resolve_task_bot_name(&t);
+                let bot_conv_id = self.resolve_task_bot_conv_id(&t);
+                let has_side_conv = !t.thread_conv_id.is_empty() || !bot_conv_id.is_empty();
+                let t_for_side = t.clone();
+                let delivery_failed = t.delivery_status == "failed";
+                let report_path = t.report_path.clone();
                 let copy_text = if t.result.is_empty() {
                     t.goal.clone()
                 } else {
@@ -2750,9 +2846,12 @@ impl YukiDesktopApp {
                             .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
-                                    .gap_2p5()
+                                    .gap_2()
                                     .child(
                                         Button::new("task-back-btn")
                                             .ghost()
@@ -2776,27 +2875,62 @@ impl YukiDesktopApp {
                                     })
                                     .child(
                                         div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(99.))
+                                            .bg(p.layer_strong)
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.ink_2)
+                                            .child(bot_name),
+                                    )
+                                    .child(
+                                        div()
                                             .text_size(px(17.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.ink)
                                             .child(t.title.clone()),
                                     )
-                                    .child(
-                                        div()
-                                            .px_2p5()
-                                            .py_0p5()
-                                            .rounded(px(99.))
-                                            .bg(p.layer_strong)
-                                            .text_size(px(11.5))
-                                            .text_color(status_color)
-                                            .child(t.progress_text.clone()),
-                                    ),
+                                    .child(self.render_four_axis_badges(
+                                        p,
+                                        &t.status,
+                                        &t.outcome,
+                                        &t.verification_status,
+                                        &t.delivery_status,
+                                    )),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_1p5()
+                                    .when(has_side_conv, |el| {
+                                        el.child(
+                                            Button::new("task-detail-side")
+                                                .ghost()
+                                                .small()
+                                                .label("并排查看")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_side_panel_for_task(
+                                                        t_for_side.clone(),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                                    .when(delivery_failed, |el| {
+                                        el.child(
+                                            Button::new("task-detail-retry-report")
+                                                .primary()
+                                                .small()
+                                                .label("仅补发汇报")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.retry_task_report(tid_retry.clone(), cx);
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         Button::new("task-detail-copy")
                                             .ghost()
@@ -2836,6 +2970,146 @@ impl YukiDesktopApp {
                                     .flex_col()
                                     .gap_3()
                                     .flex_shrink_0()
+                                    .when(
+                                        !t.verification_reason.is_empty()
+                                            || !t.failure_reason.is_empty()
+                                            || !t.delivery_error.is_empty()
+                                            || !report_path.is_empty()
+                                            || t.task_version > 0
+                                            || t.instruction_version > 0,
+                                        |el| {
+                                            let rp_open = report_path.clone();
+                                            el.child(
+                                                div()
+                                                    .w_full()
+                                                    .flex_shrink_0()
+                                                    .rounded(px(8.))
+                                                    .bg(p.card_bg)
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .p_3()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .when(
+                                                        t.task_version > 0
+                                                            || t.instruction_version > 0,
+                                                        |bx| {
+                                                            bx.child(
+                                                                div()
+                                                                    .text_size(px(11.))
+                                                                    .text_color(p.ink_3)
+                                                                    .child(format!(
+                                                                        "任务版本 v{} · 指令版本 v{}",
+                                                                        t.task_version.max(1),
+                                                                        t.instruction_version
+                                                                    )),
+                                                            )
+                                                        },
+                                                    )
+                                                    .when(!t.verification_reason.is_empty(), |bx| {
+                                                        bx.child(
+                                                            div()
+                                                                .text_size(px(12.))
+                                                                .text_color(p.ink_2)
+                                                                .child(format!(
+                                                                    "核验说明：{}",
+                                                                    t.verification_reason
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(!t.failure_reason.is_empty(), |bx| {
+                                                        bx.child(
+                                                            div()
+                                                                .text_size(px(12.))
+                                                                .text_color(p.danger)
+                                                                .child(format!(
+                                                                    "失败原因：{}",
+                                                                    t.failure_reason
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(!t.delivery_error.is_empty(), |bx| {
+                                                        bx.child(
+                                                            div()
+                                                                .text_size(px(12.))
+                                                                .text_color(p.danger)
+                                                                .child(format!(
+                                                                    "汇报投递错误：{}",
+                                                                    t.delivery_error
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(!rp_open.is_empty(), |bx| {
+                                                        let rp_label = rp_open.clone();
+                                                        bx.child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(12.))
+                                                                        .text_color(p.ink_2)
+                                                                        .child(format!(
+                                                                            "报告归档：{rp_label}"
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    Button::new("task-det-open-rp")
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .label("在工作区打开")
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                this.open_report_in_workspace(
+                                                                                    rp_open.clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        )
+                                                    }),
+                                            )
+                                        },
+                                    )
+                                    .when(running, |el| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .flex_shrink_0()
+                                                .rounded(px(8.))
+                                                .bg(p.card_bg)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .p_2p5()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .child(Input::new(&self.task_detail_instr_input)),
+                                                )
+                                                .child(
+                                                    Button::new("task-det-send-instr")
+                                                        .primary()
+                                                        .small()
+                                                        .label("追加指令")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.send_task_detail_instruction(
+                                                                    tid_instr.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .w_full()
@@ -2938,7 +3212,7 @@ impl YukiDesktopApp {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(p.ink_2)
-                                    .child("异步并发执行，点击任意任务查看完整执行报告（已自动归档至工作区 reports/）"),
+                                    .child("四轴状态（执行 / 结果 / 核验 / 汇报）· 已结束任务默认折叠为一行，点击展开详情"),
                             ),
                     )
                     .child(
@@ -2984,126 +3258,10 @@ impl YukiDesktopApp {
                             .w_full()
                             .flex()
                             .flex_col()
-                            .gap_2()
+                            .gap_1p5()
                             .flex_shrink_0()
                             .children(self.tasks.iter().enumerate().map(|(i, t)| {
-                                let tid_open = t.id.clone();
-                                let tid_del = t.id.clone();
-                                let running = t.status == "running";
-                                let done = t.status == "done";
-                                let status_color = if running {
-                                    p.accent
-                                } else if done {
-                                    p.success
-                                } else {
-                                    p.danger
-                                };
-                                let hover_bg = p.hover;
-                                div()
-                                    .id(("task-card", i))
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .rounded(px(8.))
-                                    .bg(p.card_bg)
-                                    .border_1()
-                                    .border_color(if running {
-                                        Hsla::from(p.accent)
-                                    } else {
-                                        p.border
-                                    })
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .overflow_hidden()
-                                    .flex()
-                                    .flex_col()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_task_id = Some(tid_open.clone());
-                                        this.page_seq = this.page_seq.wrapping_add(1);
-                                        cx.notify();
-                                    }))
-                                    .when(running, |el| {
-                                        el.child(progress_sweep_bar(("task-sweep", i), p.accent))
-                                    })
-                                    .child(
-                                        div()
-                                            .px_3p5()
-                                            .py_2p5()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_3()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2p5()
-                                                    .child(if running {
-                                                        snowflake_emblem(
-                                                            ("task-snow", i),
-                                                            16.0,
-                                                            p.ink,
-                                                            p.accent,
-                                                            p.card_bg,
-                                                            true,
-                                                        )
-                                                        .into_any_element()
-                                                    } else {
-                                                        div()
-                                                            .size(px(8.))
-                                                            .rounded_full()
-                                                            .bg(status_color)
-                                                            .flex_shrink_0()
-                                                            .into_any_element()
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.5))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(p.ink)
-                                                            .child(t.title.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .px_2()
-                                                            .py_0p5()
-                                                            .rounded(px(99.))
-                                                            .bg(p.layer_strong)
-                                                            .text_size(px(11.))
-                                                            .text_color(status_color)
-                                                            .child(t.progress_text.clone()),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2p5()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.))
-                                                            .text_color(p.ink_3)
-                                                            .child("查看详情 ›"),
-                                                    )
-                                                    .child(
-                                                        Button::new(("task-del", i))
-                                                            .danger()
-                                                            .xsmall()
-                                                            .label("删除")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.delete_task(
-                                                                        tid_del.clone(),
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    ),
-                                            ),
-                                    )
+                                self.render_subagent_block_card(p, i, t, cx)
                             })),
                     ),
             )
@@ -4143,6 +4301,1684 @@ impl YukiDesktopApp {
         }
 
         col.into_any_element()
+    }
+
+    // ── OpenBot Multi-Agent Collaboration UI Helpers ────────────────────────
+
+    fn render_side_thread_tabs(
+        &self,
+        p: &ArgusPalette,
+        active_bot: &ConversationItem,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let threads = self.active_side_threads();
+        let on_main = self.active_thread_id.is_none();
+        let root_running =
+            active_bot.bot_status == "running" || self.is_conv_streaming(&active_bot.id);
+        let hbg = p.hover_strong;
+
+        div()
+            .id("side-thread-tab-bar")
+            .w_full()
+            .px_6()
+            .py_1p5()
+            .bg(p.surface_subtle)
+            .border_b_1()
+            .border_color(p.border)
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .id("thread-tab-main")
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .bg(if on_main { p.accent_soft } else { p.layer })
+                    .border_1()
+                    .border_color(if on_main {
+                        Hsla::from(p.accent).opacity(0.65)
+                    } else {
+                        p.border
+                    })
+                    .hover(move |s| if on_main { s } else { s.bg(hbg) })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_side_thread(None, cx);
+                    }))
+                    .child(if root_running {
+                        breathing_dot("thread-main-dot", p.accent, true).into_any_element()
+                    } else {
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if on_main { p.accent } else { p.ink_3 })
+                            .flex_shrink_0()
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(if on_main {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if on_main { p.accent } else { p.ink_2 })
+                            .child("主对话"),
+                    ),
+            )
+            .children(threads.iter().enumerate().map(|(i, th)| {
+                let is_active = self.active_thread_id.as_deref() == Some(th.id.as_str());
+                let is_running = th.bot_status == "running" || self.is_conv_streaming(&th.id);
+                let tid_sel = th.id.clone();
+                let tid_arch = th.id.clone();
+                let label = if th.title.trim().is_empty() {
+                    format!("线程 {}", i + 1)
+                } else {
+                    th.title.clone()
+                };
+                div()
+                    .id(("thread-tab", i))
+                    .pl_2p5()
+                    .pr_1p5()
+                    .py_1()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .bg(if is_active { p.accent_soft } else { p.layer })
+                    .border_1()
+                    .border_color(if is_active {
+                        Hsla::from(p.accent).opacity(0.65)
+                    } else {
+                        p.border
+                    })
+                    .hover(move |s| if is_active { s } else { s.bg(hbg) })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_side_thread(Some(tid_sel.clone()), cx);
+                    }))
+                    .child(if is_running {
+                        breathing_dot(("th-run-dot", i), p.accent, true).into_any_element()
+                    } else {
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if is_active { p.accent } else { p.ink_3 })
+                            .flex_shrink_0()
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .max_w(px(150.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_active { p.accent } else { p.ink })
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id(("thread-archive", i))
+                            .px_1()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(p.ink_3)
+                            .hover(|s| s.text_color(p.ink))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.archive_side_thread(tid_arch.clone(), cx);
+                            }))
+                            .child("×"),
+                    )
+            }))
+            .child(
+                div()
+                    .id("thread-tab-new")
+                    .px_2()
+                    .py_1()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .bg(Hsla::transparent_black())
+                    .border_1()
+                    .border_color(p.border)
+                    .hover(move |s| s.bg(hbg))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.ink_2)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.create_side_thread(cx);
+                    }))
+                    .child("+ 新线程"),
+            )
+            .into_any_element()
+    }
+
+    fn render_awaiting_and_queue_strip(
+        &self,
+        p: &ArgusPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.awaiting_tasks.is_empty() && self.queued_messages.is_empty() {
+            return None;
+        }
+
+        let mut stack = div()
+            .w_full()
+            .px_8()
+            .pt_1p5()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(860.))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .when(!self.awaiting_tasks.is_empty(), |el| {
+                        let count = self.awaiting_tasks.len();
+                        el.child(
+                            div()
+                                .w_full()
+                                .rounded(px(10.))
+                                .bg(p.card_bg)
+                                .border_1()
+                                .border_color(Hsla::from(p.accent).opacity(0.38))
+                                .px_3()
+                                .py_1p5()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(breathing_dot("await-hdr-dot", p.accent, true))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.accent)
+                                                .child(format!("在途队友（{count}）")),
+                                        ),
+                                )
+                                .children(self.awaiting_tasks.iter().enumerate().map(|(i, item)| {
+                                    let bname = if item.bot_name.trim().is_empty() {
+                                        "子智能体".to_string()
+                                    } else {
+                                        item.bot_name.clone()
+                                    };
+                                    let progress = if item.progress_text.trim().is_empty() {
+                                        "正在处理中…".to_string()
+                                    } else {
+                                        item.progress_text.clone()
+                                    };
+                                    let item_view = item.clone();
+                                    let item_stop = item.clone();
+                                    let is_queued = matches!(item.status.as_str(), "queued" | "pending");
+                                    div()
+                                        .id(("await-row", i))
+                                        .w_full()
+                                        .py_0p5()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .rounded_full()
+                                                        .bg(if is_queued { p.warn } else { p.accent })
+                                                        .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(12.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.ink)
+                                                        .child(bname),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.ink_3)
+                                                        .child("·"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .max_w(px(220.))
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(12.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.ink)
+                                                        .child(item.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.ink_3)
+                                                        .child("·"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.ink_2)
+                                                        .child(progress),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(("await-side-btn", i))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("侧栏查看")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.open_side_panel_for_awaiting(
+                                                                    item_view.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("await-stop-btn", i))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("停止")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.stop_awaiting_task(
+                                                                    item_stop.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                })),
+                        )
+                    })
+                    .when(!self.queued_messages.is_empty(), |el| {
+                        let qcount = self.queued_messages.len();
+                        el.child(
+                            div()
+                                .w_full()
+                                .rounded(px(10.))
+                                .bg(p.card_bg)
+                                .border_1()
+                                .border_color(Hsla::from(p.warn).opacity(0.45))
+                                .px_3()
+                                .py_1p5()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .bg(p.warn)
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.warn)
+                                                .child(format!(
+                                                    "FIFO 排队中（{qcount}）· 不打断当前思考"
+                                                )),
+                                        ),
+                                )
+                                .children(self.queued_messages.iter().enumerate().map(|(i, q)| {
+                                    let pos = if q.position > 0 {
+                                        q.position as usize
+                                    } else {
+                                        i + 1
+                                    };
+                                    let preview: String = q
+                                        .content
+                                        .replace('\n', " ")
+                                        .chars()
+                                        .take(120)
+                                        .collect();
+                                    let q_run = q.clone();
+                                    let qid_del = q.id.clone();
+                                    div()
+                                        .id(("queue-row", i))
+                                        .w_full()
+                                        .py_0p5()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .rounded(px(4.))
+                                                        .bg(p.warn_soft)
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.warn)
+                                                        .flex_shrink_0()
+                                                        .child(format!("#{pos}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(12.))
+                                                        .text_color(p.ink)
+                                                        .child(preview),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(("queue-run-th", i))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("新线程跑")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.run_queued_in_new_thread(
+                                                                    q_run.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("queue-rm", i))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("撤回")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.withdraw_queued_message(
+                                                                    qid_del.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                })),
+                        )
+                    }),
+            );
+        let _ = &mut stack;
+        Some(stack.into_any_element())
+    }
+
+    fn render_teammate_side_panel(
+        &self,
+        p: &ArgusPalette,
+        sp: &SidePanelTarget,
+        panel_w: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_running = matches!(sp.status.as_str(), "running" | "queued" | "pending");
+        let delivery_failed = sp.delivery_status == "failed";
+        let icon_key = resolve_icon_key("", "", &sp.bot_name);
+        let tid_retry = sp.task_id.clone();
+        let report_path = sp.report_path.clone();
+        let can_open_main = !sp.effective_conv_id().is_empty();
+        let stop_item = AwaitingTaskItem {
+            task_id: sp.task_id.clone(),
+            title: sp.title.clone(),
+            bot_name: sp.bot_name.clone(),
+            bot_conv_id: sp.bot_conv_id.clone(),
+            thread_conv_id: sp.thread_conv_id.clone(),
+            status: sp.status.clone(),
+            ..Default::default()
+        };
+
+        // Fallback task steps/result if conversation messages are not yet available
+        let matching_task = self.tasks.iter().find(|t| t.id == sp.task_id).cloned();
+        let total = self.side_panel_messages.len();
+        let start = total.saturating_sub(24);
+        let visible_msgs: Vec<crate::api::MessageItem> =
+            self.side_panel_messages[start..].to_vec();
+
+        div()
+            .id("teammate-side-panel")
+            .w(px(panel_w))
+            .h_full()
+            .flex_shrink_0()
+            .bg(p.surface_subtle)
+            .border_l_1()
+            .border_color(p.border_strong)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            // Top bar
+            .child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2p5()
+                    .bg(p.card_bg)
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(bot_vector_badge_animated(
+                                        "sp-bot-badge",
+                                        icon_key,
+                                        24.0,
+                                        p.is_dark,
+                                        is_running,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.ink)
+                                            .child(sp.bot_name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("sp-refresh-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if self.side_panel_loading {
+                                                "同步中"
+                                            } else {
+                                                "刷新"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_side_panel_messages(cx);
+                                            })),
+                                    )
+                                    .when(can_open_main, |el| {
+                                        el.child(
+                                            Button::new("sp-open-main-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("主窗口打开")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_side_panel_in_main_window(cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("sp-close-btn")
+                                            .size(px(24.))
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(p.hover_strong))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(14.))
+                                            .text_color(p.ink_2)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.close_side_panel(cx);
+                                            }))
+                                            .child("×"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.ink)
+                            .child(sp.title.clone()),
+                    )
+                    .child(self.render_four_axis_badges(
+                        p,
+                        &sp.status,
+                        &sp.outcome,
+                        &sp.verification_status,
+                        &sp.delivery_status,
+                    ))
+                    .when(!sp.progress_text.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(if is_running { p.accent } else { p.ink_2 })
+                                .child(sp.progress_text.clone()),
+                        )
+                    }),
+            )
+            .when(is_running, |el| {
+                el.child(progress_sweep_bar("sp-live-sweep", p.accent))
+            })
+            // Message body
+            .child(
+                div()
+                    .id("side-panel-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.side_panel_scroll)
+                    .p_3()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .flex_shrink_0()
+                            .when(
+                                !sp.verification_reason.is_empty()
+                                    || !sp.failure_reason.is_empty()
+                                    || !sp.delivery_error.is_empty()
+                                    || !report_path.is_empty(),
+                                |el| {
+                                    let rp_c = report_path.clone();
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .rounded(px(8.))
+                                            .bg(p.card_bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .p_2p5()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .when(!sp.verification_reason.is_empty(), |bx| {
+                                                bx.child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(p.ink_2)
+                                                        .child(format!(
+                                                            "核验：{}",
+                                                            sp.verification_reason
+                                                        )),
+                                                )
+                                            })
+                                            .when(!sp.failure_reason.is_empty(), |bx| {
+                                                bx.child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(p.danger)
+                                                        .child(format!(
+                                                            "原因：{}",
+                                                            sp.failure_reason
+                                                        )),
+                                                )
+                                            })
+                                            .when(!sp.delivery_error.is_empty(), |bx| {
+                                                bx.child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(p.danger)
+                                                        .child(format!(
+                                                            "汇报失败：{}",
+                                                            sp.delivery_error
+                                                        )),
+                                                )
+                                            })
+                                            .when(!rp_c.is_empty(), |bx| {
+                                                let rp_lbl = rp_c.clone();
+                                                bx.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .text_ellipsis()
+                                                                .whitespace_nowrap()
+                                                                .text_size(px(11.))
+                                                                .text_color(p.ink_2)
+                                                                .child(format!("报告：{rp_lbl}")),
+                                                        )
+                                                        .child(
+                                                            Button::new("sp-open-report")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("打开")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.open_report_in_workspace(
+                                                                            rp_c.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                },
+                            )
+                            .when(visible_msgs.is_empty(), |el| {
+                                let fallback_steps = matching_task
+                                    .as_ref()
+                                    .map(|t| t.steps.clone())
+                                    .unwrap_or_default();
+                                let fallback_res = matching_task
+                                    .as_ref()
+                                    .map(|t| t.result.clone())
+                                    .unwrap_or_default();
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .rounded(px(8.))
+                                        .bg(p.card_bg)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .p_3()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(p.ink_2)
+                                                .child(if self.side_panel_loading {
+                                                    "正在同步队友现场消息…"
+                                                } else if is_running {
+                                                    "队友正在后台执行中，实时消息与进度将自动同步…"
+                                                } else {
+                                                    "暂无对话流消息"
+                                                }),
+                                        )
+                                        .when(!fallback_steps.is_empty(), |bx| {
+                                            bx.children(fallback_steps.into_iter().map(|st| {
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(p.ink_3)
+                                                    .child(format!("· {st}"))
+                                            }))
+                                        })
+                                        .when(!fallback_res.is_empty(), |bx| {
+                                            let preview: String =
+                                                fallback_res.chars().take(600).collect();
+                                            bx.child(
+                                                div()
+                                                    .pt_1()
+                                                    .text_size(px(12.))
+                                                    .line_height(px(18.))
+                                                    .text_color(p.ink)
+                                                    .child(preview),
+                                            )
+                                        }),
+                                )
+                            })
+                            .children(visible_msgs.into_iter().enumerate().map(|(mi, m)| {
+                                let is_user = m.role == "user";
+                                if is_user {
+                                    div()
+                                        .id(("sp-msg-u", mi))
+                                        .w_full()
+                                        .flex()
+                                        .justify_end()
+                                        .child(
+                                            div()
+                                                .max_w(px(290.))
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(px(10.))
+                                                .bg(p.user_bubble)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .text_size(px(12.))
+                                                .line_height(px(18.))
+                                                .text_color(p.ink)
+                                                .child(m.content),
+                                        )
+                                } else {
+                                    let trace_count = m.tool_events.len();
+                                    let last_trace = m.tool_events.last().cloned();
+                                    let md_key = format!("sp-{}", m.id);
+                                    let (sub_t, body_ss) =
+                                        self.cached_markdown_parts(&md_key, &m.content);
+                                    div()
+                                        .id(("sp-msg-a", mi))
+                                        .w_full()
+                                        .rounded(px(10.))
+                                        .bg(p.card_bg)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .p_2p5()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .when(trace_count > 0, |bx| {
+                                            let trace_lbl = if let Some(lt) = last_trace {
+                                                format!("⚙ {trace_count} 步 · {lt}")
+                                            } else {
+                                                format!("⚙ 已执行 {trace_count} 步")
+                                            };
+                                            bx.child(
+                                                div()
+                                                    .w_full()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.ink_3)
+                                                    .child(trace_lbl),
+                                            )
+                                        })
+                                        .when(!m.content.is_empty(), |bx| {
+                                            bx.child(render_markdown(
+                                                p,
+                                                &md_key,
+                                                sub_t,
+                                                body_ss,
+                                                &self.config.server_url,
+                                            ))
+                                        })
+                                }
+                            })),
+                    ),
+            )
+            // Conditional footer (retry report or append instruction / stop)
+            .when(delivery_failed || (is_running && !sp.task_id.is_empty()), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .bg(p.card_bg)
+                        .border_t_1()
+                        .border_color(p.border)
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .when(delivery_failed && !tid_retry.is_empty(), |ft| {
+                            ft.child(
+                                Button::new("sp-retry-report")
+                                    .primary()
+                                    .xsmall()
+                                    .label("仅补发汇报（不重跑工具）")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.retry_task_report(tid_retry.clone(), cx);
+                                    })),
+                            )
+                        })
+                        .when(is_running && !sp.task_id.is_empty(), |ft| {
+                            ft.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.side_panel_instr_input)),
+                                    )
+                                    .child(
+                                        Button::new("sp-send-instr")
+                                            .primary()
+                                            .xsmall()
+                                            .label("指令")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.send_side_panel_instruction(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sp-stop-task")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("停止")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.stop_awaiting_task(stop_item.clone(), cx);
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_chat_recent_tasks_block(
+        &self,
+        p: &ArgusPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.recent_awaiting_tasks.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .id("chat-recent-tasks-block")
+                .w_full()
+                .max_w(px(860.))
+                .mx_auto()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.ink_3)
+                        .child("近期协作任务摘要"),
+                )
+                .children(self.recent_awaiting_tasks.iter().enumerate().map(|(i, item)| {
+                    let expanded = self.expanded_task_cards.contains(&item.task_id);
+                    let tid_toggle = item.task_id.clone();
+                    let tid_retry = item.task_id.clone();
+                    let item_side = item.clone();
+                    let has_side =
+                        !item.thread_conv_id.is_empty() || !item.bot_conv_id.is_empty();
+                    let delivery_failed = item.delivery_status == "failed";
+                    let (icon_sym, icon_col) = Self::task_leading_icon(
+                        p,
+                        &item.status,
+                        &item.outcome,
+                        &item.verification_status,
+                        &item.delivery_status,
+                    );
+                    let bname = if item.bot_name.trim().is_empty() {
+                        "子智能体".to_string()
+                    } else {
+                        item.bot_name.clone()
+                    };
+                    let summary = Self::task_one_line_conclusion(
+                        &item.failure_reason,
+                        &item.verification_reason,
+                        &item.delivery_error,
+                        &item.progress_text,
+                        "",
+                    );
+                    let rp_open = item.report_path.clone();
+                    let hbg = p.hover;
+                    div()
+                        .id(("chat-recent-task", i))
+                        .w_full()
+                        .rounded(px(8.))
+                        .bg(p.card_bg)
+                        .border_1()
+                        .border_color(p.border)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id(("chat-recent-task-row", i))
+                                .w_full()
+                                .px_3()
+                                .py_1p5()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hbg))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_task_card_expanded(tid_toggle.clone(), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(icon_col)
+                                                .flex_shrink_0()
+                                                .child(icon_sym),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.ink_2)
+                                                .child(bname),
+                                        )
+                                        .child(
+                                            div()
+                                                .max_w(px(210.))
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.ink)
+                                                .child(item.title.clone()),
+                                        )
+                                        .when(!summary.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.ink_3)
+                                                    .child(format!("· {summary}")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(self.render_four_axis_badges(
+                                            p,
+                                            &item.status,
+                                            &item.outcome,
+                                            &item.verification_status,
+                                            &item.delivery_status,
+                                        ))
+                                        .when(delivery_failed, |el| {
+                                            let tid_r = tid_retry.clone();
+                                            el.child(
+                                                Button::new(("chat-rt-retry", i))
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("仅补发汇报")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.retry_task_report(
+                                                                tid_r.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(p.ink_3)
+                                                .child(if expanded { "⌄" } else { "›" }),
+                                        ),
+                                ),
+                        )
+                        .when(expanded, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .bg(p.layer)
+                                    .border_t_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .when(!item.verification_reason.is_empty(), |bx| {
+                                        bx.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(p.ink_2)
+                                                .child(format!(
+                                                    "核验说明：{}",
+                                                    item.verification_reason
+                                                )),
+                                        )
+                                    })
+                                    .when(!item.failure_reason.is_empty(), |bx| {
+                                        bx.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(p.danger)
+                                                .child(format!("失败原因：{}", item.failure_reason)),
+                                        )
+                                    })
+                                    .when(!item.delivery_error.is_empty(), |bx| {
+                                        bx.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(p.danger)
+                                                .child(format!("汇报错误：{}", item.delivery_error)),
+                                        )
+                                    })
+                                    .when(!rp_open.is_empty(), |bx| {
+                                        let rp_l = rp_open.clone();
+                                        bx.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.ink_2)
+                                                        .child(format!("报告：{rp_l}")),
+                                                )
+                                                .child(
+                                                    Button::new(("chat-rt-rp", i))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("在工作区打开")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.open_report_in_workspace(
+                                                                    rp_open.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(has_side, |row| {
+                                                row.child(
+                                                    Button::new(("chat-rt-side", i))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("侧栏查看")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.open_side_panel_for_awaiting(
+                                                                    item_side.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            )
+                        })
+                }))
+                .into_any_element(),
+        )
+    }
+
+    fn render_subagent_block_card(
+        &self,
+        p: &ArgusPalette,
+        i: usize,
+        t: &SubagentTaskItem,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tid_toggle = t.id.clone();
+        let tid_open = t.id.clone();
+        let tid_del = t.id.clone();
+        let tid_retry = t.id.clone();
+        let running = matches!(t.status.as_str(), "running" | "queued" | "pending");
+        let expanded = self.expanded_task_cards.contains(&t.id);
+        let delivery_failed = t.delivery_status == "failed";
+        let bot_name = self.resolve_task_bot_name(t);
+        let bot_conv_id = self.resolve_task_bot_conv_id(t);
+        let has_side = !t.thread_conv_id.is_empty() || !bot_conv_id.is_empty();
+        let t_for_side = t.clone();
+        let rp_open = t.report_path.clone();
+        let (icon_sym, icon_col) = Self::task_leading_icon(
+            p,
+            &t.status,
+            &t.outcome,
+            &t.verification_status,
+            &t.delivery_status,
+        );
+        let conclusion = Self::task_one_line_conclusion(
+            &t.failure_reason,
+            &t.verification_reason,
+            &t.delivery_error,
+            &t.progress_text,
+            &t.result,
+        );
+        let hover_bg = p.hover;
+
+        div()
+            .id(("task-card", i))
+            .w_full()
+            .flex_shrink_0()
+            .rounded(px(8.))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(if running {
+                Hsla::from(p.accent)
+            } else if delivery_failed {
+                Hsla::from(p.danger).opacity(0.55)
+            } else {
+                p.border
+            })
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .when(running, |el| {
+                el.child(progress_sweep_bar(("task-sweep", i), p.accent))
+            })
+            // Minimalist 1-line collapsed header row (click to expand inline details)
+            .child(
+                div()
+                    .id(("task-row-hdr", i))
+                    .w_full()
+                    .px_3p5()
+                    .py_2()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2p5()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_task_card_expanded(tid_toggle.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(if running {
+                                snowflake_emblem(
+                                    ("task-snow", i),
+                                    15.0,
+                                    p.ink,
+                                    p.accent,
+                                    p.card_bg,
+                                    true,
+                                )
+                                .into_any_element()
+                            } else {
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(icon_col)
+                                    .flex_shrink_0()
+                                    .child(icon_sym)
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(5.))
+                                    .bg(p.layer)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.ink_2)
+                                    .flex_shrink_0()
+                                    .child(bot_name),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(260.))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.ink)
+                                    .child(t.title.clone()),
+                            )
+                            .when(!conclusion.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.5))
+                                        .text_color(p.ink_3)
+                                        .child(conclusion),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(self.render_four_axis_badges(
+                                p,
+                                &t.status,
+                                &t.outcome,
+                                &t.verification_status,
+                                &t.delivery_status,
+                            ))
+                            .when(delivery_failed, |el| {
+                                let tid_r = tid_retry.clone();
+                                el.child(
+                                    Button::new(("task-retry-top", i))
+                                        .primary()
+                                        .xsmall()
+                                        .label("仅补发汇报")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.retry_task_report(tid_r.clone(), cx);
+                                        })),
+                                )
+                            })
+                            .when(has_side && running, |el| {
+                                let t_side = t_for_side.clone();
+                                el.child(
+                                    Button::new(("task-side-top", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("并排查看")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_side_panel_for_task(
+                                                t_side.clone(),
+                                                true,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .px_1()
+                                    .text_size(px(12.5))
+                                    .text_color(p.ink_3)
+                                    .child(if expanded { "⌄" } else { "›" }),
+                            ),
+                    ),
+            )
+            // Expanded inline detail drawer
+            .when(expanded, |el| {
+                let goal_preview: String = t.goal.chars().take(240).collect();
+                el.child(
+                    div()
+                        .w_full()
+                        .px_3p5()
+                        .py_2p5()
+                        .bg(p.layer)
+                        .border_t_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .when(t.task_version > 0 || t.instruction_version > 0, |bx| {
+                            bx.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.ink_3)
+                                    .child(format!(
+                                        "版本 v{} · 指令 v{}",
+                                        t.task_version.max(1),
+                                        t.instruction_version
+                                    )),
+                            )
+                        })
+                        .when(!goal_preview.is_empty(), |bx| {
+                            bx.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.ink_2)
+                                    .child(format!("目标：{goal_preview}")),
+                            )
+                        })
+                        .when(!t.verification_reason.is_empty(), |bx| {
+                            bx.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.ink_2)
+                                    .child(format!("核验说明：{}", t.verification_reason)),
+                            )
+                        })
+                        .when(!t.failure_reason.is_empty(), |bx| {
+                            bx.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.danger)
+                                    .child(format!("失败原因：{}", t.failure_reason)),
+                            )
+                        })
+                        .when(!t.delivery_error.is_empty(), |bx| {
+                            bx.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.danger)
+                                    .child(format!("汇报投递错误：{}", t.delivery_error)),
+                            )
+                        })
+                        .when(!rp_open.is_empty(), |bx| {
+                            let rp_lbl = rp_open.clone();
+                            bx.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.ink_2)
+                                            .child(format!("归档报告：{rp_lbl}")),
+                                    )
+                                    .child(
+                                        Button::new(("task-open-rp", i))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("在工作区打开")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_report_in_workspace(
+                                                    rp_open.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .pt_1()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new(("task-open-full", i))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("完整报告")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.selected_task_id = Some(tid_open.clone());
+                                                    this.page_seq = this.page_seq.wrapping_add(1);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .when(has_side, |row| {
+                                            row.child(
+                                                Button::new(("task-side-exp", i))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("并排查看")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.open_side_panel_for_task(
+                                                                t_for_side.clone(),
+                                                                true,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(delivery_failed, |row| {
+                                            row.child(
+                                                Button::new(("task-retry-exp", i))
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("仅补发汇报")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.retry_task_report(
+                                                                tid_retry.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Button::new(("task-del", i))
+                                        .danger()
+                                        .xsmall()
+                                        .label("删除")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.delete_task(tid_del.clone(), cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn task_leading_icon(
+        p: &ArgusPalette,
+        status: &str,
+        outcome: &str,
+        verification_status: &str,
+        delivery_status: &str,
+    ) -> (&'static str, Rgba) {
+        if matches!(status, "failed" | "error")
+            || matches!(outcome, "failed" | "error")
+            || matches!(verification_status, "failed" | "rejected")
+            || matches!(delivery_status, "failed" | "error")
+        {
+            ("✕", p.danger)
+        } else if matches!(outcome, "partial" | "blocked" | "needs_input" | "inconclusive")
+            || matches!(verification_status, "pending" | "unverified" | "needs_review")
+        {
+            ("⚠", p.warn)
+        } else if matches!(delivery_status, "pending" | "queued" | "retrying") {
+            ("⏱", p.warn)
+        } else if matches!(status, "done" | "completed" | "succeeded") {
+            ("✓", p.success)
+        } else if matches!(status, "cancelled" | "stopped") {
+            ("–", p.ink_3)
+        } else {
+            ("●", p.accent)
+        }
+    }
+
+    fn task_one_line_conclusion(
+        failure_reason: &str,
+        verification_reason: &str,
+        delivery_error: &str,
+        progress_text: &str,
+        result: &str,
+    ) -> String {
+        let pick = [
+            failure_reason,
+            delivery_error,
+            verification_reason,
+            progress_text,
+            result,
+        ]
+        .into_iter()
+        .find_map(|s| {
+            let line = s
+                .lines()
+                .map(|l| l.trim().trim_start_matches('#').trim_start_matches('-').trim())
+                .find(|l| !l.is_empty())?;
+            Some(line)
+        });
+        match pick {
+            Some(s) => s.chars().take(72).collect(),
+            None => String::new(),
+        }
+    }
+
+    fn render_axis_pill(label: String, fg: Rgba, bg: Hsla) -> AnyElement {
+        div()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(99.))
+            .bg(bg)
+            .text_size(px(10.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg)
+            .flex_shrink_0()
+            .child(label)
+            .into_any_element()
+    }
+
+    fn render_four_axis_badges(
+        &self,
+        p: &ArgusPalette,
+        status: &str,
+        outcome: &str,
+        verification_status: &str,
+        delivery_status: &str,
+    ) -> AnyElement {
+        let mut pills: Vec<AnyElement> = Vec::with_capacity(4);
+
+        // Axis 1: Execution status
+        if !status.is_empty() {
+            let (lbl, fg, bg) = match status {
+                "running" => ("运行中".to_string(), p.accent, p.accent_soft),
+                "queued" | "pending" => ("排队中".to_string(), p.warn, p.warn_soft),
+                "done" | "completed" | "succeeded" => {
+                    ("✓ 已完成".to_string(), p.success, p.success_soft)
+                }
+                "failed" | "error" => ("✕ 执行失败".to_string(), p.danger, p.danger_soft),
+                "cancelled" | "stopped" => ("已中止".to_string(), p.ink_3, p.layer),
+                other => (other.to_string(), p.ink_2, p.layer),
+            };
+            pills.push(Self::render_axis_pill(lbl, fg, bg));
+        }
+
+        // Axis 2: Business outcome
+        if !outcome.is_empty() {
+            let (lbl, fg, bg) = match outcome {
+                "success" | "succeeded" | "ok" | "completed" => {
+                    ("✓ 达标".to_string(), p.success, p.success_soft)
+                }
+                "partial" | "blocked" | "needs_input" | "inconclusive" => {
+                    ("⚠ 受阻".to_string(), p.warn, p.warn_soft)
+                }
+                "failed" | "error" => ("✕ 未达标".to_string(), p.danger, p.danger_soft),
+                other => (format!("结果:{other}"), p.ink_2, p.layer),
+            };
+            pills.push(Self::render_axis_pill(lbl, fg, bg));
+        }
+
+        // Axis 3: Evidence verification
+        if !verification_status.is_empty() {
+            let (lbl, fg, bg) = match verification_status {
+                "verified" | "passed" | "ok" => {
+                    ("✓ 已核验".to_string(), p.success, p.success_soft)
+                }
+                "pending" | "unverified" | "needs_review" | "skipped" => {
+                    ("⚠ 待核验".to_string(), p.warn, p.warn_soft)
+                }
+                "failed" | "rejected" => ("✕ 核验失败".to_string(), p.danger, p.danger_soft),
+                other => (format!("核验:{other}"), p.ink_2, p.layer),
+            };
+            pills.push(Self::render_axis_pill(lbl, fg, bg));
+        }
+
+        // Axis 4: Report delivery
+        if !delivery_status.is_empty() {
+            let (lbl, fg, bg) = match delivery_status {
+                "delivered" | "sent" | "done" => {
+                    ("✓ 已汇报".to_string(), p.success, p.success_soft)
+                }
+                "pending" | "queued" | "retrying" => {
+                    ("⏱ 待汇报".to_string(), p.warn, p.warn_soft)
+                }
+                "failed" | "error" => ("✕ 汇报失败".to_string(), p.danger, p.danger_soft),
+                other => (format!("汇报:{other}"), p.ink_2, p.layer),
+            };
+            pills.push(Self::render_axis_pill(lbl, fg, bg));
+        }
+
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .children(pills)
+            .into_any_element()
     }
 }
 

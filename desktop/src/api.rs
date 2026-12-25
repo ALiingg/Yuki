@@ -10,6 +10,57 @@ fn default_true() -> bool {
     true
 }
 
+fn de_string_any<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s,
+        Some(serde_json::Value::Bool(b)) => {
+            if b {
+                "true".to_string()
+            } else {
+                String::new()
+            }
+        }
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(other) => other.to_string(),
+    })
+}
+
+fn de_u32_any<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_i64().map(|x| x.max(0) as u64))
+            .or_else(|| n.as_f64().map(|x| x.max(0.0) as u64))
+            .unwrap_or(0) as u32,
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u32>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+fn de_bool_any<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(serde_json::Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+        }
+        _ => false,
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DesktopConfig {
     pub server_url: String,
@@ -124,6 +175,10 @@ pub struct ConversationItem {
     pub group_mode: String,
     #[serde(default)]
     pub last_message: Option<String>,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub parent_conv_id: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub thread_kind: String,
 }
 
 fn default_bot_kind() -> String {
@@ -223,6 +278,128 @@ pub struct SubagentTaskItem {
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub rework_count: u32,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub bot_name: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub bot_conv_id: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub outcome: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub verification_status: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub verification_reason: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub delivery_status: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub delivery_error: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub failure_reason: String,
+    #[serde(default, deserialize_with = "de_u32_any")]
+    pub task_version: u32,
+    #[serde(default, deserialize_with = "de_u32_any")]
+    pub instruction_version: u32,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub thread_conv_id: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub report_path: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SideThreadItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub parent_conv_id: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub thread_kind: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub started_by_bot: String,
+    #[serde(default, deserialize_with = "de_bool_any")]
+    pub archived: bool,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub updated_at: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub bot_status: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct QueuedMessageItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub conversation_id: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub thread_id: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub sender: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub content: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_u32_any")]
+    pub position: u32,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RunInNewThreadResp {
+    #[serde(default)]
+    pub thread: SideThreadItem,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AwaitingTaskItem {
+    #[serde(default, alias = "id")]
+    pub task_id: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub bot_name: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub bot_conv_id: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub thread_conv_id: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub outcome: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub verification_status: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub verification_reason: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub delivery_status: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub delivery_error: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub failure_reason: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub progress_text: String,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub report_path: String,
+    #[serde(default, deserialize_with = "de_u32_any")]
+    pub task_version: u32,
+    #[serde(default, deserialize_with = "de_u32_any")]
+    pub instruction_version: u32,
+    #[serde(default, deserialize_with = "de_string_any")]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AwaitingResp {
+    #[serde(default)]
+    pub awaiting: Vec<AwaitingTaskItem>,
+    #[serde(default)]
+    pub recent: Vec<AwaitingTaskItem>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -330,6 +507,9 @@ pub enum BgEvent {
         conversation_id: String,
         message_id: String,
         message: Option<MessageItem>,
+    },
+    CollabSync {
+        conversation_id: String,
     },
 }
 
@@ -681,7 +861,313 @@ impl YukiClient {
         let resp = Self::apply_auth(self.http.get(Self::url(cfg, "/api/tasks")), cfg)
             .send()
             .await?;
+        let resp = if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            Self::apply_auth(self.http.get(Self::url(cfg, "/api/subagents/tasks")), cfg)
+                .send()
+                .await?
+        } else {
+            resp
+        };
+        let v: serde_json::Value = resp.error_for_status()?.json().await?;
+        if let Some(arr) = v.get("tasks") {
+            Ok(serde_json::from_value(arr.clone())?)
+        } else {
+            Ok(serde_json::from_value(v)?)
+        }
+    }
+
+    pub async fn retry_task_report(
+        &self,
+        cfg: &DesktopConfig,
+        task_id: &str,
+    ) -> Result<serde_json::Value> {
+        let resp = Self::apply_auth(
+            self.http.post(Self::url(
+                cfg,
+                &format!("/api/subagents/tasks/{task_id}/retry-report"),
+            )),
+            cfg,
+        )
+        .send()
+        .await?;
+        let resp = if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            Self::apply_auth(
+                self.http
+                    .post(Self::url(cfg, &format!("/api/tasks/{task_id}/retry-report"))),
+                cfg,
+            )
+            .send()
+            .await?
+        } else {
+            resp
+        };
+        let resp = resp.error_for_status()?;
+        Ok(resp.json().await.unwrap_or_default())
+    }
+
+    pub async fn append_task_instruction(
+        &self,
+        cfg: &DesktopConfig,
+        task_id: &str,
+        content: &str,
+    ) -> Result<serde_json::Value> {
+        let body = serde_json::json!({ "content": content, "sender": "user" });
+        let resp = Self::apply_auth(
+            self.http
+                .post(Self::url(
+                    cfg,
+                    &format!("/api/subagents/tasks/{task_id}/instructions"),
+                ))
+                .json(&body),
+            cfg,
+        )
+        .send()
+        .await?;
+        let resp = if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            Self::apply_auth(
+                self.http
+                    .post(Self::url(cfg, &format!("/api/tasks/{task_id}/instructions")))
+                    .json(&body),
+                cfg,
+            )
+            .send()
+            .await?
+        } else {
+            resp
+        };
+        let resp = resp.error_for_status()?;
+        Ok(resp.json().await.unwrap_or_default())
+    }
+
+    pub async fn list_side_threads(
+        &self,
+        cfg: &DesktopConfig,
+        conv_id: &str,
+        include_archived: bool,
+    ) -> Result<Vec<SideThreadItem>> {
+        let resp = Self::apply_auth(
+            self.http
+                .get(Self::url(cfg, &format!("/api/conversations/{conv_id}/threads")))
+                .query(&[(
+                    "include_archived",
+                    if include_archived { "true" } else { "false" },
+                )]),
+            cfg,
+        )
+        .send()
+        .await?;
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Ok(Vec::new());
+        }
+        let v: serde_json::Value = resp.error_for_status()?.json().await?;
+        if let Some(arr) = v.get("threads") {
+            Ok(serde_json::from_value(arr.clone())?)
+        } else if v.is_array() {
+            Ok(serde_json::from_value(v)?)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn create_side_thread(
+        &self,
+        cfg: &DesktopConfig,
+        conv_id: &str,
+        title: &str,
+    ) -> Result<SideThreadItem> {
+        let body = serde_json::json!({
+            "title": title,
+            "thread_kind": "side_thread",
+        });
+        let resp = Self::apply_auth(
+            self.http
+                .post(Self::url(cfg, &format!("/api/conversations/{conv_id}/threads")))
+                .json(&body),
+            cfg,
+        )
+        .send()
+        .await?;
+        let v: serde_json::Value = resp.error_for_status()?.json().await?;
+        if let Some(t) = v.get("thread") {
+            Ok(serde_json::from_value(t.clone())?)
+        } else {
+            Ok(serde_json::from_value(v)?)
+        }
+    }
+
+    pub async fn archive_side_thread(
+        &self,
+        cfg: &DesktopConfig,
+        conv_id: &str,
+        thread_id: &str,
+        archived: bool,
+    ) -> Result<Option<SideThreadItem>> {
+        let body = serde_json::json!({ "archived": archived });
+        let resp = Self::apply_auth(
+            self.http
+                .post(Self::url(
+                    cfg,
+                    &format!("/api/conversations/{conv_id}/threads/{thread_id}/archive"),
+                ))
+                .json(&body),
+            cfg,
+        )
+        .send()
+        .await?;
+        let v: serde_json::Value = resp.error_for_status()?.json().await.unwrap_or_default();
+        if let Some(t) = v.get("thread") {
+            Ok(serde_json::from_value(t.clone()).ok())
+        } else {
+            Ok(serde_json::from_value(v).ok())
+        }
+    }
+
+    pub async fn cancel_subagent_task(&self, cfg: &DesktopConfig, task_id: &str) -> Result<()> {
+        let resp = Self::apply_auth(
+            self.http.post(Self::url(
+                cfg,
+                &format!("/api/subagents/tasks/{task_id}/cancel"),
+            )),
+            cfg,
+        )
+        .send()
+        .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        resp.error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn list_queue(
+        &self,
+        cfg: &DesktopConfig,
+        conv_id: &str,
+        thread_id: &str,
+    ) -> Result<Vec<QueuedMessageItem>> {
+        let mut req = Self::apply_auth(
+            self.http.get(Self::url(cfg, &format!("/api/conversations/{conv_id}/queue"))),
+            cfg,
+        );
+        if !thread_id.is_empty() {
+            req = req.query(&[("thread_id", thread_id)]);
+        }
+        let resp = req.send().await?;
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Ok(Vec::new());
+        }
+        let v: serde_json::Value = resp.error_for_status()?.json().await?;
+        if let Some(arr) = v.get("items") {
+            Ok(serde_json::from_value(arr.clone())?)
+        } else if v.is_array() {
+            Ok(serde_json::from_value(v)?)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn enqueue_message(
+        &self,
+        cfg: &DesktopConfig,
+        conv_id: &str,
+        content: &str,
+        thread_id: &str,
+    ) -> Result<QueuedMessageItem> {
+        let body = serde_json::json!({
+            "content": content,
+            "thread_id": thread_id,
+            "sender": "user",
+        });
+        let resp = Self::apply_auth(
+            self.http
+                .post(Self::url(cfg, &format!("/api/conversations/{conv_id}/queue")))
+                .json(&body),
+            cfg,
+        )
+        .send()
+        .await?;
+        let v: serde_json::Value = resp.error_for_status()?.json().await?;
+        if let Some(item) = v.get("item") {
+            Ok(serde_json::from_value(item.clone())?)
+        } else {
+            Ok(serde_json::from_value(v)?)
+        }
+    }
+
+    pub async fn delete_queued_message(
+        &self,
+        cfg: &DesktopConfig,
+        conv_id: &str,
+        msg_id: &str,
+    ) -> Result<bool> {
+        let resp = Self::apply_auth(
+            self.http.delete(Self::url(
+                cfg,
+                &format!("/api/conversations/{conv_id}/queue/{msg_id}"),
+            )),
+            cfg,
+        )
+        .send()
+        .await?;
+        let v: serde_json::Value = resp.error_for_status()?.json().await.unwrap_or_default();
+        Ok(v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true))
+    }
+
+    pub async fn run_queued_in_new_thread(
+        &self,
+        cfg: &DesktopConfig,
+        conv_id: &str,
+        msg_id: &str,
+        title: &str,
+    ) -> Result<RunInNewThreadResp> {
+        let body = serde_json::json!({ "title": title });
+        let resp = Self::apply_auth(
+            self.http
+                .post(Self::url(
+                    cfg,
+                    &format!("/api/conversations/{conv_id}/queue/{msg_id}/run-in-new-thread"),
+                ))
+                .json(&body),
+            cfg,
+        )
+        .send()
+        .await?;
         Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub async fn get_awaiting(
+        &self,
+        cfg: &DesktopConfig,
+        conv_id: &str,
+    ) -> Result<Option<AwaitingResp>> {
+        let resp = Self::apply_auth(
+            self.http.get(Self::url(
+                cfg,
+                &format!("/api/conversations/{conv_id}/awaiting"),
+            )),
+            cfg,
+        )
+        .send()
+        .await?;
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(resp.error_for_status()?.json().await?))
     }
 
     pub async fn dispatch_task(
@@ -1232,6 +1718,15 @@ impl YukiClient {
                                         })
                                         .await;
                                 }
+                            }
+                            "queue_updated" | "thread_created" | "thread_updated" | "awaiting_updated" => {
+                                let cid = v
+                                    .get("conversation_id")
+                                    .or_else(|| v.get("parent_conv_id"))
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let _ = tx.send(BgEvent::CollabSync { conversation_id: cid }).await;
                             }
                             _ => {}
                         }
