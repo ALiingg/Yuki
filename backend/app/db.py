@@ -63,6 +63,44 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_iso_ts(raw: str | None) -> datetime | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _is_earlier_observed_at(candidate: str | None, existing: str | None) -> bool:
+    """Return True if candidate timestamp is strictly earlier than existing timestamp."""
+    c_str = (candidate or "").strip()
+    e_str = (existing or "").strip()
+    if not c_str or not e_str:
+        return False
+    c_dt = _parse_iso_ts(c_str)
+    e_dt = _parse_iso_ts(e_str)
+    if c_dt is not None and e_dt is not None:
+        return c_dt < e_dt
+    return c_str < e_str
+
+
+def _normalize_visibility(value: str | None, default: str = "private") -> str:
+    v = (value or "").strip().lower()
+    return v or default
+
+
+def _normalize_sensitivity(value: str | None, default: str = "normal") -> str:
+    v = (value or "").strip().lower()
+    if v in ("normal", "restricted", "sensitive"):
+        return v
+    return default
+
+
 def _ensure_parent_dir(db_path: str) -> None:
     parent = os.path.dirname(os.path.abspath(db_path))
     if parent:
@@ -77,18 +115,42 @@ class Database:
 
     @contextmanager
     def connect(self):
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 30000;")
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
         try:
             yield conn
             conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _immediate_tx(self):
+        """Acquire a RESERVED write lock upfront (BEGIN IMMEDIATE) to avoid SQLITE_BUSY upgrades under concurrency."""
+        conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 30000;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            yield conn
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
         finally:
             conn.close()
 
     def init_schema(self) -> None:
         with self.connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS conversations (
@@ -102,6 +164,15 @@ class Database:
                     session_id TEXT NOT NULL DEFAULT '',
                     project_id TEXT NOT NULL DEFAULT 'general',
                     model_override TEXT NOT NULL DEFAULT '',
+                    codex_thread_id TEXT NOT NULL DEFAULT '',
+                    member_ids TEXT NOT NULL DEFAULT '[]',
+                    group_mode TEXT NOT NULL DEFAULT 'smart',
+                    visibility TEXT NOT NULL DEFAULT 'private',
+                    channel TEXT NOT NULL DEFAULT 'app',
+                    parent_conv_id TEXT NOT NULL DEFAULT '',
+                    thread_kind TEXT NOT NULL DEFAULT 'main',
+                    started_by_bot TEXT NOT NULL DEFAULT '',
+                    archived INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -134,6 +205,11 @@ class Database:
                     source TEXT NOT NULL DEFAULT 'manual',
                     access_count INTEGER NOT NULL DEFAULT 0,
                     last_accessed_at TEXT NOT NULL DEFAULT '',
+                    visibility TEXT NOT NULL DEFAULT 'private',
+                    sensitivity TEXT NOT NULL DEFAULT 'normal',
+                    source_conv_id TEXT NOT NULL DEFAULT '',
+                    version INTEGER NOT NULL DEFAULT 1,
+                    observed_at TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -146,6 +222,10 @@ class Database:
                     project_id TEXT NOT NULL DEFAULT 'general',
                     kind TEXT NOT NULL DEFAULT 'chat',
                     summary TEXT NOT NULL,
+                    visibility TEXT NOT NULL DEFAULT 'private',
+                    sensitivity TEXT NOT NULL DEFAULT 'normal',
+                    source_conv_id TEXT NOT NULL DEFAULT '',
+                    observed_at TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
 
@@ -176,6 +256,20 @@ class Database:
                     acceptance_criteria TEXT NOT NULL DEFAULT '',
                     depends_on_json TEXT NOT NULL DEFAULT '[]',
                     rework_count INTEGER NOT NULL DEFAULT 0,
+                    outcome TEXT NOT NULL DEFAULT 'unknown',
+                    verification_status TEXT NOT NULL DEFAULT 'unverified',
+                    verification_reason TEXT NOT NULL DEFAULT '',
+                    delivery_status TEXT NOT NULL DEFAULT 'pending',
+                    delivery_error TEXT NOT NULL DEFAULT '',
+                    failure_reason TEXT NOT NULL DEFAULT '',
+                    report_path TEXT NOT NULL DEFAULT '',
+                    task_version INTEGER NOT NULL DEFAULT 1,
+                    instruction_version INTEGER NOT NULL DEFAULT 1,
+                    visibility TEXT NOT NULL DEFAULT 'private',
+                    sensitivity TEXT NOT NULL DEFAULT 'normal',
+                    source_conv_id TEXT NOT NULL DEFAULT '',
+                    thread_conv_id TEXT NOT NULL DEFAULT '',
+                    auth_quota_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -184,6 +278,9 @@ class Database:
                     project_id TEXT PRIMARY KEY,
                     content TEXT NOT NULL DEFAULT '',
                     updated_by TEXT NOT NULL DEFAULT '',
+                    visibility TEXT NOT NULL DEFAULT 'team',
+                    version INTEGER NOT NULL DEFAULT 1,
+                    observed_at TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
 
@@ -225,6 +322,8 @@ class Database:
                     body TEXT NOT NULL,
                     kind TEXT NOT NULL DEFAULT 'heartbeat',
                     is_read INTEGER NOT NULL DEFAULT 0,
+                    visibility TEXT NOT NULL DEFAULT 'private',
+                    sensitivity TEXT NOT NULL DEFAULT 'normal',
                     created_at TEXT NOT NULL
                 );
 
@@ -250,10 +349,105 @@ class Database:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (group_id, bot_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS action_receipts (
+                    id TEXT PRIMARY KEY,
+                    action_key TEXT UNIQUE NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    actor TEXT NOT NULL DEFAULT '',
+                    tool_name TEXT NOT NULL,
+                    risk_level TEXT NOT NULL DEFAULT 'normal',
+                    args_hash TEXT NOT NULL DEFAULT '',
+                    instruction_version INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL,
+                    result_summary TEXT NOT NULL DEFAULT '',
+                    external_receipt TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_action_receipts_task
+                    ON action_receipts(task_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS action_grants (
+                    id TEXT PRIMARY KEY,
+                    grant_key TEXT UNIQUE NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    scope_type TEXT NOT NULL DEFAULT 'task',
+                    scope_id TEXT NOT NULL DEFAULT '',
+                    tool_pattern TEXT NOT NULL,
+                    max_calls INTEGER NOT NULL DEFAULT 1,
+                    used_calls INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    expires_at TEXT NOT NULL DEFAULT '',
+                    granted_by TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_action_grants_task
+                    ON action_grants(task_id, status);
+
+                CREATE TABLE IF NOT EXISTS task_instructions (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    version INTEGER NOT NULL,
+                    sender TEXT NOT NULL DEFAULT 'user',
+                    content TEXT NOT NULL,
+                    intent TEXT NOT NULL DEFAULT 'update',
+                    status TEXT NOT NULL DEFAULT 'received',
+                    created_at TEXT NOT NULL,
+                    adopted_at TEXT NOT NULL DEFAULT '',
+                    applied_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_task_instructions_task_version
+                    ON task_instructions(task_id, version);
+
+                CREATE TABLE IF NOT EXISTS message_queue (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL DEFAULT '',
+                    sender TEXT NOT NULL DEFAULT 'user',
+                    content TEXT NOT NULL,
+                    attachments_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    position INTEGER NOT NULL DEFAULT 0,
+                    edit_token TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_message_queue_conv_status_pos
+                    ON message_queue(conversation_id, thread_id, status, position);
+
+                CREATE TABLE IF NOT EXISTS pc_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    device_id TEXT NOT NULL DEFAULT '',
+                    conn_id TEXT NOT NULL DEFAULT '',
+                    task_id TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    args_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'running',
+                    result_json TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_pc_jobs_status_task
+                    ON pc_jobs(status, task_id);
+
+                CREATE INDEX IF NOT EXISTS idx_pc_jobs_conn
+                    ON pc_jobs(conn_id, status);
                 """
             )
             self._seed_default_schedules(conn)
-            # Safe migrations for existing SQLite databases on 10400
+            # Safe idempotent migrations for existing SQLite databases
             existing_cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(memories)").fetchall()
@@ -269,6 +463,11 @@ class Database:
                 ("source", "ALTER TABLE memories ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'"),
                 ("access_count", "ALTER TABLE memories ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0"),
                 ("last_accessed_at", "ALTER TABLE memories ADD COLUMN last_accessed_at TEXT NOT NULL DEFAULT ''"),
+                ("visibility", "ALTER TABLE memories ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'"),
+                ("sensitivity", "ALTER TABLE memories ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal'"),
+                ("source_conv_id", "ALTER TABLE memories ADD COLUMN source_conv_id TEXT NOT NULL DEFAULT ''"),
+                ("version", "ALTER TABLE memories ADD COLUMN version INTEGER NOT NULL DEFAULT 1"),
+                ("observed_at", "ALTER TABLE memories ADD COLUMN observed_at TEXT NOT NULL DEFAULT ''"),
             ]
             for col_name, ddl in migrations:
                 if col_name not in existing_cols:
@@ -313,18 +512,31 @@ class Database:
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(subagent_tasks)").fetchall()
             }
-            if "session_id" not in task_cols:
-                conn.execute("ALTER TABLE subagent_tasks ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
-            if "project_id" not in task_cols:
-                conn.execute("ALTER TABLE subagent_tasks ADD COLUMN project_id TEXT NOT NULL DEFAULT 'general'")
-            if "steps_json" not in task_cols:
-                conn.execute("ALTER TABLE subagent_tasks ADD COLUMN steps_json TEXT NOT NULL DEFAULT '[]'")
-            if "acceptance_criteria" not in task_cols:
-                conn.execute("ALTER TABLE subagent_tasks ADD COLUMN acceptance_criteria TEXT NOT NULL DEFAULT ''")
-            if "depends_on_json" not in task_cols:
-                conn.execute("ALTER TABLE subagent_tasks ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]'")
-            if "rework_count" not in task_cols:
-                conn.execute("ALTER TABLE subagent_tasks ADD COLUMN rework_count INTEGER NOT NULL DEFAULT 0")
+            task_migrations = [
+                ("session_id", "ALTER TABLE subagent_tasks ADD COLUMN session_id TEXT NOT NULL DEFAULT ''"),
+                ("project_id", "ALTER TABLE subagent_tasks ADD COLUMN project_id TEXT NOT NULL DEFAULT 'general'"),
+                ("steps_json", "ALTER TABLE subagent_tasks ADD COLUMN steps_json TEXT NOT NULL DEFAULT '[]'"),
+                ("acceptance_criteria", "ALTER TABLE subagent_tasks ADD COLUMN acceptance_criteria TEXT NOT NULL DEFAULT ''"),
+                ("depends_on_json", "ALTER TABLE subagent_tasks ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]'"),
+                ("rework_count", "ALTER TABLE subagent_tasks ADD COLUMN rework_count INTEGER NOT NULL DEFAULT 0"),
+                ("outcome", "ALTER TABLE subagent_tasks ADD COLUMN outcome TEXT NOT NULL DEFAULT 'unknown'"),
+                ("verification_status", "ALTER TABLE subagent_tasks ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'unverified'"),
+                ("verification_reason", "ALTER TABLE subagent_tasks ADD COLUMN verification_reason TEXT NOT NULL DEFAULT ''"),
+                ("delivery_status", "ALTER TABLE subagent_tasks ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'pending'"),
+                ("delivery_error", "ALTER TABLE subagent_tasks ADD COLUMN delivery_error TEXT NOT NULL DEFAULT ''"),
+                ("failure_reason", "ALTER TABLE subagent_tasks ADD COLUMN failure_reason TEXT NOT NULL DEFAULT ''"),
+                ("report_path", "ALTER TABLE subagent_tasks ADD COLUMN report_path TEXT NOT NULL DEFAULT ''"),
+                ("task_version", "ALTER TABLE subagent_tasks ADD COLUMN task_version INTEGER NOT NULL DEFAULT 1"),
+                ("instruction_version", "ALTER TABLE subagent_tasks ADD COLUMN instruction_version INTEGER NOT NULL DEFAULT 1"),
+                ("visibility", "ALTER TABLE subagent_tasks ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'"),
+                ("sensitivity", "ALTER TABLE subagent_tasks ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal'"),
+                ("source_conv_id", "ALTER TABLE subagent_tasks ADD COLUMN source_conv_id TEXT NOT NULL DEFAULT ''"),
+                ("thread_conv_id", "ALTER TABLE subagent_tasks ADD COLUMN thread_conv_id TEXT NOT NULL DEFAULT ''"),
+                ("auth_quota_json", "ALTER TABLE subagent_tasks ADD COLUMN auth_quota_json TEXT NOT NULL DEFAULT '{}'"),
+            ]
+            for col_name, ddl in task_migrations:
+                if col_name not in task_cols:
+                    conn.execute(ddl)
 
             conv_cols = {
                 row["name"]
@@ -341,9 +553,57 @@ class Database:
                 ("codex_thread_id", "ALTER TABLE conversations ADD COLUMN codex_thread_id TEXT NOT NULL DEFAULT ''"),
                 ("member_ids", "ALTER TABLE conversations ADD COLUMN member_ids TEXT NOT NULL DEFAULT '[]'"),
                 ("group_mode", "ALTER TABLE conversations ADD COLUMN group_mode TEXT NOT NULL DEFAULT 'smart'"),
+                ("visibility", "ALTER TABLE conversations ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'"),
+                ("channel", "ALTER TABLE conversations ADD COLUMN channel TEXT NOT NULL DEFAULT 'app'"),
+                ("parent_conv_id", "ALTER TABLE conversations ADD COLUMN parent_conv_id TEXT NOT NULL DEFAULT ''"),
+                ("thread_kind", "ALTER TABLE conversations ADD COLUMN thread_kind TEXT NOT NULL DEFAULT 'main'"),
+                ("started_by_bot", "ALTER TABLE conversations ADD COLUMN started_by_bot TEXT NOT NULL DEFAULT ''"),
+                ("archived", "ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"),
             ]
             for col_name, ddl in conv_migrations:
                 if col_name not in conv_cols:
+                    conn.execute(ddl)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conversations_parent_thread ON conversations(parent_conv_id, thread_kind, archived)"
+            )
+
+            ev_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(team_events)").fetchall()
+            }
+            ev_migrations = [
+                ("visibility", "ALTER TABLE team_events ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'"),
+                ("sensitivity", "ALTER TABLE team_events ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal'"),
+                ("source_conv_id", "ALTER TABLE team_events ADD COLUMN source_conv_id TEXT NOT NULL DEFAULT ''"),
+                ("observed_at", "ALTER TABLE team_events ADD COLUMN observed_at TEXT NOT NULL DEFAULT ''"),
+            ]
+            for col_name, ddl in ev_migrations:
+                if col_name not in ev_cols:
+                    conn.execute(ddl)
+
+            bb_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(project_blackboards)").fetchall()
+            }
+            bb_migrations = [
+                ("visibility", "ALTER TABLE project_blackboards ADD COLUMN visibility TEXT NOT NULL DEFAULT 'team'"),
+                ("version", "ALTER TABLE project_blackboards ADD COLUMN version INTEGER NOT NULL DEFAULT 1"),
+                ("observed_at", "ALTER TABLE project_blackboards ADD COLUMN observed_at TEXT NOT NULL DEFAULT ''"),
+            ]
+            for col_name, ddl in bb_migrations:
+                if col_name not in bb_cols:
+                    conn.execute(ddl)
+
+            notif_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(notifications)").fetchall()
+            }
+            notif_migrations = [
+                ("visibility", "ALTER TABLE notifications ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'"),
+                ("sensitivity", "ALTER TABLE notifications ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal'"),
+            ]
+            for col_name, ddl in notif_migrations:
+                if col_name not in notif_cols:
                     conn.execute(ddl)
 
             msg_cols = {
@@ -582,16 +842,20 @@ class Database:
         body: str,
         kind: str = "heartbeat",
         conversation_id: str = "",
+        visibility: str = "private",
+        sensitivity: str = "normal",
     ) -> dict[str, Any]:
         nid = uuid.uuid4().hex
         now = _utc_now()
+        vis = _normalize_visibility(visibility, "private")
+        sens = _normalize_sensitivity(sensitivity, "normal")
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO notifications (id, conversation_id, title, body, kind, is_read, created_at)
-                VALUES (?, ?, ?, ?, ?, 0, ?)
+                INSERT INTO notifications (id, conversation_id, title, body, kind, is_read, visibility, sensitivity, created_at)
+                VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
                 """,
-                (nid, conversation_id, title.strip(), body.strip(), kind, now),
+                (nid, conversation_id, title.strip(), body.strip(), kind, vis, sens, now),
             )
         return {
             "id": nid,
@@ -600,6 +864,8 @@ class Database:
             "body": body.strip(),
             "kind": kind,
             "is_read": False,
+            "visibility": vis,
+            "sensitivity": sens,
             "created_at": now,
         }
 
@@ -658,20 +924,40 @@ class Database:
         else:
             d["member_ids"] = []
         d["group_mode"] = str(d.get("group_mode") or "smart")
+        d["visibility"] = str(d.get("visibility") or "private")
+        d["channel"] = str(d.get("channel") or "app")
+        d["parent_conv_id"] = str(d.get("parent_conv_id") or "")
+        d["thread_kind"] = str(d.get("thread_kind") or "main")
+        d["started_by_bot"] = str(d.get("started_by_bot") or "")
+        d["archived"] = bool(d.get("archived", 0))
         return d
 
-    def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_conversations(
+        self,
+        limit: int = 50,
+        include_side_threads: bool = False,
+        include_archived: bool = False,
+    ) -> list[dict[str, Any]]:
+        conditions: list[str] = []
+        if not include_side_threads:
+            conditions.append("COALESCE(c.thread_kind, 'main') NOT IN ('side_thread', 'teammate_thread')")
+        if not include_archived:
+            conditions.append("COALESCE(c.archived, 0) = 0")
+        where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         with self.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT c.id, c.title, c.persona, c.kind, c.avatar, c.role_desc,
                        c.bot_status, c.session_id, c.project_id, c.model_override,
                        c.member_ids, c.group_mode,
+                       c.visibility, c.channel, c.parent_conv_id, c.thread_kind,
+                       c.started_by_bot, c.archived,
                        c.created_at, c.updated_at,
                        (SELECT m.content FROM messages m
                         WHERE m.conversation_id = c.id
                         ORDER BY m.created_at DESC LIMIT 1) AS last_message
                 FROM conversations c
+                {where_sql}
                 ORDER BY CASE WHEN c.kind = 'master' THEN 0
                               WHEN c.kind = 'group' THEN 1
                               ELSE 2 END,
@@ -730,6 +1016,12 @@ class Database:
         model_override: str = "",
         member_ids: list[str] | None = None,
         group_mode: str = "smart",
+        visibility: str | None = None,
+        channel: str = "app",
+        parent_conv_id: str = "",
+        thread_kind: str | None = None,
+        started_by_bot: str = "",
+        archived: bool = False,
     ) -> dict[str, Any]:
         cid = conv_id or uuid.uuid4().hex
         now = _utc_now()
@@ -753,14 +1045,32 @@ class Database:
             )
         )
         clean_role = (role_desc or default_role).strip()
-        clean_sid = (session_id or (f"bot-{cid[:8]}" if clean_kind == "worker" else "")).strip()
+        clean_parent = (parent_conv_id or "").strip()
+        default_thread_kind = (
+            "side_thread"
+            if clean_parent
+            else ("group" if clean_kind == "group" else "main")
+        )
+        clean_thread_kind = (thread_kind or default_thread_kind).strip() or default_thread_kind
+        default_vis = "group" if clean_kind == "group" else "private"
+        clean_vis = _normalize_visibility(visibility, default_vis)
+        clean_channel = (channel or "app").strip() or "app"
+        clean_started_by = (started_by_bot or "").strip()
+        clean_archived = 1 if archived else 0
+        is_side = clean_thread_kind in ("side_thread", "teammate_thread")
+        clean_sid = (
+            session_id
+            or (f"bot-{cid[:8]}" if (clean_kind == "worker" and not is_side) else "")
+        ).strip()
         clean_pid = (project_id or ("group-" + cid[:8] if clean_kind == "group" else "general")).strip()
         with self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO conversations
-                (id, title, persona, kind, avatar, role_desc, bot_status, session_id, project_id, model_override, member_ids, group_mode, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?)
+                (id, title, persona, kind, avatar, role_desc, bot_status, session_id, project_id, model_override,
+                 member_ids, group_mode, visibility, channel, parent_conv_id, thread_kind, started_by_bot, archived,
+                 created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cid,
@@ -774,11 +1084,17 @@ class Database:
                     (model_override or "").strip(),
                     json.dumps(clean_members, ensure_ascii=False),
                     clean_mode,
+                    clean_vis,
+                    clean_channel,
+                    clean_parent,
+                    clean_thread_kind,
+                    clean_started_by,
+                    clean_archived,
                     now,
                     now,
                 ),
             )
-        if clean_kind == "worker" and clean_sid:
+        if clean_kind == "worker" and clean_sid and not is_side:
             self.get_or_create_subagent_session(
                 session_id=clean_sid, project_id=clean_pid, name=clean_title
             )
@@ -797,6 +1113,12 @@ class Database:
         model_override: str | None = None,
         member_ids: list[str] | None = None,
         group_mode: str | None = None,
+        visibility: str | None = None,
+        channel: str | None = None,
+        parent_conv_id: str | None = None,
+        thread_kind: str | None = None,
+        started_by_bot: str | None = None,
+        archived: bool | None = None,
     ) -> dict[str, Any] | None:
         existing = self.get_conversation(conv_id)
         if not existing:
@@ -815,13 +1137,21 @@ class Database:
         next_role = role_desc.strip() if role_desc is not None else existing["role_desc"]
         if existing.get("kind") == "group" and role_desc is None and (member_ids is not None or group_mode is not None):
             next_role = f"{len(next_members)} 位成员 · {'圆桌讨论' if next_mode == 'roundtable' else '智能调度'}"
+        next_vis = _normalize_visibility(visibility, existing.get("visibility", "private")) if visibility is not None else existing.get("visibility", "private")
+        next_channel = (channel.strip() or "app") if channel is not None else existing.get("channel", "app")
+        next_parent = parent_conv_id.strip() if parent_conv_id is not None else existing.get("parent_conv_id", "")
+        next_thread_kind = (thread_kind.strip() or existing.get("thread_kind", "main")) if thread_kind is not None else existing.get("thread_kind", "main")
+        next_started_by = started_by_bot.strip() if started_by_bot is not None else existing.get("started_by_bot", "")
+        next_archived = (1 if archived else 0) if archived is not None else (1 if existing.get("archived") else 0)
         with self.connect() as conn:
             conn.execute(
                 """
                 UPDATE conversations
                 SET title = ?, persona = ?, avatar = ?, role_desc = ?,
                     bot_status = ?, session_id = ?, project_id = ?, model_override = ?,
-                    member_ids = ?, group_mode = ?, updated_at = ?
+                    member_ids = ?, group_mode = ?, visibility = ?, channel = ?,
+                    parent_conv_id = ?, thread_kind = ?, started_by_bot = ?, archived = ?,
+                    updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -835,10 +1165,101 @@ class Database:
                     model_override.strip() if model_override is not None else existing["model_override"],
                     json.dumps(next_members, ensure_ascii=False),
                     next_mode,
+                    next_vis,
+                    next_channel,
+                    next_parent,
+                    next_thread_kind,
+                    next_started_by,
+                    next_archived,
                     now,
                     conv_id,
                 ),
             )
+        return self.get_conversation(conv_id)
+
+    # --- Side Threads (OpenBot Side Threads / Teammate Threads) ---
+
+    def create_side_thread(
+        self,
+        parent_conv_id: str,
+        title: str,
+        thread_kind: str = "side_thread",
+        started_by_bot: str = "",
+        visibility: str = "private",
+        channel: str = "",
+        project_id: str | None = None,
+        persona: str = "grok",
+        avatar: str = "🧵",
+        role_desc: str = "",
+    ) -> dict[str, Any]:
+        parent = self.get_conversation(parent_conv_id)
+        eff_project = (
+            project_id
+            if project_id is not None
+            else (parent.get("project_id", "general") if parent else "general")
+        )
+        eff_channel = (
+            channel.strip()
+            if channel and channel.strip()
+            else (parent.get("channel", "app") if parent else "app")
+        )
+        clean_tk = (
+            thread_kind
+            if thread_kind in ("side_thread", "teammate_thread", "main", "group")
+            else "side_thread"
+        )
+        return self.create_conversation(
+            title=title or "子线程",
+            persona=persona,
+            kind="worker",
+            avatar=avatar,
+            role_desc=role_desc or "分支讨论线程",
+            session_id="",
+            project_id=eff_project,
+            visibility=visibility,
+            channel=eff_channel,
+            parent_conv_id=parent_conv_id,
+            thread_kind=clean_tk,
+            started_by_bot=started_by_bot,
+            archived=False,
+        )
+
+    def list_side_threads(
+        self,
+        parent_conv_id: str,
+        include_archived: bool = False,
+    ) -> list[dict[str, Any]]:
+        arch_sql = "" if include_archived else "AND COALESCE(c.archived, 0) = 0"
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT c.*,
+                       (SELECT m.content FROM messages m
+                        WHERE m.conversation_id = c.id
+                        ORDER BY m.created_at DESC LIMIT 1) AS last_message
+                FROM conversations c
+                WHERE c.parent_conv_id = ? {arch_sql}
+                ORDER BY c.updated_at DESC
+                """,
+                ((parent_conv_id or "").strip(),),
+            ).fetchall()
+            return [self._deserialize_conversation(r) for r in rows]
+
+    def archive_side_thread(
+        self, conv_id: str, archived: bool = True
+    ) -> dict[str, Any] | None:
+        now = _utc_now()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE conversations
+                SET archived = ?, updated_at = ?
+                WHERE id = ? AND kind != 'master'
+                """,
+                (1 if archived else 0, now, conv_id),
+            )
+            if cur.rowcount == 0:
+                return None
         return self.get_conversation(conv_id)
 
     def delete_conversation(self, conv_id: str) -> bool:
@@ -1048,6 +1469,11 @@ class Database:
         d["author_bot"] = str(d.get("author_bot") or "Yuki")
         d["access_count"] = int(d.get("access_count") or 0)
         d["last_accessed_at"] = str(d.get("last_accessed_at") or "")
+        d["visibility"] = str(d.get("visibility") or "private")
+        d["sensitivity"] = str(d.get("sensitivity") or "normal")
+        d["source_conv_id"] = str(d.get("source_conv_id") or "")
+        d["version"] = int(d.get("version") or 1)
+        d["observed_at"] = str(d.get("observed_at") or "")
         return d
 
     def _sync_memory_fts(self, conn: sqlite3.Connection, mem: dict[str, Any]) -> None:
@@ -1081,6 +1507,10 @@ class Database:
         memory_key: str = "",
         scope: str = "global",
         author_bot: str = "Yuki",
+        visibility: str | None = None,
+        sensitivity: str | None = None,
+        source_conv_id: str | None = None,
+        observed_at: str = "",
     ) -> dict[str, Any]:
         clean = content.strip()
         clean_title = title.strip() or clean[:28]
@@ -1088,42 +1518,63 @@ class Database:
         clean_key = _normalize_memory_key(memory_key)
         clean_scope = (scope or "global").strip() or "global"
         clean_author = (author_bot or "Yuki").strip() or "Yuki"
+        clean_obs = (observed_at or "").strip()
         imp = max(1, min(5, int(importance)))
         pin_int = 1 if pinned else 0
         now = _utc_now()
-        with self.connect() as conn:
+        with self._immediate_tx() as conn:
             existing = None
-            # 1. Mem0-style key-based upsert: overwrite stale value for the same memory_key
+            # 1. Mem0-style key-based upsert strictly within the SAME scope (never overwrite across scopes!)
             if clean_key:
                 existing = conn.execute(
                     "SELECT * FROM memories WHERE memory_key = ? AND scope = ? LIMIT 1",
                     (clean_key, clean_scope),
                 ).fetchone()
-                if not existing:
-                    existing = conn.execute(
-                        "SELECT * FROM memories WHERE memory_key = ? LIMIT 1",
-                        (clean_key,),
-                    ).fetchone()
             # 2. Same normalized title + category + scope upsert (prevents duplicate facts with tweaked wording)
             if not existing and len(clean_title) >= 4:
                 existing = conn.execute(
                     "SELECT * FROM memories WHERE LOWER(title) = LOWER(?) AND category = ? AND scope = ? LIMIT 1",
                     (clean_title, category, clean_scope),
                 ).fetchone()
-            # 3. Exact content dedup
+            # 3. Exact content dedup strictly within the SAME scope
             if not existing:
                 existing = conn.execute(
-                    "SELECT * FROM memories WHERE content = ? LIMIT 1", (clean,)
+                    "SELECT * FROM memories WHERE content = ? AND scope = ? LIMIT 1",
+                    (clean, clean_scope),
                 ).fetchone()
 
             if existing:
+                existing_obs = str(existing["observed_at"] or "")
+                # Monotonic observed_at guard: reject stale fact overwrite
+                if clean_obs and existing_obs and _is_earlier_observed_at(clean_obs, existing_obs):
+                    return self._deserialize_memory(existing)
+
                 merged_key = clean_key or (existing["memory_key"] or "")
                 merged_pin = 1 if (pin_int or existing["pinned"]) else 0
+                next_vis = (
+                    _normalize_visibility(visibility, "private")
+                    if visibility is not None
+                    else str(existing["visibility"] or "private")
+                )
+                next_sens = (
+                    _normalize_sensitivity(sensitivity, "normal")
+                    if sensitivity is not None
+                    else str(existing["sensitivity"] or "normal")
+                )
+                next_src_conv = (
+                    (source_conv_id or "").strip()
+                    if source_conv_id is not None
+                    else str(existing["source_conv_id"] or "")
+                )
+                next_obs = clean_obs or existing_obs
+                next_version = int(existing["version"] or 1) + 1
                 conn.execute(
                     """
                     UPDATE memories
                     SET memory_key = ?, scope = ?, author_bot = ?, title = ?, content = ?,
-                        category = ?, tags = ?, importance = ?, pinned = ?, source = ?, updated_at = ?
+                        category = ?, tags = ?, importance = ?, pinned = ?, source = ?,
+                        visibility = ?, sensitivity = ?, source_conv_id = ?,
+                        version = ?, observed_at = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -1137,6 +1588,11 @@ class Database:
                         max(imp, int(existing["importance"] or 3)),
                         merged_pin,
                         source,
+                        next_vis,
+                        next_sens,
+                        next_src_conv,
+                        next_version,
+                        next_obs,
                         now,
                         existing["id"],
                     ),
@@ -1149,11 +1605,16 @@ class Database:
                 return mem
 
             mid = uuid.uuid4().hex
+            ins_vis = _normalize_visibility(visibility, "private")
+            ins_sens = _normalize_sensitivity(sensitivity, "normal")
+            ins_src_conv = (source_conv_id or "").strip()
             conn.execute(
                 """
                 INSERT INTO memories
-                (id, memory_key, scope, author_bot, title, category, content, tags, importance, pinned, source, access_count, last_accessed_at, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?)
+                (id, memory_key, scope, author_bot, title, category, content, tags, importance, pinned, source,
+                 access_count, last_accessed_at, visibility, sensitivity, source_conv_id, version, observed_at,
+                 created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?, 1, ?, ?, ?)
                 """,
                 (
                     mid,
@@ -1167,6 +1628,10 @@ class Database:
                     imp,
                     pin_int,
                     source,
+                    ins_vis,
+                    ins_sens,
+                    ins_src_conv,
+                    clean_obs,
                     now,
                     now,
                 ),
@@ -1188,12 +1653,20 @@ class Database:
         memory_key: str | None = None,
         scope: str | None = None,
         author_bot: str | None = None,
+        visibility: str | None = None,
+        sensitivity: str | None = None,
+        source_conv_id: str | None = None,
+        observed_at: str | None = None,
     ) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self._immediate_tx() as conn:
             row = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
             if not row:
                 return None
             cur = self._deserialize_memory(row)
+            clean_obs = (observed_at or "").strip() if observed_at is not None else ""
+            if clean_obs and cur["observed_at"] and _is_earlier_observed_at(clean_obs, cur["observed_at"]):
+                return cur
+
             now = _utc_now()
             new_title = title.strip() if title is not None else cur["title"]
             new_content = content.strip() if content is not None else cur["content"]
@@ -1204,11 +1677,18 @@ class Database:
             new_key = _normalize_memory_key(memory_key) if memory_key is not None else cur["memory_key"]
             new_scope = (scope.strip() or "global") if scope is not None else cur["scope"]
             new_author = (author_bot.strip() or cur["author_bot"]) if author_bot is not None else cur["author_bot"]
+            new_vis = _normalize_visibility(visibility, cur["visibility"]) if visibility is not None else cur["visibility"]
+            new_sens = _normalize_sensitivity(sensitivity, cur["sensitivity"]) if sensitivity is not None else cur["sensitivity"]
+            new_src_conv = source_conv_id.strip() if source_conv_id is not None else cur["source_conv_id"]
+            new_obs = clean_obs or cur["observed_at"]
+            next_version = int(cur.get("version") or 1) + 1
             conn.execute(
                 """
                 UPDATE memories
                 SET memory_key = ?, scope = ?, author_bot = ?, title = ?, content = ?,
-                    category = ?, tags = ?, importance = ?, pinned = ?, updated_at = ?
+                    category = ?, tags = ?, importance = ?, pinned = ?,
+                    visibility = ?, sensitivity = ?, source_conv_id = ?,
+                    version = ?, observed_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -1221,6 +1701,11 @@ class Database:
                     json.dumps(new_tags, ensure_ascii=False),
                     new_imp,
                     new_pin,
+                    new_vis,
+                    new_sens,
+                    new_src_conv,
+                    next_version,
+                    new_obs,
                     now,
                     memory_id,
                 ),
@@ -1236,6 +1721,8 @@ class Database:
         category: str | None = None,
         query: str | None = None,
         scope: str | None = None,
+        allowed_visibilities: list[str] | tuple[str, ...] | set[str] | None = None,
+        exclude_sensitive: bool = False,
     ) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
@@ -1247,6 +1734,13 @@ class Database:
             items = [m for m in items if m["category"] == category]
         if scope and scope != "all":
             items = [m for m in items if m["scope"] == scope]
+        if allowed_visibilities is not None:
+            vis_set = {str(v).strip().lower() for v in allowed_visibilities if str(v).strip()}
+            if not vis_set:
+                return []
+            items = [m for m in items if m.get("visibility", "private").lower() in vis_set]
+        if exclude_sensitive:
+            items = [m for m in items if m.get("sensitivity", "normal").lower() != "sensitive"]
         if query and query.strip():
             q = query.strip().lower()
             q_toks = _extract_search_tokens(q)
@@ -1258,17 +1752,34 @@ class Database:
             items = [m for m in items if _matches(m)]
         return items
 
-    def get_core_memories(self, limit: int = 8) -> list[dict[str, Any]]:
+    def get_core_memories(
+        self,
+        limit: int = 8,
+        allowed_visibilities: list[str] | tuple[str, ...] | set[str] | None = None,
+        exclude_sensitive: bool = False,
+    ) -> list[dict[str, Any]]:
         """Deterministic pinned global core memories (ordered by created_at ASC so static prefix stays cache-stable)."""
+        conditions = ["pinned = 1", "scope = 'global'"]
+        params: list[Any] = []
+        if allowed_visibilities is not None:
+            vis_list = [str(v).strip().lower() for v in allowed_visibilities if str(v).strip()]
+            if not vis_list:
+                return []
+            placeholders = ",".join("?" for _ in vis_list)
+            conditions.append(f"LOWER(COALESCE(visibility, 'private')) IN ({placeholders})")
+            params.extend(vis_list)
+        if exclude_sensitive:
+            conditions.append("LOWER(COALESCE(sensitivity, 'normal')) != 'sensitive'")
+        params.append(limit)
         with self.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM memories
-                WHERE pinned = 1 AND scope = 'global'
+                WHERE {' AND '.join(conditions)}
                 ORDER BY created_at ASC
                 LIMIT ?
                 """,
-                (limit,),
+                params,
             ).fetchall()
             return [self._deserialize_memory(r) for r in rows]
 
@@ -1279,9 +1790,15 @@ class Database:
         scope_project: str | None = None,
         bot_session: str | None = None,
         include_pinned: bool = True,
+        allowed_visibilities: list[str] | tuple[str, ...] | set[str] | None = None,
+        exclude_sensitive: bool = False,
     ) -> list[dict[str, Any]]:
         """Hybrid CJK-Bigram + English + SQLite FTS5 BM25 + recency/importance/scope memory recall."""
-        all_rows = self.list_memories(limit=400)
+        all_rows = self.list_memories(
+            limit=400,
+            allowed_visibilities=allowed_visibilities,
+            exclude_sensitive=exclude_sensitive,
+        )
         if not all_rows:
             return []
 
@@ -1430,26 +1947,45 @@ class Database:
         session_id: str = "",
         conversation_id: str = "",
         kind: str = "chat",
+        visibility: str = "private",
+        sensitivity: str = "normal",
+        source_conv_id: str = "",
+        observed_at: str = "",
     ) -> dict[str, Any]:
         clean = re.sub(r"\s+", " ", (summary or "").strip())[:320]
         if not clean:
             return {}
         eid = uuid.uuid4().hex
         now = _utc_now()
+        clean_bot = (bot_name or "Yuki").strip() or "Yuki"
+        clean_sid = (session_id or "").strip()
+        clean_cid = (conversation_id or "").strip()
+        clean_pid = (project_id or "general").strip() or "general"
+        clean_kind = (kind or "chat").strip() or "chat"
+        clean_vis = _normalize_visibility(visibility, "private")
+        clean_sens = _normalize_sensitivity(sensitivity, "normal")
+        clean_src_conv = (source_conv_id or clean_cid).strip()
+        clean_obs = (observed_at or "").strip()
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO team_events (id, bot_name, session_id, conversation_id, project_id, kind, summary, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO team_events
+                (id, bot_name, session_id, conversation_id, project_id, kind, summary,
+                 visibility, sensitivity, source_conv_id, observed_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     eid,
-                    (bot_name or "Yuki").strip() or "Yuki",
-                    (session_id or "").strip(),
-                    (conversation_id or "").strip(),
-                    (project_id or "general").strip() or "general",
-                    (kind or "chat").strip() or "chat",
+                    clean_bot,
+                    clean_sid,
+                    clean_cid,
+                    clean_pid,
+                    clean_kind,
                     clean,
+                    clean_vis,
+                    clean_sens,
+                    clean_src_conv,
+                    clean_obs,
                     now,
                 ),
             )
@@ -1463,12 +1999,16 @@ class Database:
             )
         return {
             "id": eid,
-            "bot_name": (bot_name or "Yuki").strip() or "Yuki",
-            "session_id": (session_id or "").strip(),
-            "conversation_id": (conversation_id or "").strip(),
-            "project_id": (project_id or "general").strip() or "general",
-            "kind": (kind or "chat").strip() or "chat",
+            "bot_name": clean_bot,
+            "session_id": clean_sid,
+            "conversation_id": clean_cid,
+            "project_id": clean_pid,
+            "kind": clean_kind,
             "summary": clean,
+            "visibility": clean_vis,
+            "sensitivity": clean_sens,
+            "source_conv_id": clean_src_conv,
+            "observed_at": clean_obs,
             "created_at": now,
         }
 
@@ -1476,25 +2016,54 @@ class Database:
         self,
         limit: int = 12,
         project_id: str | None = None,
+        allowed_visibilities: list[str] | tuple[str, ...] | set[str] | None = None,
+        include_private: bool = False,
+        include_general: bool = False,
+        exclude_sensitive: bool = False,
     ) -> list[dict[str, Any]]:
+        conditions: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            clean_pid = project_id.strip()
+            if clean_pid and clean_pid != "general":
+                if include_general:
+                    conditions.append("(project_id = ? OR project_id = 'general')")
+                    params.append(clean_pid)
+                else:
+                    conditions.append("project_id = ?")
+                    params.append(clean_pid)
+            elif clean_pid == "general":
+                conditions.append("project_id = 'general'")
+
+        if allowed_visibilities is not None:
+            vis_list = [str(v).strip().lower() for v in allowed_visibilities if str(v).strip()]
+            if not vis_list:
+                return []
+            placeholders = ",".join("?" for _ in vis_list)
+            conditions.append(f"LOWER(COALESCE(visibility, 'private')) IN ({placeholders})")
+            params.extend(vis_list)
+        elif not include_private:
+            conditions.append("LOWER(COALESCE(visibility, 'private')) != 'private'")
+
+        if exclude_sensitive:
+            conditions.append("LOWER(COALESCE(sensitivity, 'normal')) != 'sensitive'")
+
+        where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        params.append(limit)
         with self.connect() as conn:
-            if project_id and project_id != "general":
-                # Combine project-specific events + recent global/master events so bots have full awareness
-                rows = conn.execute(
-                    """
-                    SELECT * FROM team_events
-                    WHERE project_id = ? OR project_id = 'general' OR bot_name = 'Yuki'
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                    """,
-                    (project_id, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM team_events ORDER BY created_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-            return [dict(r) for r in rows]
+            rows = conn.execute(
+                f"SELECT * FROM team_events {where_sql} ORDER BY created_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["visibility"] = str(d.get("visibility") or "private")
+                d["sensitivity"] = str(d.get("sensitivity") or "normal")
+                d["source_conv_id"] = str(d.get("source_conv_id") or "")
+                d["observed_at"] = str(d.get("observed_at") or "")
+                out.append(d)
+            return out
 
     # --- Reminders ---
 
@@ -1662,6 +2231,26 @@ class Database:
             d["depends_on"] = []
         d["acceptance_criteria"] = d.get("acceptance_criteria") or ""
         d["rework_count"] = int(d.get("rework_count") or 0)
+        d["outcome"] = str(d.get("outcome") or "unknown")
+        d["verification_status"] = str(d.get("verification_status") or "unverified")
+        d["verification_reason"] = str(d.get("verification_reason") or "")
+        d["delivery_status"] = str(d.get("delivery_status") or "pending")
+        d["delivery_error"] = str(d.get("delivery_error") or "")
+        d["failure_reason"] = str(d.get("failure_reason") or "")
+        d["report_path"] = str(d.get("report_path") or "")
+        d["task_version"] = int(d.get("task_version") or 1)
+        d["instruction_version"] = int(d.get("instruction_version") or 1)
+        d["visibility"] = str(d.get("visibility") or "private")
+        d["sensitivity"] = str(d.get("sensitivity") or "normal")
+        d["source_conv_id"] = str(d.get("source_conv_id") or "")
+        d["thread_conv_id"] = str(d.get("thread_conv_id") or "")
+        raw_quota = d.get("auth_quota_json") or "{}"
+        d["auth_quota_json"] = str(raw_quota)
+        try:
+            parsed_q = json.loads(raw_quota)
+            d["auth_quota"] = parsed_q if isinstance(parsed_q, dict) else {}
+        except Exception:
+            d["auth_quota"] = {}
         return d
 
     def create_subagent_task(
@@ -1675,17 +2264,40 @@ class Database:
         depends_on: list[str] | None = None,
         status: str = "running",
         progress_text: str = "已派发给后台子智能体…",
+        outcome: str = "unknown",
+        verification_status: str = "unverified",
+        verification_reason: str = "",
+        delivery_status: str = "pending",
+        delivery_error: str = "",
+        failure_reason: str = "",
+        report_path: str = "",
+        task_version: int = 1,
+        instruction_version: int = 1,
+        visibility: str = "private",
+        sensitivity: str = "normal",
+        source_conv_id: str = "",
+        thread_conv_id: str = "",
+        auth_quota_json: str | dict[str, Any] = "{}",
     ) -> dict[str, Any]:
         tid = uuid.uuid4().hex
         now = _utc_now()
         deps = [str(x).strip() for x in (depends_on or []) if str(x).strip()]
+        quota_str = (
+            json.dumps(auth_quota_json, ensure_ascii=False)
+            if isinstance(auth_quota_json, dict)
+            else str(auth_quota_json or "{}")
+        )
         with self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO subagent_tasks
                 (id, conversation_id, session_id, project_id, title, goal, status, progress_text, result, image_url,
-                 steps_json, acceptance_criteria, depends_on_json, rework_count, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '[]', ?, ?, 0, ?, ?)
+                 steps_json, acceptance_criteria, depends_on_json, rework_count,
+                 outcome, verification_status, verification_reason, delivery_status, delivery_error,
+                 failure_reason, report_path, task_version, instruction_version,
+                 visibility, sensitivity, source_conv_id, thread_conv_id, auth_quota_json,
+                 created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '[]', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     tid,
@@ -1698,6 +2310,20 @@ class Database:
                     progress_text,
                     (acceptance_criteria or "").strip(),
                     json.dumps(deps, ensure_ascii=False),
+                    (outcome or "unknown").strip() or "unknown",
+                    (verification_status or "unverified").strip() or "unverified",
+                    (verification_reason or "").strip(),
+                    (delivery_status or "pending").strip() or "pending",
+                    (delivery_error or "").strip(),
+                    (failure_reason or "").strip(),
+                    (report_path or "").strip(),
+                    max(1, int(task_version)),
+                    max(1, int(instruction_version)),
+                    _normalize_visibility(visibility, "private"),
+                    _normalize_sensitivity(sensitivity, "normal"),
+                    (source_conv_id or "").strip(),
+                    (thread_conv_id or "").strip(),
+                    quota_str,
                     now,
                     now,
                 ),
@@ -1721,24 +2347,65 @@ class Database:
         steps: list[str] | None = None,
         rework_count: int | None = None,
         goal: str | None = None,
+        outcome: str | None = None,
+        verification_status: str | None = None,
+        verification_reason: str | None = None,
+        delivery_status: str | None = None,
+        delivery_error: str | None = None,
+        failure_reason: str | None = None,
+        report_path: str | None = None,
+        instruction_version: int | None = None,
+        visibility: str | None = None,
+        sensitivity: str | None = None,
+        source_conv_id: str | None = None,
+        thread_conv_id: str | None = None,
+        auth_quota_json: str | dict[str, Any] | None = None,
+        bump_version: bool = False,
     ) -> dict[str, Any] | None:
-        existing = self.get_subagent_task(task_id)
-        if not existing:
-            return None
-        now = _utc_now()
-        new_status = status if status is not None else existing["status"]
-        new_progress = progress_text if progress_text is not None else existing["progress_text"]
-        new_result = result if result is not None else existing["result"]
-        new_img = image_url if image_url is not None else existing["image_url"]
-        new_steps = steps if steps is not None else existing.get("steps", [])
-        new_rework = rework_count if rework_count is not None else int(existing.get("rework_count", 0))
-        new_goal = goal if goal is not None else existing["goal"]
-        with self.connect() as conn:
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM subagent_tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if not row:
+                return None
+            existing = self._deserialize_task(row)
+            now = _utc_now()
+            new_status = status if status is not None else existing["status"]
+            new_progress = progress_text if progress_text is not None else existing["progress_text"]
+            new_result = result if result is not None else existing["result"]
+            new_img = image_url if image_url is not None else existing["image_url"]
+            new_steps = steps if steps is not None else existing.get("steps", [])
+            new_rework = rework_count if rework_count is not None else int(existing.get("rework_count", 0))
+            new_goal = goal if goal is not None else existing["goal"]
+            new_outcome = outcome if outcome is not None else existing["outcome"]
+            new_vstatus = verification_status if verification_status is not None else existing["verification_status"]
+            new_vreason = verification_reason if verification_reason is not None else existing["verification_reason"]
+            new_dstatus = delivery_status if delivery_status is not None else existing["delivery_status"]
+            new_derr = delivery_error if delivery_error is not None else existing["delivery_error"]
+            new_freason = failure_reason if failure_reason is not None else existing["failure_reason"]
+            new_report = report_path if report_path is not None else existing["report_path"]
+            new_iver = int(instruction_version) if instruction_version is not None else int(existing["instruction_version"])
+            new_vis = _normalize_visibility(visibility, existing["visibility"]) if visibility is not None else existing["visibility"]
+            new_sens = _normalize_sensitivity(sensitivity, existing["sensitivity"]) if sensitivity is not None else existing["sensitivity"]
+            new_src_conv = source_conv_id.strip() if source_conv_id is not None else existing["source_conv_id"]
+            new_thread_conv = thread_conv_id.strip() if thread_conv_id is not None else existing["thread_conv_id"]
+            if auth_quota_json is None:
+                new_quota = existing["auth_quota_json"]
+            elif isinstance(auth_quota_json, dict):
+                new_quota = json.dumps(auth_quota_json, ensure_ascii=False)
+            else:
+                new_quota = str(auth_quota_json)
+            new_tver = int(existing["task_version"]) + (1 if bump_version else 0)
             conn.execute(
                 """
                 UPDATE subagent_tasks
                 SET status = ?, progress_text = ?, result = ?, image_url = ?,
-                    steps_json = ?, rework_count = ?, goal = ?, updated_at = ?
+                    steps_json = ?, rework_count = ?, goal = ?,
+                    outcome = ?, verification_status = ?, verification_reason = ?,
+                    delivery_status = ?, delivery_error = ?, failure_reason = ?,
+                    report_path = ?, task_version = ?, instruction_version = ?,
+                    visibility = ?, sensitivity = ?, source_conv_id = ?,
+                    thread_conv_id = ?, auth_quota_json = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -1749,11 +2416,215 @@ class Database:
                     json.dumps(new_steps, ensure_ascii=False),
                     new_rework,
                     new_goal,
+                    new_outcome,
+                    new_vstatus,
+                    new_vreason,
+                    new_dstatus,
+                    new_derr,
+                    new_freason,
+                    new_report,
+                    new_tver,
+                    new_iver,
+                    new_vis,
+                    new_sens,
+                    new_src_conv,
+                    new_thread_conv,
+                    new_quota,
                     now,
                     task_id,
                 ),
             )
-        return self.get_subagent_task(task_id)
+            updated = conn.execute(
+                "SELECT * FROM subagent_tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            return self._deserialize_task(updated) if updated else None
+
+    def complete_task_execution_tx(
+        self,
+        task_id: str,
+        *,
+        expected_version: int | None = None,
+        status: str,
+        outcome: str,
+        verification_status: str,
+        verification_reason: str = "",
+        delivery_status: str = "pending",
+        result_summary: str = "",
+        report_path: str = "",
+        failure_reason: str = "",
+        session_id: str = "",
+        session_status: str = "idle",
+        bot_name: str = "",
+        bot_status: str = "idle",
+        progress_text: str | None = None,
+        steps: list[str] | None = None,
+        image_url: str | None = None,
+        bot_conv_id: str = "",
+    ) -> tuple[bool, int]:
+        """Atomically finalize task execution, session status, and bot status in one SQLite transaction."""
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM subagent_tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if not row:
+                return False, 0
+            cur_version = int(row["task_version"] or 1)
+            if expected_version is not None and cur_version != expected_version:
+                return False, cur_version
+
+            new_version = cur_version + 1
+            next_result = result_summary if result_summary != "" else (row["result"] or "")
+            next_report = report_path if report_path != "" else (row["report_path"] or "")
+            next_progress = progress_text if progress_text is not None else (row["progress_text"] or "")
+            next_steps = (
+                json.dumps(steps, ensure_ascii=False)
+                if steps is not None
+                else (row["steps_json"] or "[]")
+            )
+            next_img = image_url if image_url is not None else row["image_url"]
+
+            if expected_version is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE subagent_tasks
+                    SET status = ?, outcome = ?, verification_status = ?, verification_reason = ?,
+                        delivery_status = ?, result = ?, report_path = ?, failure_reason = ?,
+                        progress_text = ?, steps_json = ?, image_url = ?,
+                        task_version = ?, updated_at = ?
+                    WHERE id = ? AND task_version = ?
+                    """,
+                    (
+                        status,
+                        outcome,
+                        verification_status,
+                        verification_reason,
+                        delivery_status,
+                        next_result,
+                        next_report,
+                        failure_reason,
+                        next_progress,
+                        next_steps,
+                        next_img,
+                        new_version,
+                        now,
+                        task_id,
+                        expected_version,
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE subagent_tasks
+                    SET status = ?, outcome = ?, verification_status = ?, verification_reason = ?,
+                        delivery_status = ?, result = ?, report_path = ?, failure_reason = ?,
+                        progress_text = ?, steps_json = ?, image_url = ?,
+                        task_version = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        status,
+                        outcome,
+                        verification_status,
+                        verification_reason,
+                        delivery_status,
+                        next_result,
+                        next_report,
+                        failure_reason,
+                        next_progress,
+                        next_steps,
+                        next_img,
+                        new_version,
+                        now,
+                        task_id,
+                    ),
+                )
+            if cur.rowcount == 0:
+                return False, cur_version
+
+            eff_sid = (session_id or row["session_id"] or "").strip()
+            if eff_sid:
+                conn.execute(
+                    """
+                    UPDATE subagent_sessions
+                    SET status = ?, last_task_id = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (session_status, task_id, now, eff_sid),
+                )
+
+            # Update bot status on conversations (mygrok's bot roster table)
+            updated_bot = 0
+            if bot_conv_id and bot_conv_id.strip():
+                bc = conn.execute(
+                    "UPDATE conversations SET bot_status = ?, updated_at = ? WHERE id = ?",
+                    (bot_status, now, bot_conv_id.strip()),
+                )
+                updated_bot = bc.rowcount
+            if updated_bot == 0 and eff_sid:
+                bc = conn.execute(
+                    "UPDATE conversations SET bot_status = ?, updated_at = ? WHERE session_id = ?",
+                    (bot_status, now, eff_sid),
+                )
+                updated_bot = bc.rowcount
+            if updated_bot == 0 and bot_name and bot_name.strip():
+                conn.execute(
+                    """
+                    UPDATE conversations
+                    SET bot_status = ?, updated_at = ?
+                    WHERE title = ? AND kind IN ('worker', 'master')
+                    """,
+                    (bot_status, now, bot_name.strip()),
+                )
+
+            return True, new_version
+
+    def update_task_delivery_status(
+        self,
+        task_id: str,
+        *,
+        delivery_status: str,
+        delivery_error: str = "",
+        expected_version: int | None = None,
+    ) -> bool:
+        """Independently update report delivery state without touching execution outcome or counters."""
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            if expected_version is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE subagent_tasks
+                    SET delivery_status = ?, delivery_error = ?, updated_at = ?
+                    WHERE id = ? AND task_version = ?
+                    """,
+                    (delivery_status, delivery_error, now, task_id, expected_version),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE subagent_tasks
+                    SET delivery_status = ?, delivery_error = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (delivery_status, delivery_error, now, task_id),
+                )
+            return cur.rowcount > 0
+
+    def claim_queued_subagent_task(self, task_id: str) -> bool:
+        """Atomic CAS: transition a queued DAG task to running exactly once."""
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE subagent_tasks
+                SET status = 'running',
+                    task_version = COALESCE(task_version, 1) + 1,
+                    updated_at = ?
+                WHERE id = ? AND status = 'queued'
+                """,
+                (now, task_id),
+            )
+            return cur.rowcount > 0
 
     def list_subagent_tasks(self, limit: int = 50) -> list[dict[str, Any]]:
         with self.connect() as conn:
@@ -1779,8 +2650,20 @@ class Database:
                 "SELECT * FROM project_blackboards WHERE project_id = ?", (pid,)
             ).fetchone()
             if row:
-                return dict(row)
-        return {"project_id": pid, "content": "", "updated_by": "", "updated_at": ""}
+                d = dict(row)
+                d["visibility"] = str(d.get("visibility") or "team")
+                d["version"] = int(d.get("version") or 1)
+                d["observed_at"] = str(d.get("observed_at") or "")
+                return d
+        return {
+            "project_id": pid,
+            "content": "",
+            "updated_by": "",
+            "visibility": "team",
+            "version": 0,
+            "observed_at": "",
+            "updated_at": "",
+        }
 
     def update_blackboard(
         self,
@@ -1788,35 +2671,100 @@ class Database:
         content: str,
         updated_by: str = "yuki",
         mode: str = "append",
+        visibility: str | None = None,
+        expected_version: int | None = None,
+        observed_at: str = "",
     ) -> dict[str, Any]:
         pid = (project_id or "general").strip().lower() or "general"
         now = _utc_now()
         clean = (content or "").strip()
-        existing = self.get_blackboard(pid)
-        if mode == "replace" or not existing.get("content"):
-            final_text = clean[:12000]
-        else:
-            final_text = f"{existing['content'].rstrip()}\n\n{clean}"[-12000:]
-        with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO project_blackboards (project_id, content, updated_by, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(project_id) DO UPDATE SET
-                    content = excluded.content,
-                    updated_by = excluded.updated_by,
-                    updated_at = excluded.updated_at
-                """,
-                (pid, final_text, updated_by[:40], now),
-            )
-        return self.get_blackboard(pid)
+        clean_obs = (observed_at or "").strip()
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM project_blackboards WHERE project_id = ?", (pid,)
+            ).fetchone()
+            if row:
+                cur_ver = int(row["version"] or 1)
+                cur_content = str(row["content"] or "")
+                cur_vis = str(row["visibility"] or "team")
+                cur_obs = str(row["observed_at"] or "")
+                if expected_version is not None and cur_ver != expected_version:
+                    d = dict(row)
+                    d["visibility"] = cur_vis
+                    d["version"] = cur_ver
+                    d["observed_at"] = cur_obs
+                    d["applied"] = False
+                    d["conflict"] = True
+                    return d
+                if clean_obs and cur_obs and _is_earlier_observed_at(clean_obs, cur_obs):
+                    d = dict(row)
+                    d["visibility"] = cur_vis
+                    d["version"] = cur_ver
+                    d["observed_at"] = cur_obs
+                    d["applied"] = False
+                    d["stale"] = True
+                    return d
+                if mode == "replace" or not cur_content:
+                    final_text = clean[:12000]
+                else:
+                    final_text = f"{cur_content.rstrip()}\n\n{clean}"[-12000:]
+                next_ver = cur_ver + 1
+                next_vis = _normalize_visibility(visibility, cur_vis) if visibility is not None else cur_vis
+                next_obs = clean_obs or cur_obs
+                conn.execute(
+                    """
+                    UPDATE project_blackboards
+                    SET content = ?, updated_by = ?, visibility = ?, version = ?, observed_at = ?, updated_at = ?
+                    WHERE project_id = ?
+                    """,
+                    (final_text, updated_by[:40], next_vis, next_ver, next_obs, now, pid),
+                )
+            else:
+                if expected_version is not None and expected_version != 0:
+                    return {
+                        "project_id": pid,
+                        "content": "",
+                        "updated_by": "",
+                        "visibility": "team",
+                        "version": 0,
+                        "observed_at": "",
+                        "updated_at": "",
+                        "applied": False,
+                        "conflict": True,
+                    }
+                final_text = clean[:12000]
+                next_vis = _normalize_visibility(visibility, "team")
+                conn.execute(
+                    """
+                    INSERT INTO project_blackboards
+                    (project_id, content, updated_by, visibility, version, observed_at, updated_at)
+                    VALUES (?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (pid, final_text, updated_by[:40], next_vis, clean_obs, now),
+                )
+            saved = conn.execute(
+                "SELECT * FROM project_blackboards WHERE project_id = ?", (pid,)
+            ).fetchone()
+            d = dict(saved)
+            d["visibility"] = str(d.get("visibility") or "team")
+            d["version"] = int(d.get("version") or 1)
+            d["observed_at"] = str(d.get("observed_at") or "")
+            d["applied"] = True
+            return d
 
     def list_blackboards(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM project_blackboards ORDER BY updated_at DESC LIMIT 30"
             ).fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["visibility"] = str(d.get("visibility") or "team")
+                d["version"] = int(d.get("version") or 1)
+                d["observed_at"] = str(d.get("observed_at") or "")
+                out.append(d)
+            return out
 
     def set_conversation_codex_thread(self, conv_id: str, thread_id: str) -> None:
         with self.connect() as conn:
@@ -1838,18 +2786,25 @@ class Database:
             return cur.rowcount > 0
 
     def fail_orphaned_running_tasks(self) -> int:
+        """Restart recovery: mark orphaned running tasks and orphaned/cascading queued DAG tasks as failed.
+        NEVER resets action_grants."""
         now = _utc_now()
-        with self.connect() as conn:
+        with self._immediate_tx() as conn:
             cur = conn.execute(
                 """
                 UPDATE subagent_tasks
                 SET status = 'failed',
+                    outcome = 'unknown',
+                    failure_reason = 'orphaned_on_restart',
                     progress_text = '服务重启已中止',
+                    task_version = COALESCE(task_version, 1) + 1,
                     updated_at = ?
                 WHERE status = 'running'
                 """,
                 (now,),
             )
+            failed_count = cur.rowcount
+
             conn.execute(
                 """
                 UPDATE subagent_sessions
@@ -1866,7 +2821,770 @@ class Database:
                 """,
                 (now,),
             )
+
+            # Cascade-fail queued DAG tasks whose upstream failed, was cancelled, or is missing
+            status_map = {
+                str(r["id"]): str(r["status"])
+                for r in conn.execute("SELECT id, status FROM subagent_tasks").fetchall()
+            }
+            changed = True
+            while changed:
+                changed = False
+                queued_rows = conn.execute(
+                    "SELECT id, depends_on_json FROM subagent_tasks WHERE status = 'queued'"
+                ).fetchall()
+                for qr in queued_rows:
+                    qid = str(qr["id"])
+                    try:
+                        deps = json.loads(qr["depends_on_json"] or "[]")
+                        if not isinstance(deps, list):
+                            deps = []
+                    except Exception:
+                        deps = []
+                    if not deps:
+                        continue
+                    broken = any(
+                        (str(dep) not in status_map)
+                        or (status_map[str(dep)] in ("failed", "cancelled"))
+                        for dep in deps
+                    )
+                    if broken:
+                        uc = conn.execute(
+                            """
+                            UPDATE subagent_tasks
+                            SET status = 'failed',
+                                outcome = 'blocked',
+                                failure_reason = 'upstream_failed_or_missing',
+                                progress_text = '前置依赖失败或缺失，已中止',
+                                task_version = COALESCE(task_version, 1) + 1,
+                                updated_at = ?
+                            WHERE id = ? AND status = 'queued'
+                            """,
+                            (now, qid),
+                        )
+                        if uc.rowcount > 0:
+                            status_map[qid] = "failed"
+                            failed_count += uc.rowcount
+                            changed = True
+
+            return failed_count
+
+    # --- Action Receipts (Idempotency & External Side-Effect Ledger) ---
+
+    def get_action_receipt(self, action_key: str) -> dict[str, Any] | None:
+        key = (action_key or "").strip()
+        if not key:
+            return None
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM action_receipts WHERE action_key = ?", (key,)
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["instruction_version"] = int(d.get("instruction_version") or 1)
+            return d
+
+    def upsert_action_receipt(
+        self,
+        action_key: str,
+        tool_name: str,
+        status: str = "pending",
+        task_id: str = "",
+        session_id: str = "",
+        conversation_id: str = "",
+        actor: str = "",
+        risk_level: str = "normal",
+        args_hash: str = "",
+        instruction_version: int = 1,
+        result_summary: str = "",
+        external_receipt: str = "",
+        receipt_id: str | None = None,
+    ) -> dict[str, Any]:
+        key = (action_key or "").strip()
+        if not key:
+            raise ValueError("action_key must be non-empty")
+        rid = (receipt_id or uuid.uuid4().hex).strip()
+        now = _utc_now()
+        clean_tool = (tool_name or "").strip()
+        clean_status = (status or "pending").strip() or "pending"
+        with self._immediate_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO action_receipts
+                (id, action_key, task_id, session_id, conversation_id, actor, tool_name,
+                 risk_level, args_hash, instruction_version, status, result_summary,
+                 external_receipt, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(action_key) DO UPDATE SET
+                    task_id = CASE WHEN excluded.task_id != '' THEN excluded.task_id ELSE action_receipts.task_id END,
+                    session_id = CASE WHEN excluded.session_id != '' THEN excluded.session_id ELSE action_receipts.session_id END,
+                    conversation_id = CASE WHEN excluded.conversation_id != '' THEN excluded.conversation_id ELSE action_receipts.conversation_id END,
+                    actor = CASE WHEN excluded.actor != '' THEN excluded.actor ELSE action_receipts.actor END,
+                    tool_name = CASE WHEN excluded.tool_name != '' THEN excluded.tool_name ELSE action_receipts.tool_name END,
+                    risk_level = CASE WHEN excluded.risk_level != '' THEN excluded.risk_level ELSE action_receipts.risk_level END,
+                    args_hash = CASE WHEN excluded.args_hash != '' THEN excluded.args_hash ELSE action_receipts.args_hash END,
+                    instruction_version = excluded.instruction_version,
+                    status = excluded.status,
+                    result_summary = CASE WHEN excluded.result_summary != '' THEN excluded.result_summary ELSE action_receipts.result_summary END,
+                    external_receipt = CASE WHEN excluded.external_receipt != '' THEN excluded.external_receipt ELSE action_receipts.external_receipt END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    rid,
+                    key,
+                    (task_id or "").strip(),
+                    (session_id or "").strip(),
+                    (conversation_id or "").strip(),
+                    (actor or "").strip(),
+                    clean_tool,
+                    (risk_level or "normal").strip() or "normal",
+                    (args_hash or "").strip(),
+                    max(1, int(instruction_version)),
+                    clean_status,
+                    result_summary or "",
+                    external_receipt or "",
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM action_receipts WHERE action_key = ?", (key,)
+            ).fetchone()
+            d = dict(row)
+            d["instruction_version"] = int(d.get("instruction_version") or 1)
+            return d
+
+    def list_action_receipts(
+        self, task_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if task_id:
+                rows = conn.execute(
+                    "SELECT * FROM action_receipts WHERE task_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (task_id.strip(), limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM action_receipts ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["instruction_version"] = int(d.get("instruction_version") or 1)
+                out.append(d)
+            return out
+
+    # --- Action Grants (Atomic Quota-Bound Authorization) ---
+
+    def create_action_grant(
+        self,
+        grant_key: str,
+        tool_pattern: str,
+        task_id: str = "",
+        scope_type: str = "task",
+        scope_id: str = "",
+        max_calls: int = 1,
+        expires_at: str = "",
+        granted_by: str = "",
+        status: str = "active",
+    ) -> dict[str, Any]:
+        key = (grant_key or "").strip()
+        if not key:
+            raise ValueError("grant_key must be non-empty")
+        gid = uuid.uuid4().hex
+        now = _utc_now()
+        clean_max = max(0, int(max_calls))
+        with self._immediate_tx() as conn:
+            # INSERT OR IGNORE guarantees rework/restart NEVER resets an existing grant's used_calls or status
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO action_grants
+                (id, grant_key, task_id, scope_type, scope_id, tool_pattern,
+                 max_calls, used_calls, status, expires_at, granted_by, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                """,
+                (
+                    gid,
+                    key,
+                    (task_id or "").strip(),
+                    (scope_type or "task").strip() or "task",
+                    (scope_id or "").strip(),
+                    (tool_pattern or "").strip(),
+                    clean_max,
+                    (status or "active").strip() or "active",
+                    (expires_at or "").strip(),
+                    (granted_by or "").strip(),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM action_grants WHERE grant_key = ?", (key,)
+            ).fetchone()
+            d = dict(row)
+            d["max_calls"] = int(d.get("max_calls") or 0)
+            d["used_calls"] = int(d.get("used_calls") or 0)
+            return d
+
+    def get_action_grant(self, grant_key: str) -> dict[str, Any] | None:
+        key = (grant_key or "").strip()
+        if not key:
+            return None
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM action_grants WHERE grant_key = ?", (key,)
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["max_calls"] = int(d.get("max_calls") or 0)
+            d["used_calls"] = int(d.get("used_calls") or 0)
+            return d
+
+    def consume_action_grant(self, grant_key: str, count: int = 1) -> bool:
+        """Atomically deduct quota from an active grant. Rework/restart never resets consumed quota."""
+        key = (grant_key or "").strip()
+        step = int(count)
+        if not key or step <= 0:
+            return False
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT expires_at, status FROM action_grants WHERE grant_key = ?",
+                (key,),
+            ).fetchone()
+            if not row or row["status"] != "active":
+                return False
+            exp_raw = str(row["expires_at"] or "").strip()
+            if exp_raw:
+                exp_dt = _parse_iso_ts(exp_raw)
+                if exp_dt is not None and exp_dt <= now_dt:
+                    conn.execute(
+                        "UPDATE action_grants SET status = 'expired', updated_at = ? WHERE grant_key = ? AND status = 'active'",
+                        (now, key),
+                    )
+                    return False
+            cur = conn.execute(
+                """
+                UPDATE action_grants
+                SET used_calls = used_calls + ?,
+                    status = CASE WHEN used_calls + ? >= max_calls THEN 'exhausted' ELSE status END,
+                    updated_at = ?
+                WHERE grant_key = ?
+                  AND status = 'active'
+                  AND used_calls + ? <= max_calls
+                """,
+                (step, step, now, key, step),
+            )
+            return cur.rowcount > 0
+
+    def revoke_action_grant(self, grant_key: str) -> bool:
+        key = (grant_key or "").strip()
+        if not key:
+            return False
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE action_grants
+                SET status = 'revoked', updated_at = ?
+                WHERE grant_key = ? AND status != 'revoked'
+                """,
+                (now, key),
+            )
+            return cur.rowcount > 0
+
+    # --- Task Instructions (Mid-Flight Versioned Directives) ---
+
+    def add_task_instruction(
+        self,
+        task_id: str,
+        session_id: str,
+        content: str,
+        sender: str = "user",
+        intent: str = "update",
+    ) -> dict[str, Any]:
+        tid = (task_id or "").strip()
+        if not tid:
+            raise ValueError("task_id must be non-empty")
+        iid = uuid.uuid4().hex
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_ver FROM task_instructions WHERE task_id = ?",
+                (tid,),
+            ).fetchone()
+            next_ver = int(row["max_ver"] or 0) + 1
+            conn.execute(
+                """
+                INSERT INTO task_instructions
+                (id, task_id, session_id, version, sender, content, intent, status, created_at, adopted_at, applied_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'received', ?, '', '')
+                """,
+                (
+                    iid,
+                    tid,
+                    (session_id or "").strip(),
+                    next_ver,
+                    (sender or "user").strip() or "user",
+                    (content or "").strip(),
+                    (intent or "update").strip() or "update",
+                    now,
+                ),
+            )
+            saved = conn.execute(
+                "SELECT * FROM task_instructions WHERE id = ?", (iid,)
+            ).fetchone()
+            d = dict(saved)
+            d["version"] = int(d["version"])
+            return d
+
+    def list_task_instructions(
+        self, task_id: str, after_version: int = 0
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM task_instructions
+                WHERE task_id = ? AND version > ?
+                ORDER BY version ASC
+                """,
+                ((task_id or "").strip(), int(after_version)),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["version"] = int(d["version"])
+                out.append(d)
+            return out
+
+    def mark_task_instructions_status(
+        self, task_id: str, up_to_version: int, status: str
+    ) -> int:
+        tid = (task_id or "").strip()
+        st = (status or "").strip()
+        ver = int(up_to_version)
+        if not tid or not st:
+            return 0
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            if st == "adopted":
+                cur = conn.execute(
+                    """
+                    UPDATE task_instructions
+                    SET status = 'adopted',
+                        adopted_at = CASE WHEN adopted_at = '' THEN ? ELSE adopted_at END
+                    WHERE task_id = ? AND version <= ? AND status = 'received'
+                    """,
+                    (now, tid, ver),
+                )
+            elif st == "applied":
+                cur = conn.execute(
+                    """
+                    UPDATE task_instructions
+                    SET status = 'applied',
+                        adopted_at = CASE WHEN adopted_at = '' THEN ? ELSE adopted_at END,
+                        applied_at = CASE WHEN applied_at = '' THEN ? ELSE applied_at END
+                    WHERE task_id = ? AND version <= ? AND status IN ('received', 'adopted')
+                    """,
+                    (now, now, tid, ver),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE task_instructions
+                    SET status = ?
+                    WHERE task_id = ? AND version <= ?
+                    """,
+                    (st, tid, ver),
+                )
             return cur.rowcount
+
+    def get_latest_instruction(
+        self, task_id: str, intent: str | None = None
+    ) -> dict[str, Any] | None:
+        tid = (task_id or "").strip()
+        if not tid:
+            return None
+        with self.connect() as conn:
+            if intent is not None and intent.strip():
+                row = conn.execute(
+                    """
+                    SELECT * FROM task_instructions
+                    WHERE task_id = ? AND intent = ?
+                    ORDER BY version DESC LIMIT 1
+                    """,
+                    (tid, intent.strip()),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT * FROM task_instructions
+                    WHERE task_id = ?
+                    ORDER BY version DESC LIMIT 1
+                    """,
+                    (tid,),
+                ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["version"] = int(d["version"])
+            return d
+
+    # --- PC Bridge Jobs (Durable Execution & Device Ownership Guard) ---
+
+    def upsert_pc_job(
+        self,
+        job_id: str,
+        action: str,
+        device_id: str = "",
+        conn_id: str = "",
+        task_id: str = "",
+        args_json: str | dict[str, Any] = "{}",
+        status: str = "running",
+        result_json: str | dict[str, Any] = "",
+        error: str = "",
+        completed_at: str = "",
+    ) -> dict[str, Any]:
+        jid = (job_id or "").strip()
+        if not jid:
+            raise ValueError("job_id must be non-empty")
+        now = _utc_now()
+        args_str = (
+            json.dumps(args_json, ensure_ascii=False)
+            if isinstance(args_json, (dict, list))
+            else str(args_json or "{}")
+        )
+        res_str = (
+            json.dumps(result_json, ensure_ascii=False)
+            if isinstance(result_json, (dict, list))
+            else str(result_json or "")
+        )
+        clean_status = (status or "running").strip() or "running"
+        is_terminal = clean_status in ("done", "completed", "failed", "cancelled", "timed_out", "disconnected")
+        eff_completed = (completed_at or "").strip() or (now if is_terminal else "")
+        with self._immediate_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO pc_jobs
+                (job_id, device_id, conn_id, task_id, action, args_json, status,
+                 result_json, error, created_at, updated_at, completed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    device_id = CASE WHEN excluded.device_id != '' THEN excluded.device_id ELSE pc_jobs.device_id END,
+                    conn_id = CASE WHEN excluded.conn_id != '' THEN excluded.conn_id ELSE pc_jobs.conn_id END,
+                    task_id = CASE WHEN excluded.task_id != '' THEN excluded.task_id ELSE pc_jobs.task_id END,
+                    action = CASE WHEN excluded.action != '' THEN excluded.action ELSE pc_jobs.action END,
+                    args_json = excluded.args_json,
+                    status = excluded.status,
+                    result_json = CASE WHEN excluded.result_json != '' THEN excluded.result_json ELSE pc_jobs.result_json END,
+                    error = CASE WHEN excluded.error != '' THEN excluded.error ELSE pc_jobs.error END,
+                    updated_at = excluded.updated_at,
+                    completed_at = CASE WHEN excluded.completed_at != '' THEN excluded.completed_at ELSE pc_jobs.completed_at END
+                """,
+                (
+                    jid,
+                    (device_id or "").strip(),
+                    (conn_id or "").strip(),
+                    (task_id or "").strip(),
+                    (action or "").strip(),
+                    args_str,
+                    clean_status,
+                    res_str,
+                    error or "",
+                    now,
+                    now,
+                    eff_completed,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM pc_jobs WHERE job_id = ?", (jid,)
+            ).fetchone()
+            return dict(row)
+
+    def get_pc_job(self, job_id: str) -> dict[str, Any] | None:
+        jid = (job_id or "").strip()
+        if not jid:
+            return None
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM pc_jobs WHERE job_id = ?", (jid,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_active_pc_jobs(
+        self, task_id: str | None = None, conn_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        conditions = ["status IN ('pending', 'queued', 'running')"]
+        params: list[Any] = []
+        if task_id is not None and task_id.strip():
+            conditions.append("task_id = ?")
+            params.append(task_id.strip())
+        if conn_id is not None and conn_id.strip():
+            conditions.append("conn_id = ?")
+            params.append(conn_id.strip())
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM pc_jobs WHERE {' AND '.join(conditions)} ORDER BY created_at ASC",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_pc_job_status(
+        self,
+        job_id: str,
+        *,
+        status: str,
+        device_id: str | None = None,
+        result_json: str | dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> bool:
+        """Update PC job status. Rejects writes if device_id does not match the job's owner device."""
+        jid = (job_id or "").strip()
+        if not jid:
+            return False
+        now = _utc_now()
+        clean_status = (status or "").strip()
+        if not clean_status:
+            return False
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM pc_jobs WHERE job_id = ?", (jid,)
+            ).fetchone()
+            if not row:
+                return False
+            if device_id is not None:
+                owner_device = str(row["device_id"] or "").strip()
+                req_device = str(device_id or "").strip()
+                if req_device != owner_device:
+                    return False
+
+            if result_json is None:
+                next_result = row["result_json"]
+            elif isinstance(result_json, (dict, list)):
+                next_result = json.dumps(result_json, ensure_ascii=False)
+            else:
+                next_result = str(result_json)
+            next_error = error if error is not None else row["error"]
+            is_terminal = clean_status in ("done", "completed", "failed", "cancelled", "timed_out", "disconnected")
+            next_completed = now if (is_terminal and not row["completed_at"]) else row["completed_at"]
+            cur = conn.execute(
+                """
+                UPDATE pc_jobs
+                SET status = ?, result_json = ?, error = ?, updated_at = ?, completed_at = ?
+                WHERE job_id = ?
+                """,
+                (clean_status, next_result, next_error, now, next_completed, jid),
+            )
+            return cur.rowcount > 0
+
+    # --- FIFO Message Queue (OpenBot Queue + Edit Hold) ---
+
+    @staticmethod
+    def _deserialize_queued_message(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["position"] = int(d.get("position") or 0)
+        raw_att = str(d.get("attachments_json") or "[]")
+        d["attachments_json"] = raw_att
+        try:
+            parsed = json.loads(raw_att)
+            d["attachments"] = parsed if isinstance(parsed, list) else []
+        except Exception:
+            d["attachments"] = []
+        return d
+
+    def enqueue_chat_message(
+        self,
+        conversation_id: str,
+        content: str,
+        thread_id: str = "",
+        sender: str = "user",
+        attachments_json: str | list[Any] = "[]",
+    ) -> dict[str, Any]:
+        cid = (conversation_id or "").strip()
+        tid = (thread_id or "").strip()
+        if not cid:
+            raise ValueError("conversation_id must be non-empty")
+        mid = uuid.uuid4().hex
+        now = _utc_now()
+        att_str = (
+            json.dumps(attachments_json, ensure_ascii=False)
+            if isinstance(attachments_json, list)
+            else str(attachments_json or "[]")
+        )
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(MAX(position), 0) AS max_pos
+                FROM message_queue
+                WHERE conversation_id = ? AND thread_id = ?
+                """,
+                (cid, tid),
+            ).fetchone()
+            pos = int(row["max_pos"] or 0) + 1
+            conn.execute(
+                """
+                INSERT INTO message_queue
+                (id, conversation_id, thread_id, sender, content, attachments_json,
+                 status, position, edit_token, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, '', ?, ?)
+                """,
+                (
+                    mid,
+                    cid,
+                    tid,
+                    (sender or "user").strip() or "user",
+                    (content or "").strip(),
+                    att_str,
+                    pos,
+                    now,
+                    now,
+                ),
+            )
+            saved = conn.execute(
+                "SELECT * FROM message_queue WHERE id = ?", (mid,)
+            ).fetchone()
+            return self._deserialize_queued_message(saved)
+
+    def list_queued_messages(
+        self,
+        conversation_id: str,
+        thread_id: str = "",
+        include_editing: bool = True,
+    ) -> list[dict[str, Any]]:
+        cid = (conversation_id or "").strip()
+        tid = (thread_id or "").strip()
+        status_sql = "status IN ('queued', 'editing')" if include_editing else "status = 'queued'"
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM message_queue
+                WHERE conversation_id = ? AND thread_id = ? AND {status_sql}
+                ORDER BY position ASC, created_at ASC
+                """,
+                (cid, tid),
+            ).fetchall()
+            return [self._deserialize_queued_message(r) for r in rows]
+
+    def hold_queued_message_for_edit(
+        self, msg_id: str, edit_token: str
+    ) -> dict[str, Any] | None:
+        mid = (msg_id or "").strip()
+        tok = (edit_token or "").strip()
+        if not mid or not tok:
+            return None
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE message_queue
+                SET status = 'editing', edit_token = ?, updated_at = ?
+                WHERE id = ? AND status = 'queued'
+                """,
+                (tok, now, mid),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM message_queue WHERE id = ?", (mid,)
+            ).fetchone()
+            return self._deserialize_queued_message(row) if row else None
+
+    def update_queued_message(
+        self, msg_id: str, edit_token: str, content: str
+    ) -> dict[str, Any] | None:
+        mid = (msg_id or "").strip()
+        tok = (edit_token or "").strip()
+        if not mid or not tok:
+            return None
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE message_queue
+                SET content = ?, status = 'queued', edit_token = '', updated_at = ?
+                WHERE id = ? AND status = 'editing' AND edit_token = ?
+                """,
+                ((content or "").strip(), now, mid, tok),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM message_queue WHERE id = ?", (mid,)
+            ).fetchone()
+            return self._deserialize_queued_message(row) if row else None
+
+    def cancel_queued_message(self, msg_id: str) -> bool:
+        mid = (msg_id or "").strip()
+        if not mid:
+            return False
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE message_queue
+                SET status = 'cancelled', edit_token = '', updated_at = ?
+                WHERE id = ? AND status IN ('queued', 'editing')
+                """,
+                (now, mid),
+            )
+            return cur.rowcount > 0
+
+    def pop_next_queued_message(
+        self,
+        conversation_id: str,
+        thread_id: str = "",
+        skip_editing: bool = False,
+    ) -> dict[str, Any] | None:
+        """Atomically pop the next FIFO queued message.
+        By default enforces strict FIFO: if the head message is held for edit, waits (returns None)."""
+        cid = (conversation_id or "").strip()
+        tid = (thread_id or "").strip()
+        if not cid:
+            return None
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            if skip_editing:
+                head = conn.execute(
+                    """
+                    SELECT * FROM message_queue
+                    WHERE conversation_id = ? AND thread_id = ? AND status = 'queued'
+                    ORDER BY position ASC, created_at ASC
+                    LIMIT 1
+                    """,
+                    (cid, tid),
+                ).fetchone()
+            else:
+                head = conn.execute(
+                    """
+                    SELECT * FROM message_queue
+                    WHERE conversation_id = ? AND thread_id = ? AND status IN ('queued', 'editing')
+                    ORDER BY position ASC, created_at ASC
+                    LIMIT 1
+                    """,
+                    (cid, tid),
+                ).fetchone()
+                if head and head["status"] == "editing":
+                    return None
+            if not head:
+                return None
+            cur = conn.execute(
+                """
+                UPDATE message_queue
+                SET status = 'dispatched', edit_token = '', updated_at = ?
+                WHERE id = ? AND status = 'queued'
+                """,
+                (now, head["id"]),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM message_queue WHERE id = ?", (head["id"],)
+            ).fetchone()
+            return self._deserialize_queued_message(row) if row else None
 
     # --- MCP Servers ---
 
