@@ -1,6 +1,8 @@
 import hashlib
+import json
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +17,49 @@ _TEXT_EXTS = {
     ".go", ".java", ".kt", ".kts", ".c", ".h", ".cpp", ".hpp", ".rb", ".php",
     ".dockerfile", ".gitignore", ".properties", ".gradle",
 }
+
+_REPORT_INDEX_REL = "reports/.report_index.jsonl"
+
+
+def _safe_report_slug(title: str) -> str:
+    raw = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", (title or "report").strip().lower())
+    slug = re.sub(r"-{2,}", "-", raw).strip("-_")
+    return (slug or "report")[:48]
+
+
+def _normalize_date_str(date_str: str | None) -> str:
+    if date_str and date_str.strip():
+        cleaned = re.sub(r"[^0-9A-Za-z_-]+", "", date_str.strip())[:16]
+        if cleaned:
+            return cleaned
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _normalize_visibility(value: str | None, default: str = "private") -> str:
+    v = (value or "").strip().lower()
+    return v or default
+
+
+def build_report_path(
+    title: str,
+    task_id: str = "",
+    date_str: str | None = None,
+) -> str:
+    """Build a collision-resistant versioned report path under `reports/`.
+
+    Format: `reports/{date_str}-{slug}-{task_id[:8]}.md`.
+    When `task_id` is absent/empty, appends a short millisecond + random suffix
+    so same-day reports with identical titles never overwrite one another.
+    """
+    clean_date = _normalize_date_str(date_str)
+    slug = _safe_report_slug(title)
+    clean_tid = re.sub(r"[^0-9A-Za-z_-]+", "", (task_id or "").strip())
+    if clean_tid:
+        suffix = clean_tid[:8]
+    else:
+        ms_part = int(time.time() * 1000) % 1_000_000
+        suffix = f"{ms_part:06d}-{uuid.uuid4().hex[:6]}"
+    return f"reports/{clean_date}-{slug}-{suffix}.md"
 
 
 DEFAULT_FILES: dict[str, str] = {
@@ -128,6 +173,217 @@ class WorkspaceManager:
         target.unlink()
         return True
 
+    # --- P1-C: Versioned non-overwriting reports ---
+
+    @staticmethod
+    def build_report_path(
+        title: str,
+        task_id: str = "",
+        date_str: str | None = None,
+    ) -> str:
+        return build_report_path(title, task_id=task_id, date_str=date_str)
+
+    def _read_report_index(self) -> list[dict[str, Any]]:
+        index_path = self._safe_resolve(_REPORT_INDEX_REL)
+        if not index_path.exists() or not index_path.is_file():
+            return []
+        entries: list[dict[str, Any]] = []
+        for raw_line in index_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict) and parsed.get("path"):
+                    entries.append(parsed)
+            except Exception:
+                continue
+        return entries
+
+    def _append_report_index(self, entry: dict[str, Any]) -> None:
+        index_path = self._safe_resolve(_REPORT_INDEX_REL)
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        with index_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def save_versioned_report(
+        self,
+        title: str,
+        content: str,
+        *,
+        task_id: str,
+        date_str: str | None = None,
+        visibility: str = "private",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Save a report without ever overwriting an existing report file.
+
+        Preserves every historical version and appends metadata into the
+        hidden report index so `list_reports_by_title` can return both the
+        latest version and full version history with visibility enforcement.
+        """
+        clean_title = (title or "report").strip() or "report"
+        clean_date = _normalize_date_str(date_str)
+        slug = _safe_report_slug(clean_title)
+        clean_task_id = (task_id or "").strip()
+        norm_vis = _normalize_visibility(visibility, default="private")
+        meta_copy = dict(metadata) if isinstance(metadata, dict) else {}
+
+        base_rel = build_report_path(clean_title, task_id=clean_task_id, date_str=clean_date)
+        rel_path = base_rel
+        target = self._safe_resolve(rel_path)
+
+        # Collision protection: even if the exact same task_id/date/title is saved again,
+        # never overwrite an existing file on disk.
+        if target.exists():
+            stem = base_rel[:-3] if base_rel.endswith(".md") else base_rel
+            counter = 2
+            while True:
+                candidate = f"{stem}-v{counter}.md"
+                cand_target = self._safe_resolve(candidate)
+                if not cand_target.exists():
+                    rel_path = candidate
+                    target = cand_target
+                    break
+                counter += 1
+
+        # Determine monotonic version number for this title/slug
+        existing_entries = self._read_report_index()
+        same_title_versions = [
+            int(e.get("version") or 0)
+            for e in existing_entries
+            if e.get("slug") == slug
+            or str(e.get("title") or "").strip().lower() == clean_title.lower()
+        ]
+        version_num = (max(same_title_versions) if same_title_versions else 0) + 1
+
+        write_info = self.write_file(rel_path, content, append=False)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+        record = {
+            "path": write_info["path"],
+            "title": clean_title,
+            "slug": slug,
+            "task_id": clean_task_id,
+            "date": clean_date,
+            "version": version_num,
+            "visibility": norm_vis,
+            "metadata": meta_copy,
+            "size": write_info["size"],
+            "sha256": sha,
+            "created_at": now_iso,
+            "updated_at": write_info["updated_at"],
+        }
+        self._append_report_index(record)
+        return dict(record)
+
+    def list_reports_by_title(
+        self,
+        title: str,
+        *,
+        allowed_visibilities: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """List all preserved versions of a report by title, newest first.
+
+        Enforces `allowed_visibilities` fail-closed when supplied:
+        - `allowed_visibilities=[]` returns `[]`.
+        - Unindexed legacy files default to `visibility="private"`.
+        """
+        clean_title = (title or "").strip()
+        if not clean_title:
+            return []
+
+        if allowed_visibilities is not None:
+            allowed_set = {
+                str(v).strip().lower()
+                for v in allowed_visibilities
+                if str(v or "").strip()
+            }
+            if not allowed_set:
+                return []
+        else:
+            allowed_set = None
+
+        target_slug = _safe_report_slug(clean_title)
+        target_low = clean_title.lower()
+
+        indexed = self._read_report_index()
+        indexed_paths: set[str] = set()
+        matches: list[dict[str, Any]] = []
+
+        for entry in indexed:
+            rel = str(entry.get("path") or "").strip()
+            if not rel:
+                continue
+            try:
+                p = self._safe_resolve(rel)
+            except ValueError:
+                continue
+            if not p.exists() or not p.is_file():
+                continue
+            indexed_paths.add(rel)
+
+            e_slug = str(entry.get("slug") or "")
+            e_title = str(entry.get("title") or "").strip().lower()
+            if e_slug != target_slug and e_title != target_low:
+                continue
+
+            vis = _normalize_visibility(entry.get("visibility"), default="private")
+            if allowed_set is not None and vis not in allowed_set:
+                continue
+
+            item = dict(entry)
+            item["visibility"] = vis
+            item["version"] = int(entry.get("version") or 1)
+            matches.append(item)
+
+        # Also surface any unindexed legacy files under reports/ matching the slug (fail-closed: private)
+        reports_dir = self.root / "reports"
+        if reports_dir.exists() and reports_dir.is_dir():
+            for f in sorted(reports_dir.glob("*.md")):
+                if f.name.startswith("."):
+                    continue
+                rel = f.relative_to(self.root).as_posix()
+                if rel in indexed_paths:
+                    continue
+                stem_low = f.stem.lower()
+                if f"-{target_slug}" not in stem_low and stem_low != target_slug:
+                    continue
+                vis = "private"
+                if allowed_set is not None and vis not in allowed_set:
+                    continue
+                stat = f.stat()
+                ts = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
+                matches.append(
+                    {
+                        "path": rel,
+                        "title": clean_title,
+                        "slug": target_slug,
+                        "task_id": "",
+                        "date": f.stem[:10] if len(f.stem) >= 10 else "",
+                        "version": 0,
+                        "visibility": vis,
+                        "metadata": {},
+                        "size": stat.st_size,
+                        "sha256": "",
+                        "created_at": ts,
+                        "updated_at": ts,
+                    }
+                )
+
+        matches.sort(
+            key=lambda x: (
+                int(x.get("version") or 0),
+                str(x.get("created_at") or ""),
+                str(x.get("path") or ""),
+            ),
+            reverse=True,
+        )
+        for idx, item in enumerate(matches):
+            item["is_latest"] = idx == 0
+        return matches
+
     def save_upload(self, filename: str, data: bytes) -> dict[str, Any]:
         raw_name = Path((filename or "file.bin").replace("\\", "/")).name
         safe_name = re.sub(r"[^\w.\-\u4e00-\u9fff]+", "_", raw_name).strip("._")
@@ -188,3 +444,35 @@ class WorkspaceManager:
 
 
 workspace = WorkspaceManager()
+
+
+def save_versioned_report(
+    title: str,
+    content: str,
+    *,
+    task_id: str,
+    date_str: str | None = None,
+    visibility: str = "private",
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Module-level helper delegating to the default `workspace` instance."""
+    return workspace.save_versioned_report(
+        title,
+        content,
+        task_id=task_id,
+        date_str=date_str,
+        visibility=visibility,
+        metadata=metadata,
+    )
+
+
+def list_reports_by_title(
+    title: str,
+    *,
+    allowed_visibilities: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Module-level helper delegating to the default `workspace` instance."""
+    return workspace.list_reports_by_title(
+        title,
+        allowed_visibilities=allowed_visibilities,
+    )
