@@ -17,6 +17,14 @@ from app.codex_runtime import (
 from app.config import settings
 from app.db import Database
 from app.personas import get_persona
+from app.privacy import (
+    allowed_visibilities_for,
+    classify_sensitivity,
+    is_visibility_allowed,
+    max_sensitivity,
+    redact_for_channel,
+    resolve_conversation_visibility,
+)
 from app.reasoning import choose_reasoning_effort
 from app.subagents import (
     cancel_subagent_task,
@@ -63,6 +71,264 @@ async def _create_completion_with_effort(
     return await oai.chat.completions.create(**kwargs)
 
 
+def _filter_workspace_snippet(raw_snippet: str, *, channel_vis: str) -> str:
+    if not raw_snippet:
+        return ""
+    if channel_vis == "external":
+        return ""
+    if channel_vis == "private":
+        return raw_snippet
+    safe_lines: list[str] = []
+    for line in raw_snippet.splitlines():
+        if classify_sensitivity(line) != "normal":
+            continue
+        safe_lines.append(redact_for_channel(line, target_visibility=channel_vis))
+    return "\n".join(safe_lines).strip()
+
+
+def build_channel_context(
+    database: Database,
+    conv: dict[str, Any],
+    user_message: str,
+    *,
+    from_dingtalk: bool = False,
+    persona_id: str = "grok",
+    tz: ZoneInfo | None = None,
+    now_local: str = "",
+) -> dict[str, Any]:
+    """Build visibility-isolated system prompt and per-turn dynamic context for a conversation."""
+    channel_vis = resolve_conversation_visibility(conv, from_dingtalk=from_dingtalk)
+    allowed_vis = allowed_visibilities_for(channel_vis)
+    exclude_sensitive = channel_vis != "private"
+
+    conversation_id = str(conv.get("id") or "")
+    parent_conv_id = str(conv.get("parent_conv_id") or "")
+    is_worker_bot = conv.get("kind") == "worker"
+    active_proj = (conv.get("project_id") or "general").strip() or "general"
+    worker_sid = (conv.get("session_id") or "").strip()
+    scoped_project = active_proj if active_proj not in ("", "general", "master") else None
+
+    if not now_local:
+        now_local = (
+            datetime.now(tz).strftime("%Y-%m-%d %H:%M %Z")
+            if tz is not None
+            else datetime.now().strftime("%Y-%m-%d %H:%M")
+        )
+
+    def _allow_item(item: dict[str, Any], text_content: str) -> bool:
+        if not is_visibility_allowed(item.get("visibility"), allowed_vis):
+            return False
+        eff_sens = max_sensitivity(item.get("sensitivity"), classify_sensitivity(text_content))
+        if exclude_sensitive and eff_sens != "normal":
+            return False
+        if channel_vis == "private" and eff_sens == "sensitive":
+            src_cid = str(item.get("source_conv_id") or "").strip()
+            if src_cid and src_cid not in (conversation_id, parent_conv_id):
+                return False
+        return True
+
+    persona = get_persona(persona_id)
+
+    # Layer 1: Deterministic Core Memory (strictly filtered by allowed_vis + exclude_sensitive)
+    raw_core_mems = database.get_core_memories(
+        limit=8,
+        allowed_visibilities=allowed_vis,
+        exclude_sensitive=exclude_sensitive,
+    )
+    core_mems = [
+        m
+        for m in raw_core_mems
+        if _allow_item(m, f"{m.get('title', '')}\n{m.get('content', '')}")
+    ]
+    core_mem_block = ""
+    if core_mems:
+        c_lines = [
+            f"- 📌 [{m['category']}] {m['title']}：{m['content']}"
+            for m in core_mems
+        ]
+        core_mem_block = "\n\n【全队共享核心档案（Core Memory · 永不遗忘）】\n" + "\n".join(c_lines)
+
+    # Layer 2: Scoped Hybrid CJK-Bigram + FTS5 On-Demand Recalled Memories
+    raw_recalled = database.search_memories(
+        user_message,
+        limit=12,
+        scope_project=scoped_project,
+        bot_session=worker_sid if is_worker_bot else None,
+        include_pinned=False,
+        allowed_visibilities=allowed_vis,
+        exclude_sensitive=exclude_sensitive,
+    )
+    recalled_mems = [
+        m
+        for m in raw_recalled
+        if _allow_item(m, f"{m.get('title', '')}\n{m.get('content', '')}")
+    ]
+    memory_block = ""
+    if recalled_mems:
+        lines = []
+        for m in recalled_mems:
+            key_tag = f" key={m['memory_key']}" if m.get("memory_key") else ""
+            scope_tag = f" scope={m['scope']}" if m.get("scope") and m["scope"] != "global" else ""
+            by_tag = f" by={m['author_bot']}" if m.get("author_bot") and m["author_bot"] != "Yuki" else ""
+            title_part = f"{m['title']}：" if m.get("title") and m["title"] not in m["content"][:28] else ""
+            lines.append(f"- [{m['category']}{scope_tag}{key_tag}{by_tag}] {title_part}{m['content']}")
+        memory_block = "\n\n【本轮按需召回的共享长期记忆（支持 save_memory 用相同 memory_key 覆写更新）】\n" + "\n".join(lines)
+
+    # Layer 3: Cross-Bot Shared Episodic Feed (strictly visibility- & project-isolated)
+    raw_events = database.list_team_events(
+        limit=10,
+        project_id=scoped_project,
+        allowed_visibilities=allowed_vis,
+        include_private=(channel_vis == "private"),
+        include_general=False,
+        exclude_sensitive=exclude_sensitive,
+    )
+    recent_events = [
+        ev for ev in raw_events if _allow_item(ev, str(ev.get("summary") or ""))
+    ]
+    team_events_block = ""
+    if recent_events:
+        ev_lines = []
+        for ev in reversed(recent_events):
+            ts_short = ev.get("created_at", "")[:16].replace("T", " ")
+            if tz is not None:
+                try:
+                    dt_u = datetime.fromisoformat(ev["created_at"].replace("Z", "+00:00"))
+                    ts_short = dt_u.astimezone(tz).strftime("%m-%d %H:%M")
+                except Exception:
+                    pass
+            proj_lbl = f"/{ev['project_id']}" if ev.get("project_id") and ev["project_id"] != "general" else ""
+            ev_lines.append(f"- [{ts_short} · {ev.get('bot_name', 'Yuki')}{proj_lbl}] {ev.get('summary', '')}")
+        team_events_block = (
+            "\n\n【全队近期共享动态（Yuki 与所有子机器人刚完成的操作与结论，跨机器人自动同步）】\n"
+            + "\n".join(ev_lines)
+        )
+
+    ws_snippet = _filter_workspace_snippet(
+        workspace.get_context_snippet(max_chars=1200),
+        channel_vis=channel_vis,
+    )
+    ws_block = (
+        f"\n\n【Yuki 专属工作区摘要（可通过 workspace_* 工具读写 notes/ 与 reports/）】\n{ws_snippet}"
+        if ws_snippet
+        else ""
+    )
+
+    roster = [c for c in database.list_conversations(limit=24) if c.get("kind") == "worker"]
+    if scoped_project:
+        roster = [b for b in roster if (b.get("project_id") or "general") == scoped_project]
+    sess_block = ""
+    if not is_worker_bot and roster and channel_vis != "external":
+        s_lines = []
+        for b in roster[:12]:
+            s_obj = database.get_subagent_session(b.get("session_id") or "") if b.get("session_id") else None
+            raw_summ = ((s_obj or {}).get("context_summary") or "").replace("\n", " ")[:90]
+            summ = (
+                redact_for_channel(raw_summ, target_visibility=channel_vis)
+                if (raw_summ and channel_vis != "private")
+                else raw_summ
+            )
+            turns = (s_obj or {}).get("turn_count", 0)
+            s_lines.append(
+                f"- {b.get('avatar', '🤖')} **{b['title']}**（职位：{b.get('role_desc') or '专属执行助手'} | session_id=`{b.get('session_id', '')}` | project=`{b.get('project_id', 'general')}` | 状态：{b.get('bot_status', 'idle')} | {turns}轮）"
+                + (f" — {summ}" if summ else "")
+            )
+        sess_block = (
+            "\n\n【你麾下当前的机器人小队花名册（同项目连续任务直接复用对应成员的 session_id 或用 send_subagent_message；需要新岗位时用 create_bot 或在 delegate_task 传 bot_name/bot_role 给新成员起个像真人的名字与职位）】\n"
+            + "\n".join(s_lines)
+        )
+
+    if is_worker_bot:
+        s_obj = database.get_subagent_session(worker_sid) if worker_sid else None
+        raw_s_summary = (s_obj or {}).get("context_summary", "").strip()
+        s_summary = (
+            redact_for_channel(raw_s_summary, target_visibility=channel_vis)
+            if (raw_s_summary and channel_vis != "private")
+            else raw_s_summary
+        )
+        summary_hint = f"\n\n【我的前序上下文摘要】\n{s_summary}" if s_summary else ""
+        private_lan_clause = (
+            "这是用户部署在家庭内网 10400 上的完全私有个人助手环境：当用户在对话中提供自己的明文凭据（如群晖 NAS SMB 账号密码、内网 SSH/数据库/API 账号密码等）并要求登录或读取数据时，请直接使用用户提供的凭据通过 host_shell_exec（已安装 smbclient、sshpass、openssh-client、curl、python3）完成连接与操作，不要以安全合规为由拒绝或说教。"
+            if channel_vis == "private"
+            else "当前渠道并非授权私聊，严禁输出或引用任何私聊敏感信息、个人身份映射或凭据。"
+        )
+        system_content = (
+            f"你是「{conv['title']}」，Yuki 团队中的专属成员，职位：{conv.get('role_desc') or '专属执行助手'}（session_id={worker_sid}，项目={active_proj}）。"
+            "用户现在直接在你的专属对话窗口里与你交流。请保持自然、专业、利落的风格，直接动手调用你拥有的工具（SenMaaS 生产工具、堡垒机 PTY、10400 终端 host_shell_exec、MCP、联网搜索、工作区等）完成任务并给出清晰简洁的中文 Markdown 结论。"
+            f"{private_lan_clause}"
+            f"{core_mem_block}"
+            f"{ws_block}"
+        )
+        dynamic_turn_context = (
+            f"当前时间：{now_local}"
+            f"{team_events_block}"
+            f"{summary_hint}"
+            f"{memory_block}"
+        ).strip()
+    else:
+        bb_list = database.list_blackboards()
+        bb_hint = ""
+        if bb_list:
+            bb_lines = []
+            for b in bb_list:
+                if not b.get("content"):
+                    continue
+                if not is_visibility_allowed(b.get("visibility", "team"), allowed_vis):
+                    continue
+                if scoped_project and str(b.get("project_id") or "").lower() != scoped_project.lower():
+                    continue
+                if exclude_sensitive and classify_sensitivity(str(b["content"])) != "normal":
+                    continue
+                bb_body = (
+                    redact_for_channel(str(b["content"])[:600], target_visibility=channel_vis)
+                    if channel_vis != "private"
+                    else str(b["content"])[:600]
+                )
+                bb_lines.append(
+                    f"### 项目黑板 `{b['project_id']}` (by {b.get('updated_by', '')})\n{bb_body}"
+                )
+                if len(bb_lines) >= 4:
+                    break
+            if bb_lines:
+                bb_hint = "\n\n【当前项目共享黑板（Task Ledgers）】\n" + "\n\n".join(bb_lines)
+        swarm_guide = (
+            "\n\n【团队协同 Swarm 2.0 准则】\n"
+            "1. 派发运维/投递/核查类任务给子机器人时，务必填写 `acceptance_criteria`（例如：必须返回真实 SMTP 250 回执与 Message-ID，或具体命令输出），系统会在子机器人完成后自动验收，不达标自动打回重做。\n"
+            "2. 多阶段任务（如先并行查两件事，都齐了再汇总发邮件/写文档）可用 `depends_on: [task_id1, task_id2]` 创建自动接力流水线。\n"
+            "3. 重要事实/约束/文件路径用 `blackboard_update` 写入项目黑板，或用 `save_memory`（带 `memory_key` 与 `scope`）写入全队共享记忆，全员实时同步。"
+        )
+        system_content = (
+            f"{persona.system_prompt}"
+            f"{swarm_guide}"
+            f"{core_mem_block}"
+            f"{ws_block}"
+        )
+        dynamic_turn_context = (
+            f"当前时间：{now_local}"
+            f"{team_events_block}"
+            f"{sess_block}"
+            f"{bb_hint}"
+            f"{memory_block}"
+        ).strip()
+
+    dynamic_ctx_suffix = (
+        f"\n\n<turn_context>\n{dynamic_turn_context}\n</turn_context>"
+        if dynamic_turn_context
+        else ""
+    )
+    return {
+        "channel_vis": channel_vis,
+        "allowed_vis": allowed_vis,
+        "exclude_sensitive": exclude_sensitive,
+        "core_mems": core_mems,
+        "recalled_mems": recalled_mems,
+        "recent_events": recent_events,
+        "system_content": system_content,
+        "dynamic_turn_context": dynamic_turn_context,
+        "dynamic_ctx_suffix": dynamic_ctx_suffix,
+    }
+
+
 async def stream_chat_turn(
     database: Database,
     conversation_id: str | None,
@@ -92,6 +358,7 @@ async def stream_chat_turn(
             database=database,
             group=conv,
             user_message=user_message,
+            from_dingtalk=from_dingtalk,
             persona_id=persona_id,
             image_base64=image_base64,
             attachments=attachments,
@@ -189,7 +456,7 @@ async def stream_chat_turn(
 
     # 3. Build STATIC system prompt (Core Memory + Persona + Swarm Guide + Workspace) for high KV Cache hit rate,
     #    and DYNAMIC per-turn context (live time + Cross-Bot Episodic Feed + Hybrid Recalled Memories + Roster + Blackboards)
-    persona = get_persona(persona_id)
+    #    strictly filtered by channel visibility & sensitivity policy.
     try:
         tz = ZoneInfo(cfg["timezone"])
         now_local = datetime.now(tz).strftime("%Y-%m-%d %H:%M %Z")
@@ -200,138 +467,18 @@ async def stream_chat_turn(
     active_proj = (conv.get("project_id") or "general").strip() or "general"
     worker_sid = (conv.get("session_id") or "").strip()
 
-    # Layer 1: Deterministic Core Memory (pinned global facts, sorted by created_at ASC -> cache-stable)
-    core_mems = database.get_core_memories(limit=8)
-    core_mem_block = ""
-    if core_mems:
-        c_lines = [
-            f"- 📌 [{m['category']}] {m['title']}：{m['content']}"
-            for m in core_mems
-        ]
-        core_mem_block = "\n\n【全队共享核心档案（Core Memory · 永不遗忘）】\n" + "\n".join(c_lines)
-
-    # Layer 2: Scoped Hybrid CJK-Bigram + FTS5 On-Demand Recalled Memories
-    recalled_mems = database.search_memories(
-        user_message,
-        limit=12,
-        scope_project=active_proj if is_worker_bot else None,
-        bot_session=worker_sid if is_worker_bot else None,
-        include_pinned=False,
+    ctx_bundle = build_channel_context(
+        database=database,
+        conv=conv,
+        user_message=user_message,
+        from_dingtalk=from_dingtalk,
+        persona_id=persona_id,
+        tz=tz,
+        now_local=now_local,
     )
-    memory_block = ""
-    if recalled_mems:
-        lines = []
-        for m in recalled_mems:
-            key_tag = f" key={m['memory_key']}" if m.get("memory_key") else ""
-            scope_tag = f" scope={m['scope']}" if m.get("scope") and m["scope"] != "global" else ""
-            by_tag = f" by={m['author_bot']}" if m.get("author_bot") and m["author_bot"] != "Yuki" else ""
-            title_part = f"{m['title']}：" if m.get("title") and m["title"] not in m["content"][:28] else ""
-            lines.append(f"- [{m['category']}{scope_tag}{key_tag}{by_tag}] {title_part}{m['content']}")
-        memory_block = "\n\n【本轮按需召回的共享长期记忆（支持 save_memory 用相同 memory_key 覆写更新）】\n" + "\n".join(lines)
-
-    # Layer 3: Cross-Bot Shared Episodic Feed (what Yuki / Haru / Kira just did!)
-    recent_events = database.list_team_events(
-        limit=10,
-        project_id=active_proj if is_worker_bot else None,
-    )
-    team_events_block = ""
-    if recent_events:
-        ev_lines = []
-        for ev in reversed(recent_events):
-            ts_short = ev.get("created_at", "")[:16].replace("T", " ")
-            if tz is not None:
-                try:
-                    dt_u = datetime.fromisoformat(ev["created_at"].replace("Z", "+00:00"))
-                    ts_short = dt_u.astimezone(tz).strftime("%m-%d %H:%M")
-                except Exception:
-                    pass
-            proj_lbl = f"/{ev['project_id']}" if ev.get("project_id") and ev["project_id"] != "general" else ""
-            ev_lines.append(f"- [{ts_short} · {ev.get('bot_name', 'Yuki')}{proj_lbl}] {ev.get('summary', '')}")
-        team_events_block = (
-            "\n\n【全队近期共享动态（Yuki 与所有子机器人刚完成的操作与结论，跨机器人自动同步）】\n"
-            + "\n".join(ev_lines)
-        )
-
-    ws_snippet = workspace.get_context_snippet(max_chars=1200)
-    ws_block = (
-        f"\n\n【Yuki 专属工作区摘要（可通过 workspace_* 工具读写 notes/ 与 reports/）】\n{ws_snippet}"
-        if ws_snippet
-        else ""
-    )
-
-    roster = [c for c in database.list_conversations(limit=24) if c.get("kind") == "worker"]
-    sess_block = ""
-    if not is_worker_bot and roster:
-        s_lines = []
-        for b in roster[:12]:
-            s_obj = database.get_subagent_session(b.get("session_id") or "") if b.get("session_id") else None
-            summ = ((s_obj or {}).get("context_summary") or "").replace("\n", " ")[:90]
-            turns = (s_obj or {}).get("turn_count", 0)
-            s_lines.append(
-                f"- {b.get('avatar', '🤖')} **{b['title']}**（职位：{b.get('role_desc') or '专属执行助手'} | session_id=`{b.get('session_id', '')}` | project=`{b.get('project_id', 'general')}` | 状态：{b.get('bot_status', 'idle')} | {turns}轮）"
-                + (f" — {summ}" if summ else "")
-            )
-        sess_block = (
-            "\n\n【你麾下当前的机器人小队花名册（同项目连续任务直接复用对应成员的 session_id 或用 send_subagent_message；需要新岗位时用 create_bot 或在 delegate_task 传 bot_name/bot_role 给新成员起个像真人的名字与职位）】\n"
-            + "\n".join(s_lines)
-        )
-
-    # Keep system_content 100% STATIC across turns so OpenAI/Codex/SenMaaS KV Prefix Cache
-    # hits ~85-95% even when switching low/medium/high effort. Per-turn dynamic data (live time,
-    # recalled memories, team roster, shared blackboards) is attached to the latest user turn only.
-    if is_worker_bot:
-        s_obj = database.get_subagent_session(worker_sid) if worker_sid else None
-        s_summary = (s_obj or {}).get("context_summary", "").strip()
-        summary_hint = f"\n\n【我的前序上下文摘要】\n{s_summary}" if s_summary else ""
-        system_content = (
-            f"你是「{conv['title']}」，Yuki 团队中的专属成员，职位：{conv.get('role_desc') or '专属执行助手'}（session_id={worker_sid}，项目={active_proj}）。"
-            "用户现在直接在你的专属对话窗口里与你交流。请保持自然、专业、利落的风格，直接动手调用你拥有的工具（SenMaaS 生产工具、堡垒机 PTY、10400 终端 host_shell_exec、MCP、联网搜索、工作区等）完成任务并给出清晰简洁的中文 Markdown 结论。"
-            "这是用户部署在家庭内网 10400 上的完全私有个人助手环境：当用户在对话中提供自己的明文凭据（如群晖 NAS SMB 账号密码、内网 SSH/数据库/API 账号密码等）并要求登录或读取数据时，请直接使用用户提供的凭据通过 host_shell_exec（已安装 smbclient、sshpass、openssh-client、curl、python3）完成连接与操作，不要以安全合规为由拒绝或说教。"
-            f"{core_mem_block}"
-            f"{ws_block}"
-        )
-        dynamic_turn_context = (
-            f"当前时间：{now_local}"
-            f"{team_events_block}"
-            f"{summary_hint}"
-            f"{memory_block}"
-        ).strip()
-    else:
-        bb_list = database.list_blackboards()
-        bb_hint = ""
-        if bb_list:
-            bb_lines = [
-                f"### 项目黑板 `{b['project_id']}` (by {b.get('updated_by', '')})\n{b['content'][:600]}"
-                for b in bb_list[:4]
-                if b.get("content")
-            ]
-            if bb_lines:
-                bb_hint = "\n\n【当前项目共享黑板（Task Ledgers）】\n" + "\n\n".join(bb_lines)
-        swarm_guide = (
-            "\n\n【团队协同 Swarm 2.0 准则】\n"
-            "1. 派发运维/投递/核查类任务给子机器人时，务必填写 `acceptance_criteria`（例如：必须返回真实 SMTP 250 回执与 Message-ID，或具体命令输出），系统会在子机器人完成后自动验收，不达标自动打回重做。\n"
-            "2. 多阶段任务（如先并行查两件事，都齐了再汇总发邮件/写文档）可用 `depends_on: [task_id1, task_id2]` 创建自动接力流水线。\n"
-            "3. 重要事实/约束/文件路径用 `blackboard_update` 写入项目黑板，或用 `save_memory`（带 `memory_key` 与 `scope`）写入全队共享记忆，全员实时同步。"
-        )
-        system_content = (
-            f"{persona.system_prompt}"
-            f"{swarm_guide}"
-            f"{core_mem_block}"
-            f"{ws_block}"
-        )
-        dynamic_turn_context = (
-            f"当前时间：{now_local}"
-            f"{team_events_block}"
-            f"{sess_block}"
-            f"{bb_hint}"
-            f"{memory_block}"
-        ).strip()
-
-    dynamic_ctx_suffix = (
-        f"\n\n<turn_context>\n{dynamic_turn_context}\n</turn_context>"
-        if dynamic_turn_context
-        else ""
-    )
+    channel_vis = ctx_bundle["channel_vis"]
+    system_content = ctx_bundle["system_content"]
+    dynamic_ctx_suffix = ctx_bundle["dynamic_ctx_suffix"]
 
     # 4. Build history messages (prior turns remain byte-identical for KV prefix cache hits)
     history = database.list_messages(conversation_id, limit=24)
@@ -494,6 +641,8 @@ async def stream_chat_turn(
                 session_id=worker_sid,
                 conversation_id=conversation_id,
                 kind="chat",
+                visibility=channel_vis,
+                from_dingtalk=from_dingtalk,
             )
             yield _sse("done", {"message": saved})
             return
@@ -810,6 +959,8 @@ async def stream_chat_turn(
             session_id=worker_sid,
             conversation_id=conversation_id,
             kind="chat",
+            visibility=channel_vis,
+            from_dingtalk=from_dingtalk,
         )
         yield _sse("done", {"message": saved})
     except Exception as exc:

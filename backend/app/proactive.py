@@ -10,6 +10,12 @@ from openai import AsyncOpenAI, BadRequestError
 from app.config import settings
 from app.db import Database
 from app.personas import get_persona
+from app.privacy import (
+    classify_sensitivity,
+    redact_for_channel,
+    redact_for_notification,
+    redact_for_voice,
+)
 from app.subagents import event_bus
 from app.tools import run_web_search
 from app.workspace import workspace
@@ -182,16 +188,94 @@ async def push_ntfy(cfg: dict[str, str], title: str, body: str) -> None:
     ntfy_topic = cfg.get("ntfy_topic", "").strip()
     if not ntfy_url or not ntfy_topic:
         return
+    safe_title, safe_body = redact_for_notification(
+        title,
+        body,
+        target_visibility="external",
+    )
     url = f"{ntfy_url.rstrip('/')}/{ntfy_topic.lstrip('/')}"
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             await client.post(
                 url,
-                content=body.encode("utf-8"),
-                headers={"Title": title.encode("utf-8").decode("latin-1", "ignore")},
+                content=safe_body.encode("utf-8"),
+                headers={"Title": safe_title.encode("utf-8").decode("latin-1", "ignore")},
             )
     except Exception as exc:
         logger.warning("ntfy push failed: %s", exc)
+
+
+def build_proactive_prompt_context(
+    database: Database,
+    *,
+    conv_id: str,
+    now_local: str,
+    search_context: str = "",
+) -> tuple[str, str]:
+    """Build privacy-filtered proactive system prompt and return (system_prompt, last_msg_id_before)."""
+    recent_msgs = database.list_messages(conv_id, limit=8)
+    last_msg_id_before = recent_msgs[-1]["id"] if recent_msgs else ""
+    recent_chat_text = "\n".join(
+        f"{'用户' if m['role'] == 'user' else 'Yuki'}：{m['content'][:160]}"
+        for m in recent_msgs
+        if classify_sensitivity(str(m.get("content") or "")) == "normal"
+    )
+
+    recent_events = database.list_team_events(
+        limit=6,
+        allowed_visibilities=["team", "shared"],
+        exclude_sensitive=True,
+    )
+    team_events_text = "\n".join(
+        f"- [{e.get('bot_name', 'Yuki')}] {e.get('summary', '')[:140]}"
+        for e in recent_events
+        if classify_sensitivity(str(e.get("summary") or "")) == "normal"
+    )
+
+    recent_notifs = database.list_notifications(limit=4)
+    recent_proactive_text = "\n".join(
+        f"- [{n['created_at'][:16]}] {n['body'][:120]}"
+        for n in recent_notifs
+        if str(n.get("sensitivity") or "normal").lower() == "normal"
+        and classify_sensitivity(f"{n.get('title', '')}\n{n.get('body', '')}") == "normal"
+    )
+
+    memories = database.list_memories(
+        limit=12,
+        allowed_visibilities=["team", "shared"],
+        exclude_sensitive=True,
+    )
+    safe_memories = [
+        m
+        for m in memories
+        if classify_sensitivity(f"{m.get('title', '')}\n{m.get('content', '')}") == "normal"
+    ]
+    mem_text = "\n".join(
+        f"- {'📌' if m.get('pinned') else ''}{m['content']}" for m in safe_memories[:8]
+    )
+
+    persona = get_persona("grok")
+    raw_ws_snippet = workspace.get_context_snippet(max_chars=900)
+    ws_safe_lines = [
+        redact_for_channel(line, target_visibility="shared")
+        for line in raw_ws_snippet.splitlines()
+        if classify_sensitivity(line) == "normal"
+    ]
+    ws_snippet = "\n".join(ws_safe_lines).strip()
+
+    system_prompt = (
+        f"{persona.system_prompt}\n\n"
+        f"现在是你主动给用户发消息的时刻。请只输出你要发给用户的自然短消息本身（1~2句，像手机上亲近的人随手发来的微信），"
+        f"不要加任何前缀、引号、标题或解释，不要重复刚刚发过的内容，也不要反问用户“还要不要做”刚才已经正在执行或刚结束的事。\n"
+        f"当前多伦多时间：{now_local}\n"
+        + (f"\n【Yuki 灵魂与用户档案】\n{ws_snippet}" if ws_snippet else "")
+        + (f"\n\n【已知记忆】\n{mem_text}" if mem_text else "")
+        + (f"\n\n【全队最新动态】\n{team_events_text}" if team_events_text else "")
+        + (f"\n\n【最近对话片段】\n{recent_chat_text}" if recent_chat_text else "")
+        + (f"\n\n【你最近已主动发过的消息（请换个角度避免重复）】\n{recent_proactive_text}" if recent_proactive_text else "")
+        + search_context
+    )
+    return system_prompt, last_msg_id_before
 
 
 async def generate_and_deliver_proactive_message(
@@ -212,29 +296,6 @@ async def generate_and_deliver_proactive_message(
     master = database.get_master_bot()
     conv_id = master["id"]
 
-    recent_msgs = database.list_messages(conv_id, limit=8)
-    last_msg_id_before = recent_msgs[-1]["id"] if recent_msgs else ""
-    recent_chat_text = "\n".join(
-        f"{'用户' if m['role'] == 'user' else 'Yuki'}：{m['content'][:160]}"
-        for m in recent_msgs
-    )
-
-    recent_events = database.list_team_events(limit=6)
-    team_events_text = "\n".join(
-        f"- [{e.get('bot_name', 'Yuki')}] {e.get('summary', '')[:140]}"
-        for e in recent_events
-    )
-
-    recent_notifs = database.list_notifications(limit=4)
-    recent_proactive_text = "\n".join(
-        f"- [{n['created_at'][:16]}] {n['body'][:120]}" for n in recent_notifs
-    )
-
-    memories = database.list_memories(limit=12)
-    mem_text = "\n".join(
-        f"- {'📌' if m.get('pinned') else ''}{m['content']}" for m in memories[:8]
-    )
-
     search_context = ""
     if use_search:
         try:
@@ -252,19 +313,11 @@ async def generate_and_deliver_proactive_message(
         except Exception as exc:
             logger.warning("Proactive web search skipped: %s", exc)
 
-    persona = get_persona("grok")
-    ws_snippet = workspace.get_context_snippet(max_chars=900)
-    system_prompt = (
-        f"{persona.system_prompt}\n\n"
-        f"现在是你主动给用户发消息的时刻。请只输出你要发给用户的自然短消息本身（1~2句，像手机上亲近的人随手发来的微信），"
-        f"不要加任何前缀、引号、标题或解释，不要重复刚刚发过的内容，也不要反问用户“还要不要做”刚才已经正在执行或刚结束的事。\n"
-        f"当前多伦多时间：{now_local}\n"
-        + (f"\n【Yuki 灵魂与用户档案】\n{ws_snippet}" if ws_snippet else "")
-        + (f"\n\n【已知记忆】\n{mem_text}" if mem_text else "")
-        + (f"\n\n【全队最新动态】\n{team_events_text}" if team_events_text else "")
-        + (f"\n\n【最近对话片段】\n{recent_chat_text}" if recent_chat_text else "")
-        + (f"\n\n【你最近已主动发过的消息（请换个角度避免重复）】\n{recent_proactive_text}" if recent_proactive_text else "")
-        + search_context
+    system_prompt, last_msg_id_before = build_proactive_prompt_context(
+        database,
+        conv_id=conv_id,
+        now_local=now_local,
+        search_context=search_context,
     )
 
     oai = AsyncOpenAI(
@@ -306,28 +359,38 @@ async def generate_and_deliver_proactive_message(
             logger.info("Aborted heartbeat delivery: new chat message arrived during generation")
             return {"skipped": True, "reason": "new_message_race"}
 
-    # Persist into conversation + notifications table + broadcast live SSE + optional ntfy
+    # Persist into conversation + redacted notifications table + broadcast live SSE + redacted ntfy
+    out_sens = classify_sensitivity(f"{title}\n{text}")
+    safe_title, safe_body = redact_for_notification(
+        title,
+        text,
+        sensitivity=out_sens,
+        target_visibility="shared",
+    )
+    spoken = redact_for_voice(safe_body, sensitivity=out_sens)
     saved_msg = database.add_message(
         conversation_id=conv_id,
         role="assistant",
-        content=text,
-        tool_events=[f"Yuki 主动找你 · {title}"],
+        content=safe_body if out_sens == "sensitive" else text,
+        tool_events=[f"Yuki 主动找你 · {safe_title}"],
     )
     notif = database.add_notification(
-        title=title,
-        body=text,
+        title=safe_title,
+        body=safe_body,
         kind=kind,
         conversation_id=conv_id,
+        visibility="private",
+        sensitivity=out_sens,
     )
     event_bus.publish(
         "proactive_message",
         {
             "notification": notif,
             "message": saved_msg,
-            "spoken_summary": text,
+            "spoken_summary": spoken,
         },
     )
-    await push_ntfy(cfg, f"Yuki · {title}", text)
+    await push_ntfy(cfg, f"Yuki · {safe_title}", safe_body)
     return {"notification": notif, "message": saved_msg}
 
 

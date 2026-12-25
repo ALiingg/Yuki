@@ -34,6 +34,14 @@ from app.codex_runtime import (
 from app.config import settings
 from app.db import Database
 from app.personas import get_persona
+from app.privacy import (
+    allowed_visibilities_for,
+    classify_sensitivity,
+    is_visibility_allowed,
+    max_sensitivity,
+    redact_for_channel,
+    resolve_conversation_visibility,
+)
 from app.reasoning import choose_reasoning_effort
 from app.workspace import workspace
 
@@ -187,6 +195,68 @@ def _build_incremental_transcript(
     return "\n\n".join(lines)
 
 
+def _effective_group_visibility(group: dict[str, Any], *, from_dingtalk: bool = False) -> str:
+    vis = resolve_conversation_visibility(group, from_dingtalk=from_dingtalk)
+    # A group chat must NEVER inherit private visibility
+    return "group" if vis == "private" else vis
+
+
+def build_group_recall_context(
+    database: Database,
+    group: dict[str, Any],
+    user_message: str,
+    *,
+    from_dingtalk: bool = False,
+) -> dict[str, Any]:
+    """Recall core & query-matched memories for a group chat with hard private/sensitive exclusion."""
+    channel_vis = _effective_group_visibility(group, from_dingtalk=from_dingtalk)
+    allowed_vis = allowed_visibilities_for(channel_vis)
+
+    raw_core = database.get_core_memories(
+        limit=8,
+        allowed_visibilities=allowed_vis,
+        exclude_sensitive=True,
+    )
+    core_mems = [
+        m
+        for m in raw_core
+        if is_visibility_allowed(m.get("visibility"), allowed_vis)
+        and max_sensitivity(
+            m.get("sensitivity"),
+            classify_sensitivity(f"{m.get('title', '')}\n{m.get('content', '')}"),
+        )
+        == "normal"
+    ]
+
+    group_proj = (group.get("project_id") or "").strip() or None
+    if group_proj in ("general", "master"):
+        group_proj = None
+    raw_recalled = database.search_memories(
+        user_message,
+        limit=8,
+        scope_project=group_proj,
+        include_pinned=False,
+        allowed_visibilities=allowed_vis,
+        exclude_sensitive=True,
+    )
+    recalled = [
+        m
+        for m in raw_recalled
+        if is_visibility_allowed(m.get("visibility"), allowed_vis)
+        and max_sensitivity(
+            m.get("sensitivity"),
+            classify_sensitivity(f"{m.get('title', '')}\n{m.get('content', '')}"),
+        )
+        == "normal"
+    ]
+    return {
+        "channel_vis": channel_vis,
+        "allowed_vis": allowed_vis,
+        "core_mems": core_mems,
+        "recalled": recalled,
+    }
+
+
 def _build_member_developer_instructions(
     *,
     database: Database,
@@ -194,6 +264,7 @@ def _build_member_developer_instructions(
     bot: dict[str, Any],
     members: list[dict[str, Any]],
     persona_id: str,
+    from_dingtalk: bool = False,
 ) -> str:
     """Build static cache-stable developer instructions for a bot inside a group chat."""
     is_master = bot.get("kind") == "master"
@@ -211,7 +282,23 @@ def _build_member_developer_instructions(
         )
     roster_text = "\n".join(roster_lines)
 
-    core_mems = database.get_core_memories(limit=8)
+    channel_vis = _effective_group_visibility(group, from_dingtalk=from_dingtalk)
+    allowed_vis = allowed_visibilities_for(channel_vis)
+    raw_core = database.get_core_memories(
+        limit=8,
+        allowed_visibilities=allowed_vis,
+        exclude_sensitive=True,
+    )
+    core_mems = [
+        m
+        for m in raw_core
+        if is_visibility_allowed(m.get("visibility"), allowed_vis)
+        and max_sensitivity(
+            m.get("sensitivity"),
+            classify_sensitivity(f"{m.get('title', '')}\n{m.get('content', '')}"),
+        )
+        == "normal"
+    ]
     core_block = ""
     if core_mems:
         core_block = "\n\n【全队共享核心档案（Core Memory）】\n" + "\n".join(
@@ -247,6 +334,7 @@ async def stream_group_chat_turn(
     database: Database,
     group: dict[str, Any],
     user_message: str,
+    from_dingtalk: bool = False,
     persona_id: str = "grok",
     image_base64: str | None = None,
     attachments: list[dict[str, Any]] | None = None,
@@ -258,6 +346,7 @@ async def stream_group_chat_turn(
 ) -> AsyncGenerator[str, None]:
     """Run a multi-bot group chat turn with concurrent `@mentions`, smart handoff, and live steer."""
     group_id = group["id"]
+    group_vis = _effective_group_visibility(group, from_dingtalk=from_dingtalk)
     cfg = database.effective_config()
     members = database.list_group_members(group_id)
     if not members:
@@ -411,12 +500,13 @@ async def stream_group_chat_turn(
             last_seen_id = t_state["last_seen_msg_id"]
             transcript = _build_incremental_transcript(all_msgs, last_seen_id, bot_id)
 
-            recalled = database.search_memories(
-                user_message,
-                limit=8,
-                scope_project=group.get("project_id") or None,
-                include_pinned=False,
+            recall_bundle = build_group_recall_context(
+                database=database,
+                group=group,
+                user_message=user_message,
+                from_dingtalk=from_dingtalk,
             )
+            recalled = recall_bundle["recalled"]
             mem_ctx = ""
             if recalled:
                 mem_ctx = "\n\n【相关共享记忆】\n" + "\n".join(
@@ -436,6 +526,7 @@ async def stream_group_chat_turn(
                 bot=bot,
                 members=members,
                 persona_id=persona_id,
+                from_dingtalk=from_dingtalk,
             )
             effort, effort_label = choose_reasoning_effort(
                 user_message=user_message,
@@ -602,13 +693,26 @@ async def stream_group_chat_turn(
             )
             database.upsert_group_member_thread(group_id, bot_id, last_seen_msg_id=saved["id"])
             try:
+                ev_sens = max_sensitivity(
+                    classify_sensitivity(user_message),
+                    classify_sensitivity(final_text),
+                )
+                raw_summary = f"[群聊·{group.get('title', '')}] {final_text[:200]}"
+                safe_summary = redact_for_channel(
+                    raw_summary,
+                    target_visibility=group_vis,
+                    sensitivity=ev_sens,
+                )
                 database.add_team_event(
                     bot_name=bot_name,
-                    summary=f"[群聊·{group.get('title', '')}] {final_text[:200]}",
+                    summary=safe_summary,
                     session_id=str(bot.get("session_id") or ""),
                     conversation_id=group_id,
                     project_id=str(group.get("project_id") or "general"),
                     kind="group_chat",
+                    visibility=group_vis,
+                    sensitivity=ev_sens,
+                    source_conv_id=group_id,
                 )
             except Exception:
                 pass
@@ -780,6 +884,8 @@ async def stream_group_chat_turn(
                 project_id=str(group.get("project_id") or "general"),
                 conversation_id=group_id,
                 kind="group_chat",
+                visibility=group_vis,
+                from_dingtalk=from_dingtalk,
             )
 
         yield _sse(

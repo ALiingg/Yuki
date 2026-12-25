@@ -20,6 +20,14 @@ from typing import Any, AsyncGenerator
 from .agent import stream_chat_turn
 from .codex_runtime import persist_data_url_image
 from .db import Database
+from .privacy import (
+    classify_sensitivity,
+    max_sensitivity,
+    redact_for_notification,
+    redact_for_voice,
+    resolve_conversation_visibility,
+    safe_fallback_summary,
+)
 from .subagents import event_bus
 
 logger = logging.getLogger(__name__)
@@ -38,6 +46,8 @@ class ActiveTurn:
     sender_name: str = ""
     sender_avatar: str = ""
     sender_role: str = ""
+    visibility: str = "private"
+    sensitivity: str = "normal"
     started_at: float = field(default_factory=time.time)
     done: bool = False
     replaced: bool = False
@@ -46,18 +56,25 @@ class ActiveTurn:
     task: asyncio.Task[Any] | None = None
 
     def snapshot(self) -> dict[str, Any]:
+        snap_content = (
+            safe_fallback_summary(sensitivity=self.sensitivity, visibility=self.visibility)
+            if self.sensitivity == "sensitive"
+            else self.content
+        )
         return {
             "turn_id": self.turn_id,
             "conversation_id": self.conversation_id,
             "message_id": self.message_id,
             "status": self.status,
-            "content": self.content,
+            "content": snap_content,
             "tool_events": list(self.tool_events),
             "image_url": self.image_url,
             "sender_id": self.sender_id,
             "sender_name": self.sender_name,
             "sender_avatar": self.sender_avatar,
             "sender_role": self.sender_role,
+            "visibility": self.visibility,
+            "sensitivity": self.sensitivity,
             "started_at": self.started_at,
         }
 
@@ -209,10 +226,15 @@ def start_detached_chat_turn(
             old.task.cancel()
 
     q: asyncio.Queue[str | None] = asyncio.Queue()
+    init_conv = database.get_conversation(conversation_id) if conversation_id else None
+    init_vis = resolve_conversation_visibility(init_conv, from_dingtalk=from_dingtalk)
+    init_sens = classify_sensitivity(user_message)
     turn = ActiveTurn(
         turn_id=turn_id,
         conversation_id=conversation_id or "",
         message_id=message_id,
+        visibility=init_vis,
+        sensitivity=init_sens,
         subscribers=[q],
     )
     _ACTIVE_TURNS[initial_key] = turn
@@ -302,12 +324,30 @@ def start_detached_chat_turn(
                     sp_msg = payload.get("message")
                     sp_mid = str((sp_msg or {}).get("id") or turn.message_id)
                     if turn.conversation_id and sp_msg:
+                        sp_content = str((sp_msg or {}).get("content") or "")
+                        sp_sens = max_sensitivity(
+                            turn.sensitivity,
+                            classify_sensitivity(sp_content),
+                        )
+                        broadcast_sp = (
+                            {
+                                **sp_msg,
+                                "content": safe_fallback_summary(
+                                    sensitivity=sp_sens, visibility=turn.visibility
+                                ),
+                            }
+                            if (sp_sens == "sensitive" and isinstance(sp_msg, dict))
+                            else sp_msg
+                        )
                         event_bus.publish(
                             "turn_done",
                             {
                                 "conversation_id": turn.conversation_id,
                                 "message_id": sp_mid,
-                                "message": sp_msg,
+                                "message": broadcast_sp,
+                                "spoken_summary": redact_for_voice(sp_content[:200], sensitivity=sp_sens),
+                                "visibility": turn.visibility,
+                                "sensitivity": sp_sens,
                                 "group_speaker_done": True,
                             },
                         )
@@ -315,15 +355,21 @@ def start_detached_chat_turn(
                     st = str(payload.get("text") or "").strip()
                     st_mid = str(payload.get("message_id") or turn.message_id)
                     if st:
-                        turn.status = st
-                        turn.tool_events.append(st)
+                        st_sens = classify_sensitivity(st)
+                        safe_st = (
+                            "正在执行受限核查…"
+                            if st_sens == "sensitive"
+                            else st
+                        )
+                        turn.status = safe_st
+                        turn.tool_events.append(safe_st)
                         if turn.conversation_id:
                             event_bus.publish(
                                 "takeover_start",
                                 {
                                     "conversation_id": turn.conversation_id,
                                     "message_id": st_mid,
-                                    "status": st,
+                                    "status": safe_st,
                                     "sender_id": str(payload.get("sender_id") or turn.sender_id),
                                     "sender_name": str(payload.get("sender_name") or turn.sender_name),
                                     "sender_avatar": str(payload.get("sender_avatar") or turn.sender_avatar),
@@ -337,7 +383,12 @@ def start_detached_chat_turn(
                     if chunk:
                         turn.status = None
                         turn.content += chunk
-                        if turn.conversation_id:
+                        turn.sensitivity = max_sensitivity(
+                            turn.sensitivity,
+                            classify_sensitivity(turn.content),
+                        )
+                        # Never broadcast raw sensitive plaintext chunks over the global SSE bus
+                        if turn.conversation_id and turn.sensitivity != "sensitive":
                             event_bus.publish(
                                 "takeover_delta",
                                 {
@@ -355,9 +406,18 @@ def start_detached_chat_turn(
                     if turn.conversation_id:
                         reply_notif = None
                         reply_txt = str((saved_msg or {}).get("content") or turn.content or "").strip()
+                        conv_info = database.get_conversation(turn.conversation_id) or {}
+                        conv_vis = resolve_conversation_visibility(conv_info, from_dingtalk=from_dingtalk)
+                        turn.visibility = conv_vis
+                        turn_sens = max_sensitivity(
+                            turn.sensitivity,
+                            classify_sensitivity(user_message),
+                            classify_sensitivity(reply_txt),
+                        )
+                        turn.sensitivity = turn_sens
+                        spoken_summary = redact_for_voice(reply_txt[:200], sensitivity=turn_sens) if reply_txt else ""
                         if reply_txt:
                             try:
-                                conv_info = database.get_conversation(turn.conversation_id) or {}
                                 bot_title = str(conv_info.get("title") or "Yuki").strip() or "Yuki"
                                 sender_prefix = (
                                     f"{saved_msg.get('sender_name')}: "
@@ -365,21 +425,42 @@ def start_detached_chat_turn(
                                     else ""
                                 )
                                 notif_title = bot_title if conv_info.get("kind") == "group" else f"{bot_title} 回复了你"
+                                safe_title, safe_body = redact_for_notification(
+                                    notif_title,
+                                    (sender_prefix + reply_txt)[:240],
+                                    sensitivity=turn_sens,
+                                    target_visibility=conv_vis,
+                                )
                                 reply_notif = database.add_notification(
-                                    title=notif_title,
-                                    body=(sender_prefix + reply_txt)[:240],
+                                    title=safe_title,
+                                    body=safe_body,
                                     kind="reply",
                                     conversation_id=turn.conversation_id,
+                                    visibility=conv_vis,
+                                    sensitivity=turn_sens,
                                 )
                             except Exception:
                                 reply_notif = None
+                        broadcast_msg = (
+                            {
+                                **saved_msg,
+                                "content": safe_fallback_summary(
+                                    sensitivity=turn_sens, visibility=conv_vis
+                                ),
+                            }
+                            if (turn_sens == "sensitive" and isinstance(saved_msg, dict))
+                            else saved_msg
+                        )
                         event_bus.publish(
                             "turn_done",
                             {
                                 "conversation_id": turn.conversation_id,
                                 "message_id": str((saved_msg or {}).get("id") or turn.message_id),
-                                "message": saved_msg,
+                                "message": broadcast_msg,
                                 "notification": reply_notif,
+                                "spoken_summary": spoken_summary,
+                                "visibility": conv_vis,
+                                "sensitivity": turn_sens,
                             },
                         )
                 elif ev_name == "error":
@@ -411,13 +492,29 @@ def start_detached_chat_turn(
                 except Exception:
                     pass
             if turn.conversation_id and not turn.replaced:
+                cancel_sens = max_sensitivity(
+                    turn.sensitivity,
+                    classify_sensitivity(partial),
+                )
+                broadcast_partial = (
+                    {
+                        **saved_partial,
+                        "content": safe_fallback_summary(
+                            sensitivity=cancel_sens, visibility=turn.visibility
+                        ),
+                    }
+                    if (cancel_sens == "sensitive" and isinstance(saved_partial, dict))
+                    else saved_partial
+                )
                 event_bus.publish(
                     "turn_done",
                     {
                         "conversation_id": turn.conversation_id,
                         "message_id": message_id,
-                        "message": saved_partial,
+                        "message": broadcast_partial,
                         "cancelled": True,
+                        "visibility": turn.visibility,
+                        "sensitivity": cancel_sens,
                     },
                 )
             raise
