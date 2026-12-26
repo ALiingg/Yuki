@@ -184,8 +184,9 @@ def _detect_unrecovered_tool_failure(
             if item.get("failed") or item.get("ok") is False or item.get("error"):
                 err = str(item.get("error") or f"{tname}_failed")
                 return True, "failed", f"{tname}: {err[:180]}"
+        return False, "success", ""
 
-    # Fallback / supplement: inspect tool_log lines (skip verifier log lines)
+    # Fallback when structured tool_results is absent: inspect tool_log lines (skip verifier meta-lines)
     for line in reversed(tool_log or []):
         s = str(line or "").strip()
         if not s or s.startswith(("Verified ", "Verifying ", "Received live update")):
@@ -384,21 +385,49 @@ async def _verify_subagent_result(
         else "必须基于真实工具执行结果给出可验证的明确证据（如实际命令输出、状态码/回执/路径），不得空口宣称已完成或仅返回模板占位话术。"
     )
     prompt = (
-        "你是 Yuki 主脑的严格验收官（Verifier）。请对照任务目标和验收标准，"
+        "你是 Yuki 主脑的严格验收官（Verifier）。请对照任务目标、验收标准和原始工具回执，"
         "判断子智能体交回的结果是否真正达标。\n"
         "只输出严格 JSON（不要 markdown 代码块）：\n"
         '{"passed": true或false, "outcome": "success或partial或blocked或failed", "missing": "若未通过，简明写出缺什么真实证据（<=60字）", "rework_instruction": "若未通过，给子智能体的精准补查/修复指令"}\n'
         "判定原则：\n"
         "1. passed 必须是严格的 JSON 布尔值 true 或 false。\n"
         "2. 如果结果明显空洞（如只说“任务已执行完成”或“收到马上处理”）、声称发了邮件/改了配置但没有任何回执/输出证据、或漏掉了明确要求的步骤，则 passed=false。\n"
-        "3. 如果工具步骤出现失败标记（如 ✗ / SQL 报错 / 非零退出码），即使准确描述了报错，outcome 必须是 failed 或 blocked，绝不能标为 success。"
+        "3. 如果【原始工具回执】或工具步骤出现未恢复的失败标记（如 ✗ / SQL 报错 / 非零退出码），即使准确描述了报错，outcome 必须是 failed 或 blocked，绝不能标为 success。\n"
+        "4. 如果【原始工具回执】显示工具执行成功（ok=true）且内容与子智能体回报一致、满足验收标准，必须判 passed=true、outcome=success；做时间差/时区核对时必须严谨逐位换算，不得无依据拒收。"
+    )
+    # Strip verifier meta-lines so prior rework verdicts never masquerade as tool failures!
+    exec_steps = [
+        s for s in (tool_log or [])
+        if str(s or "").strip() and not str(s).strip().startswith(("Verified ", "Verifying ", "Received live update"))
+    ]
+    receipt_lines: list[str] = []
+    for item in (tool_results or [])[-8:]:
+        tname = str(item.get("tool_name") or "tool")
+        ok_flag = item.get("ok")
+        if ok_flag is None:
+            ok_flag = not bool(item.get("failed") or item.get("error"))
+        raw_out = str(item.get("output") or item.get("result") or item.get("error") or "")
+        # Scrub obvious credential/secret patterns (both JSON quoted and plain key=val) before passing to verifier
+        raw_out = re.sub(
+            r'(?i)("?(?:password|passwd|secret|token|private[_\s-]?key)"?\s*[:=]\s*)("[^"]*"|\'[^\']*\'|[^\s,}]+)',
+            r'\1"[REDACTED]"',
+            raw_out,
+        )
+        receipt_lines.append(
+            f"- tool={tname} ok={str(bool(ok_flag)).lower()} output={raw_out[:700]}"
+        )
+    receipts_block = (
+        "\n\n【原始工具回执（最新执行）】\n" + "\n".join(receipt_lines)
+        if receipt_lines
+        else ""
     )
     user_payload = (
         f"【任务标题】{title}\n"
         f"【任务目标】{goal[:1200]}\n"
         f"【验收标准】{criteria_text}\n"
-        f"【已执行步骤】\n" + "\n".join(f"- {s}" for s in tool_log[-15:]) + "\n\n"
-        f"【子智能体回报】\n{clean_answer[:3500]}"
+        f"【已执行步骤】\n" + "\n".join(f"- {s}" for s in exec_steps[-15:])
+        + receipts_block
+        + f"\n\n【子智能体回报】\n{clean_answer[:3500]}"
     )
 
     try:
@@ -410,7 +439,7 @@ async def _verify_subagent_result(
                         {"role": "system", "content": prompt},
                         {"role": "user", "content": user_payload},
                     ],
-                    reasoning_effort="low",
+                    reasoning_effort="medium",
                     stream=False,
                 )
             except BadRequestError:
@@ -1718,6 +1747,16 @@ async def _run_subagent_worker(
                                 )
                                 if upd_c:
                                     event_bus.publish("task_update", {"task": upd_c})
+                            elif ctype == "tool_result":
+                                tool_results.append(
+                                    {
+                                        "tool_name": str(cev.get("tool_name") or "tool"),
+                                        "ok": bool(cev.get("ok", True)),
+                                        "failed": bool(cev.get("failed", False)),
+                                        "output": str(cev.get("output") or "")[:1200],
+                                        "error": str(cev.get("error") or "")[:300],
+                                    }
+                                )
                             elif ctype == "delta" and cev.get("text"):
                                 turn_parts.append(cev["text"])
                             elif ctype == "error":
@@ -2156,10 +2195,12 @@ async def _run_subagent_worker(
                         tool_results.append(
                             {
                                 "tool_name": tc.function.name,
+                                "ok": not tc_failed,
                                 "failed": tc_failed,
                                 "blocked": bool(parsed_tc.get("blocked")),
                                 "denied": bool(parsed_tc.get("denied")),
                                 "status": parsed_tc.get("status", "failed" if tc_failed else "succeeded"),
+                                "output": str(result_str or "")[:1200],
                                 "error": str(parsed_tc.get("error") or parsed_tc.get("reason") or ""),
                             }
                         )

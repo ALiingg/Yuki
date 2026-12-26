@@ -1342,3 +1342,73 @@ def test_tools_save_memory_blackboard_visibility_and_mcp_role_mode(monkeypatch):
             _cleanup_db(db_path)
 
     asyncio.run(_run())
+
+
+def test_verifier_strips_prior_verdict_lines_and_forwards_raw_tool_receipts():
+    """Regression: rework verifier must NEVER see prior 'Verified ✗' lines as tool failures,
+    and MUST receive redacted raw tool_results receipts from Codex/API execution."""
+    captured_prompts: list[str] = []
+
+    class _CaptureCompletions:
+        async def create(self, **kwargs):
+            msgs = kwargs.get("messages") or []
+            user_msg = next((m["content"] for m in msgs if m.get("role") == "user"), "")
+            captured_prompts.append(user_msg)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps(
+                                {
+                                    "passed": True,
+                                    "outcome": "success",
+                                    "missing": "",
+                                    "rework_instruction": "",
+                                }
+                            )
+                        )
+                    )
+                ]
+            )
+
+    fake_oai = SimpleNamespace(chat=SimpleNamespace(completions=_CaptureCompletions()))
+
+    async def _run():
+        verdict = await subagents._verify_subagent_result(
+            oai=fake_oai,
+            model="fake-model",
+            title="凭据巡检",
+            goal="只读核对到期时间",
+            acceptance_criteria="报告到期时间、下次检查时间和是否续期",
+            final_answer="到期时间 2026-12-28 01:15:41 UTC，晚于下次检查 36 小时 0 分 41 秒，未续期。",
+            tool_log=[
+                "Checked SenMaaS credential validity",
+                "Verified ✗ 上轮误判打回 → 自动打回重做（第 1 次）",
+                "Checked SenMaaS credential validity",
+            ],
+            tool_results=[
+                {
+                    "tool_name": "senmaas_cred_status",
+                    "ok": True,
+                    "failed": False,
+                    "output": '{"valid": true, "expires_at": "2026-12-27T20:15:41-05:00", "password": "super-secret-value"}',
+                    "error": "",
+                }
+            ],
+        )
+        assert verdict["passed"] is True
+        assert verdict["outcome"] == "success"
+        assert verdict["verification_status"] == "verified"
+        assert len(captured_prompts) == 1
+        sent = captured_prompts[0]
+        # Prior verifier rejection lines MUST NOT leak into verifier input
+        assert "Verified ✗" not in sent
+        assert "上轮误判打回" not in sent
+        # Raw tool receipt MUST be forwarded and secrets scrubbed
+        assert "【原始工具回执（最新执行）】" in sent
+        assert "senmaas_cred_status" in sent
+        assert "2026-12-27T20:15:41-05:00" in sent
+        assert "super-secret-value" not in sent
+
+    asyncio.run(_run())
+

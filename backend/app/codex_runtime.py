@@ -771,9 +771,67 @@ async def stream_codex_turn(
                             yield {"type": "delta", "text": txt}
                 elif itype == "commandExecution":
                     ec = item.get("exitCode")
+                    cmd = _one_line(item.get("command") or "", 120)
+                    raw_out = (
+                        item.get("aggregatedOutput")
+                        or item.get("output")
+                        or item.get("stdout")
+                        or item.get("stderr")
+                        or ""
+                    )
+                    if isinstance(raw_out, (dict, list)):
+                        raw_out = json.dumps(raw_out, ensure_ascii=False)
+                    out_str = str(raw_out or "")
+                    ok_cmd = (not isinstance(ec, int)) or ec == 0
+                    yield {
+                        "type": "tool_result",
+                        "tool_name": f"command:{cmd[:60]}",
+                        "ok": ok_cmd,
+                        "failed": not ok_cmd,
+                        "exit_code": ec,
+                        "output": out_str[:1200],
+                        "error": "" if ok_cmd else f"exit_code={ec}: {out_str[:300]}",
+                    }
                     if isinstance(ec, int) and ec != 0:
-                        cmd = _one_line(item.get("command") or "", 88)
-                        yield {"type": "status", "text": f"Command exited {ec}  {cmd}  ✗"}
+                        yield {"type": "status", "text": f"Command exited {ec}  {_one_line(item.get('command') or '', 88)}  ✗"}
+                elif itype == "mcpToolCall":
+                    tool_name = str(item.get("tool") or item.get("server") or "mcp_tool")
+                    m_status = str(item.get("status") or "").strip().lower()
+                    m_err = item.get("error")
+                    m_res = item.get("result")
+                    if m_res is None:
+                        m_res = item.get("content")
+                    if isinstance(m_res, (dict, list)):
+                        # Extract text blocks if MCP standard content=[{"type":"text","text":...}]
+                        if isinstance(m_res, dict) and isinstance(m_res.get("content"), list):
+                            parts = [
+                                str(b.get("text") or "")
+                                for b in m_res.get("content") or []
+                                if isinstance(b, dict) and b.get("text")
+                            ]
+                            res_str = "\n".join(parts) if parts else json.dumps(m_res, ensure_ascii=False)
+                        else:
+                            res_str = json.dumps(m_res, ensure_ascii=False)
+                    else:
+                        res_str = str(m_res or "")
+                    err_str = (
+                        json.dumps(m_err, ensure_ascii=False)
+                        if isinstance(m_err, (dict, list))
+                        else str(m_err or "")
+                    )
+                    is_err = (
+                        bool(err_str)
+                        or m_status in ("failed", "error", "cancelled")
+                        or (isinstance(m_res, dict) and bool(m_res.get("isError")))
+                    )
+                    yield {
+                        "type": "tool_result",
+                        "tool_name": tool_name,
+                        "ok": not is_err,
+                        "failed": is_err,
+                        "output": res_str[:1200],
+                        "error": err_str[:300] if is_err else "",
+                    }
 
             elif method == "error":
                 err_txt = str(params.get("message") or params.get("error") or params)
