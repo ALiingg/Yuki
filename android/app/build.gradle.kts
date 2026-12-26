@@ -1,4 +1,4 @@
-﻿import java.io.FileInputStream
+import java.io.FileInputStream
 import java.util.Properties
 
 plugins {
@@ -21,8 +21,8 @@ android {
     applicationId = "com.mygrok.app"
     minSdk = 26
     targetSdk = 35
-    versionCode = 10032
-    versionName = "1.0.32"
+    versionCode = 10033
+    versionName = "1.0.33"
   }
 
   signingConfigs {
